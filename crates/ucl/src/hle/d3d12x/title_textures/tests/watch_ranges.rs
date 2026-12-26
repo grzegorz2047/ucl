@@ -310,6 +310,7 @@ fn failed_upload_requeues_only_the_exact_cpu_generation() {
         written_call: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut table = Table::new();
     table.by_res.insert(1, entry(7, false));
@@ -399,6 +400,7 @@ fn unlink_uses_recorded_in_view_map_even_if_view_window_state_changes() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
 
     let mut table = Table::new();

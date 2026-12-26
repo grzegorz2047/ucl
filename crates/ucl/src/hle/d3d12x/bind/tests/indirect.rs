@@ -114,8 +114,35 @@ fn two_pass_raw_records_are_counted() {
     note_two_pass_raw(with_vb, false, 0, 0, 0x40);
     assert_eq!(va_checks::count_for_test(Site::TwoPassCompute, Reason::RawRecords), before_compute + 1);
     let with_rays = IndirectSignatureInfo::new(false, false, None).with_arg_types(1 << 9);
+    // (what `view_parts` lets through: only records known to hold no address)
+    let draw = IndirectSignatureInfo::new(false, false, None).with_arg_types(1 << 0);
+    assert!(draw.free_of_addresses() && !draw.with_raw_records(true).free_of_addresses());
+    assert!(!with_vb.free_of_addresses() && !with_rays.free_of_addresses());
+    assert!(!IndirectSignatureInfo::default().free_of_addresses(), "never noted");
+    // a type nobody knows (`device_x::arg_types_mask`: bit 15), alone and next to a draw
+    for mask in [1 << 15, 1 << 15 | 1, 1 << 9, 1 << 11, 1 << 12] {
+        let odd = IndirectSignatureInfo::new(false, false, None).with_arg_types(mask);
+        assert!(!odd.free_of_addresses() && !odd.allowed(true, false), "{mask:#x}");
+        assert!(odd.allowed(false, false) && odd.allowed(true, true), "without parts, or UCL's own: as before");
+    }
+    assert!(draw.allowed(true, false) && !IndirectSignatureInfo::default().allowed(true, false));
     note_two_pass_raw(with_rays, true, 0, 0, 0x80);
     assert_eq!(va_checks::count_for_test(Site::TwoPassGraphics, Reason::RawRecords), before_gfx + 1);
+}
+
+/// A window's buffer is made and its parts are mapped before the arguments' address is taken.
+#[test]
+fn indirect_arguments_in_a_view_are_in_one_open_buffer() {
+    const END: usize = 0x10_0000;
+    let made = std::cell::Cell::new(false);
+    let open = |ok: bool| { let made = &made; move |p: usize, n: usize| { made.set(true); ok && p + n <= END } };
+    let va = |p: usize| made.get().then_some(p as u64);
+    assert_eq!(argument_va(END - 12, true, open(true), va), Some(END as u64 - 12), "first use");
+    made.set(false);
+    assert_eq!(argument_va(0x8_0000 - 4, true, open(false), va), None, "the next part cannot be mapped");
+    assert_eq!(argument_va(END - 4, true, open(true), va), None, "across the end of the window");
+    made.set(true);
+    assert_eq!(argument_va(END - 4, false, |_, _| panic!("no view"), va), Some(END as u64 - 4), "elsewhere: as before");
 }
 
 /// A dispatch writes an ExecuteIndirect's group count through another buffer over the same

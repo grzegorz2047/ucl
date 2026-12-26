@@ -426,7 +426,11 @@ fn execute_indirect_checks_argument_and_count_ranges_before_submission() {
     let run = |max, off, buf, at| unsafe {
         execute_indirect_classified(list, 1, max, args, off, buf, at, signature)
     };
+    let named = || crate::hle::d3d12x::sparse::NAMED.with(|n| n.take());
+    named();
     run(2, 8, count, 4);
+    let l = list as usize;
+    assert_eq!(named(), [(l, args), (l, count)], "the GPU reads both");
     run(2, 12, 0, 0);
     run(1, 24, count, 4);
     run(1, 2, count, 4);

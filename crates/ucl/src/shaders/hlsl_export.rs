@@ -107,7 +107,7 @@ pub(super) fn export_hlsl(input: &Input, dir: &Path, min_kb: usize, count: usize
     println!(
         "{written} program(s) written to {} (split wave64: {split}, {} windows{}, {failures} failure(s))",
         dir.display(),
-        windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT),
+        windows & !recomp::WINDOW_FLAGS,
         if windows & recomp::HEAP_WINDOWS != 0 { " from the descriptor heap" } else { "" }
     );
     if written == wanted { 0 } else {

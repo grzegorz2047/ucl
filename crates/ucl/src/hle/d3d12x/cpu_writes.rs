@@ -152,6 +152,7 @@ unsafe fn write_now_in(va: usize, words: &[u32], run: &dyn Fn(usize, usize) -> O
         }
     }
     for (i, &w) in words.iter().enumerate() {
+        crate::hle::kernelx::page_log::small_write("after the GPU", asked + 4 * i, va + 4 * i, w as u64, 4);
         (*((va + 4 * i) as *const AtomicU32)).store(w, Ordering::Release);
     }
     note_placed(asked, va, bytes);
@@ -194,6 +195,7 @@ unsafe fn u64_writable_now(va: usize) -> bool {
 unsafe fn write_u64_now(va: usize, value: u64) {
     let (asked, va) = (va, cpu_at(va));
     if u64_writable_now(va) {
+        crate::hle::kernelx::page_log::small_write("read back after the GPU", asked, va, value, 8);
         (*(va as *const AtomicU64)).store(value, Ordering::Release);
         note_placed(asked, va, 8);
     }

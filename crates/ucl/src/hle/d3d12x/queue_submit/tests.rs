@@ -2,10 +2,8 @@
 use super::*;
 use std::ffi::c_void;
 use std::sync::mpsc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::AtomicU64;
 use windows::core::Interface;
-use windows::Win32::Graphics::Direct3D12::{ID3D12CommandQueue, ID3D12Fence};
 
 static NATIVE_SIGNAL: AtomicU64 = AtomicU64::new(0);
 static WRAPPER_SIGNAL: AtomicU64 = AtomicU64::new(0);
@@ -190,4 +188,25 @@ fn lease_depth_tracks_nesting_cross_thread_isolation_and_panic_unwind() {
 
 fn old_waiter_count(queue: usize) -> usize {
     lease(queue).state.lock().unwrap_or_else(|e| e.into_inner()).waiters
+}
+
+/// (a gate of its own: the process's stays shut for good)
+#[test]
+fn the_end_waits_for_the_gpu_and_shuts_the_gate_for_others() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    static MINE: Gate = Gate(Mutex::new(None), AtomicBool::new(false));
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        return crate::gpu::recomp::runner::skip_test("no D3D12 device");
+    };
+    let queue = || -> ID3D12CommandQueue { unsafe { dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap() } };
+    let (free, stuck) = (queue(), queue());
+    // a queue at work for ever
+    let never: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    unsafe { stuck.Wait(&never, 1).unwrap() };
+    assert!(!MINE.shut_for_me());
+    let t = Instant::now();
+    assert_eq!(finish(&MINE, vec![free, stuck.clone()], Duration::from_millis(300)), (2, 1));
+    assert!(t.elapsed() < Duration::from_secs(3), "it gives up in time");
+    assert!(MINE.shut_for_me() && !GATE.shut_for_me());
+    unsafe { never.Signal(1).unwrap() };
 }

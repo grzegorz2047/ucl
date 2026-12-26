@@ -220,7 +220,11 @@ fn flush_deferred_srv_rewrites_zero_wait_defers_while_busy_and_rewrites_when_qui
                 console_bytes: Some(64 << 10),
                 placeholder_array: 1,
                 prefer_committed: false,
+                prefer_small_tex: false,
             is_castable_alias: false,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
                 deferred_bytes: 64 << 10,
                 committed_bytes: 0,
                 materialized: None,
@@ -232,7 +236,7 @@ fn flush_deferred_srv_rewrites_zero_wait_defers_while_busy_and_rewrites_when_qui
                 whole_upload_due: false,
             },
         );
-        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     let enqueue = |since: Instant| {
@@ -440,7 +444,11 @@ fn deferred_lazy_tracking_tracks_unmaterialized_deferred_only_when_evict_off() {
             console_bytes: Some(1 << 20),
             placeholder_array: 1,
             prefer_committed: false,
+            prefer_small_tex: false,
             is_castable_alias: false,
+            ever_materialized: false,
+            ended_saved_bytes: 0,
+            oom_retry_after: None,
             deferred_bytes: 1 << 20,
             committed_bytes: 0,
             materialized: None,
@@ -519,7 +527,11 @@ fn deferred_barrier_reasons_and_untracked_descriptor_copies() {
             console_bytes: Some(1 << 20),
             placeholder_array: 1,
             prefer_committed: false,
+            prefer_small_tex: false,
             is_castable_alias: false,
+            ever_materialized: false,
+            ended_saved_bytes: 0,
+            oom_retry_after: None,
             deferred_bytes: 1 << 20,
             committed_bytes: 0,
             materialized: None,
@@ -648,7 +660,11 @@ fn deferred_small_threshold_eligibility_and_telemetry() {
             console_bytes: Some(small_bytes),
             placeholder_array: 1,
             prefer_committed: true,
+            prefer_small_tex: false,
             is_castable_alias: false,
+            ever_materialized: false,
+            ended_saved_bytes: 0,
+            oom_retry_after: None,
             deferred_bytes: small_bytes,
             committed_bytes: 0,
             materialized: None,
@@ -685,6 +701,16 @@ fn deferred_small_threshold_eligibility_and_telemetry() {
     assert!(!is_deferred(small_key));
     assert_eq!(DEFERRED_SMALL_STATS[0].load(std::sync::atomic::Ordering::SeqCst), 0);
     assert_eq!(DEFERRED_SMALL_STATS[5].load(std::sync::atomic::Ordering::SeqCst), 0);
+}
+
+#[test]
+fn memory_census_sums_by_what_became_of_the_titles_memory() {
+    const MB: u64 = 1 << 20;
+    let line = memory_census_report([(0, false, 3 * MB), (0, true, MB), (3, false, 2 * MB), (3, false, 5 * MB), (4, true, 7 * MB), (7, false, MB)].into_iter());
+    assert_eq!(
+        line,
+        "deferred textures by the title's memory: memory there: 1 reserved (3 MB), 1 committed (1 MB); given back: 2 reserved (7 MB), 0 committed (0 MB); taken over, still mapped: 0 reserved (0 MB), 1 committed (7 MB); paged, no page left: 1 reserved (1 MB), 0 committed (0 MB)"
+    );
 }
 
 #[test]
@@ -759,7 +785,11 @@ fn materialized_shared_deferred_copies_skips_slot_whose_words_changed() {
             console_bytes: Some(1 << 20),
             placeholder_array: 1,
             prefer_committed: false,
+            prefer_small_tex: false,
             is_castable_alias: false,
+            ever_materialized: false,
+            ended_saved_bytes: 0,
+            oom_retry_after: None,
             deferred_bytes: 1 << 20,
             committed_bytes: 0,
             materialized: None,
@@ -960,7 +990,11 @@ fn flush_deferred_srv_rewrites_escalated_wait_drains_when_receipt_completes_mid_
                 console_bytes: Some(64 << 10),
                 placeholder_array: 1,
                 prefer_committed: false,
+                prefer_small_tex: false,
             is_castable_alias: false,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
                 deferred_bytes: 64 << 10,
                 committed_bytes: 0,
                 materialized: None,
@@ -972,7 +1006,7 @@ fn flush_deferred_srv_rewrites_escalated_wait_drains_when_receipt_completes_mid_
                 whole_upload_due: false,
             },
         );
-        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     PENDING_DEFERRED_REWRITES
         .lock()
@@ -1171,7 +1205,11 @@ fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
         console_bytes: Some(64 << 10),
         placeholder_array: 1,
         prefer_committed: false,
+        prefer_small_tex: false,
         is_castable_alias: false,
+        ever_materialized: false,
+        ended_saved_bytes: 0,
+        oom_retry_after: None,
         deferred_bytes: 64 << 10,
         committed_bytes: 0,
         materialized: None,
@@ -1187,7 +1225,7 @@ fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
         let m = d.get_or_insert_with(HashMap::new);
         for k in [res_untracked_old, res_untracked_fresh, res_tracked_old] {
             m.insert(k, make_entry());
-            DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+            DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
     {
@@ -1203,6 +1241,8 @@ fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
                 index: 5,
                 desc: None,
                 words: [0; 8],
+                created_ms: 0,
+                points_at_placeholder: false,
             }),
         );
     }
@@ -1297,7 +1337,11 @@ fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
                 console_bytes: Some(64 << 10),
                 placeholder_array: 1,
                 prefer_committed: false,
+                prefer_small_tex: false,
                 is_castable_alias: false,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
                 deferred_bytes: 64 << 10,
                 committed_bytes: 0,
                 materialized: None,
@@ -1309,7 +1353,7 @@ fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
                 whole_upload_due: false,
             },
         );
-        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     PLACED_TEXTURES.insert(res_placed, ());
 
@@ -1343,4 +1387,488 @@ fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
         assert!(!m.contains_key(&res_dead), "dead non-deferred non-placed key must be dropped on TimedOut");
     }
     completed.store(1, Ordering::Release);
+}
+
+/// Claude #4165 (e), (g), (h): `overlapping_deferred_placeholders` skips `prefer_small_tex`,
+/// OOM retry backoff stops spin loops until `free_epoch` advances, and `never_materialized` vs
+/// `ended` counters stay separated.
+#[test]
+fn defer_small_tex_skips_overlap_scan_and_tracks_oom_and_ended_separately() {
+    use std::sync::atomic::Ordering;
+    let key_stx = 0x7E57_5710usize;
+    let key_norm = 0x7E57_5711usize;
+    let dev_key = 0x7E57_5700usize;
+    let make_e = |va: usize, prefer_small_tex: bool| DeferredEntry {
+        dev_key,
+        va,
+        desc: D3D12_RESOURCE_DESC::default(),
+        initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        console_bytes: Some(PAGE as u64),
+        placeholder_array: 1,
+        prefer_committed: false,
+        prefer_small_tex,
+        is_castable_alias: false,
+        ever_materialized: false,
+        ended_saved_bytes: 0,
+        oom_retry_after: Some((
+            Instant::now() + Duration::from_millis(250),
+            crate::hle::d3d12x::vram::local_budget::reclaim_open_epoch(),
+            super::super::super::small_tex::free_epoch(),
+        )),
+        deferred_bytes: PAGE as u64,
+        committed_bytes: 0,
+        materialized: None,
+        materialized_reserved: false,
+        materialized_l0: false,
+        texels: None,
+        touch_mask: 0,
+        min_srv_mip: None,
+        whole_upload_due: false,
+    };
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        let m = d.get_or_insert_with(HashMap::new);
+        m.insert(key_stx, make_e(0x4000_0000, true));
+        m.insert(key_norm, make_e(0x4000_0000, false));
+        DEFERRED_LIVE_COUNT.fetch_add(2, Ordering::Relaxed);
+    }
+    let targets = HashSet::from([0x4000_0000usize]);
+    let hits = overlapping_deferred_placeholders(dev_key, &targets);
+    assert!(!hits.contains(&key_stx), "prefer_small_tex must be skipped by overlapping_deferred_placeholders");
+    assert!(hits.contains(&key_norm), "regular deferred entry must still be returned");
+
+    // OOM backoff skips immediate retry while epochs are unchanged and backoff hasn't expired.
+    let before_oom = DEFERRED_SMALL_TEX_STATS[10].load(Ordering::Relaxed);
+    let res = unsafe { materialize_deferred(key_stx, false, MaterializeWhy::Upload) };
+    assert!(res.is_none());
+    assert_eq!(
+        DEFERRED_SMALL_TEX_STATS[10].load(Ordering::Relaxed),
+        before_oom,
+        "backoff hit must return None in O(1) without re-attempting placement"
+    );
+
+    // Separate never_mat vs ended accounting on `forget_deferred_with_bytes`.
+    DEFERRED_SMALL_TEX_STATS[0].fetch_add(1, Ordering::Relaxed);
+    DEFERRED_SMALL_TEX_STATS[1].fetch_add(PAGE as u64, Ordering::Relaxed);
+    let nmat_before = DEFERRED_SMALL_TEX_STATS[0].load(Ordering::Relaxed);
+    let ended_before = DEFERRED_SMALL_TEX_STATS[2].load(Ordering::Relaxed);
+    assert!(forget_deferred_with_bytes(key_stx).is_none());
+    assert_eq!(DEFERRED_SMALL_TEX_STATS[0].load(Ordering::Relaxed), nmat_before - 1);
+    assert_eq!(DEFERRED_SMALL_TEX_STATS[2].load(Ordering::Relaxed), ended_before);
+
+    // Insert an ended `prefer_small_tex` entry and verify destroy subtracts from `ended`, not `never_mat`.
+    let mut ended_e = make_e(0x4001_0000, true);
+    ended_e.ever_materialized = true;
+    ended_e.ended_saved_bytes = 2 * PAGE as u64;
+    DEFERRED.lock().unwrap().as_mut().unwrap().insert(key_stx, ended_e);
+    DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    DEFERRED_SMALL_TEX_STATS[2].fetch_add(1, Ordering::Relaxed);
+    DEFERRED_SMALL_TEX_STATS[3].fetch_add(2 * PAGE as u64, Ordering::Relaxed);
+    let nmat_mid = DEFERRED_SMALL_TEX_STATS[0].load(Ordering::Relaxed);
+    let ended_mid = DEFERRED_SMALL_TEX_STATS[2].load(Ordering::Relaxed);
+    assert!(forget_deferred_with_bytes(key_stx).is_none());
+    assert_eq!(DEFERRED_SMALL_TEX_STATS[0].load(Ordering::Relaxed), nmat_mid);
+    assert_eq!(DEFERRED_SMALL_TEX_STATS[2].load(Ordering::Relaxed), ended_mid - 1);
+
+    // Cleanup `key_norm`.
+    let _ = forget_deferred_with_bytes(key_norm);
+}
+
+/// Claude #4168-8: verify `overlapping_deferred_placeholders` skips `prefer_small_tex` and that
+/// `title_textures::retire_overlapping` retires its entry just like an eager `small_tex` texture.
+#[test]
+fn q8_target_placement_skips_prefer_small_tex_in_overlap_and_retires_in_title_textures() {
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dev_key = 0x710D_0001usize;
+    let key_stx = 0x710D_0002usize;
+    let va = 0x4500_0000usize;
+    let e = DeferredEntry {
+        dev_key,
+        va,
+        desc: D3D12_RESOURCE_DESC::default(),
+        initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        console_bytes: Some(PAGE as u64),
+        placeholder_array: 1,
+        prefer_committed: false,
+        prefer_small_tex: true,
+        is_castable_alias: false,
+        ever_materialized: false,
+        ended_saved_bytes: 0,
+        oom_retry_after: None,
+        deferred_bytes: PAGE as u64,
+        committed_bytes: 0,
+        materialized: None,
+        materialized_reserved: false,
+        materialized_l0: false,
+        texels: None,
+        touch_mask: 0,
+        min_srv_mip: None,
+        whole_upload_due: false,
+    };
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        d.get_or_insert_with(HashMap::new).insert(key_stx, e);
+        DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let targets = HashSet::from([va]);
+    assert!(
+        !overlapping_deferred_placeholders(dev_key, &targets).contains(&key_stx),
+        "prefer_small_tex placeholder must not be force-materialized by overlapping_deferred_placeholders"
+    );
+
+    let mut d = [0u8; 0x38];
+    d[0..4].copy_from_slice(&3u32.to_le_bytes());
+    d[0x10..0x18].copy_from_slice(&64u64.to_le_bytes());
+    d[0x18..0x1C].copy_from_slice(&64u32.to_le_bytes());
+    d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+    d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
+    d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
+    d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+    let tex = std::sync::Arc::new(crate::hle::xg::Texture::new(&d).unwrap());
+    crate::hle::d3d12x::title_textures::register_test_active_entry(
+        key_stx,
+        va,
+        tex,
+        false,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    assert!(!crate::hle::d3d12x::title_textures::overlapping(va, PAGE).is_empty());
+    unsafe { crate::hle::d3d12x::title_textures::retire_overlapping(va, PAGE) };
+    assert!(
+        crate::hle::d3d12x::title_textures::overlapping(va, PAGE).is_empty(),
+        "retire_overlapping must retire CPU-upload tracking of overlapping prefer_small_tex entry"
+    );
+    let _ = forget_deferred_with_bytes(key_stx);
+}
+
+#[test]
+fn deferred_placeholder_desc_keeps_4x4_for_1x1_non_bc_texture() {
+    let mut desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Alignment: 0,
+        Width: 1,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_TYPELESS,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+    };
+    let ph = deferred_placeholder_desc(&desc).expect("1x1 R32G32_TYPELESS must be deferrable");
+    assert_eq!((ph.Width, ph.Height, ph.DepthOrArraySize), (4, 4, 1));
+    desc.DepthOrArraySize = 6;
+    let ph_cube = deferred_placeholder_desc(&desc).expect("cube must be deferrable");
+    assert_eq!((ph_cube.Width, ph_cube.Height, ph_cube.DepthOrArraySize), (4, 4, 6));
+}
+
+/// `rev#4219` (d): armed GPU wait that never completes + old texture (>= 2 s) must still wait
+/// up to the bounded limit (`~25 ms`) instead of skipping at 0 ms, return `TimedOut` without
+/// deadlocking, and leave the texture queued.
+#[test]
+fn present_srv_rewrite_with_never_completing_armed_wait_and_old_texture_returns_within_limit_and_stays_queued() {
+    use std::sync::atomic::Ordering;
+    let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for armed-wait SRV rewrite test");
+        return;
+    };
+    let prev_deferred = DEFERRED_LAZY_FOR_TEST.swap(true, Ordering::SeqCst);
+    let prev_srv = SRV_TRACKING_FOR_TEST.swap(true, Ordering::SeqCst);
+    struct FlagsGuard(bool, bool);
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            DEFERRED_LAZY_FOR_TEST.store(self.0, Ordering::SeqCst);
+            SRV_TRACKING_FOR_TEST.store(self.1, Ordering::SeqCst);
+        }
+    }
+    let _flags = FlagsGuard(prev_deferred, prev_srv);
+    let fake_res = 0x7E57_A001usize;
+    let test_va = 0x7E57_A001_0000u64;
+    let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    super::super::super::list_x::arm_test_gpu_wait(test_va, fence, 1);
+    assert!(super::super::super::list_x::has_armed_gpu_waits());
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        d.get_or_insert_with(HashMap::new).insert(
+            fake_res,
+            DeferredEntry {
+                dev_key: 0x7E57_A001,
+                va: fake_res,
+                desc,
+                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                console_bytes: Some(64 << 10),
+                placeholder_array: 1,
+                prefer_committed: false,
+                prefer_small_tex: false,
+                is_castable_alias: false,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
+                deferred_bytes: 64 << 10,
+                committed_bytes: 0,
+                materialized: None,
+                materialized_reserved: false,
+                materialized_l0: false,
+                texels: None,
+                touch_mask: 0,
+                min_srv_mip: None,
+                whole_upload_due: false,
+            },
+        );
+        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    PENDING_DEFERRED_REWRITES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(fake_res, Instant::now() - Duration::from_secs(3));
+    PENDING_DEFERRED_REWRITES_ANY.store(true, Ordering::Release);
+
+    let (receipt, completed) = super::super::super::alloc_pool::submission_receipt_for_test(0, 1);
+    let epoch = reserve_shared_view_epoch();
+    attach_shared_view_epoch(epoch, receipt);
+
+    let start = Instant::now();
+    let res = unsafe {
+        flush_deferred_srv_rewrites_at_present_for_test(Duration::from_millis(25), |_, _| {
+            panic!("must not rewrite while epoch is incomplete");
+        })
+    };
+    let elapsed = start.elapsed();
+
+    completed.store(1, Ordering::Release);
+    let queued = PENDING_DEFERRED_REWRITES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&fake_res));
+    if let Some(m) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
+        m.remove(&fake_res);
+    }
+    if let Some(m) = DEFERRED.lock().unwrap().as_mut() {
+        if m.remove(&fake_res).is_some() {
+            DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    super::super::super::list_x::clear_test_gpu_wait(test_va);
+
+    assert_eq!(res, Err(QuiesceError::TimedOut));
+    assert!(queued, "old texture must remain queued after bounded wait timeout");
+    assert!(
+        elapsed >= Duration::from_millis(15),
+        "old texture (>=2s) with armed wait must actually wait up to limit instead of skipping at 0ms (got {elapsed:?})"
+    );
+    assert!(elapsed < Duration::from_millis(500), "must return promptly within bound (got {elapsed:?})");
+}
+
+/// `rev#4219` (d): armed GPU wait whose fence has ALREADY completed must be pruned before the
+/// rewrite gate check, allowing even a fresh (< 2 s) texture to rewrite immediately.
+#[test]
+fn present_srv_rewrite_prunes_already_completed_armed_wait_and_rewrites_texture() {
+    use std::sync::atomic::Ordering;
+    let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for completed armed-wait SRV rewrite test");
+        return;
+    };
+    let prev_deferred = DEFERRED_LAZY_FOR_TEST.swap(true, Ordering::SeqCst);
+    let prev_srv = SRV_TRACKING_FOR_TEST.swap(true, Ordering::SeqCst);
+    struct FlagsGuard(bool, bool);
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            DEFERRED_LAZY_FOR_TEST.store(self.0, Ordering::SeqCst);
+            SRV_TRACKING_FOR_TEST.store(self.1, Ordering::SeqCst);
+        }
+    }
+    let _flags = FlagsGuard(prev_deferred, prev_srv);
+    let fake_res = 0x7E57_A002usize;
+    let test_va = 0x7E57_A002_0000u64;
+    let fence: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    unsafe { fence.Signal(1) }.unwrap();
+    let pruned_before = super::super::super::list_x::stale_armed_waits_pruned();
+    super::super::super::list_x::arm_test_gpu_wait(test_va, fence, 1);
+    assert!(super::super::super::list_x::has_armed_gpu_waits());
+
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        d.get_or_insert_with(HashMap::new).insert(
+            fake_res,
+            DeferredEntry {
+                dev_key: 0x7E57_A002,
+                va: fake_res,
+                desc,
+                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                console_bytes: Some(64 << 10),
+                placeholder_array: 1,
+                prefer_committed: false,
+                prefer_small_tex: false,
+                is_castable_alias: false,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
+                deferred_bytes: 64 << 10,
+                committed_bytes: 0,
+                materialized: None,
+                materialized_reserved: false,
+                materialized_l0: false,
+                texels: None,
+                touch_mask: 0,
+                min_srv_mip: None,
+                whole_upload_due: false,
+            },
+        );
+        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    PENDING_DEFERRED_REWRITES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(fake_res, Instant::now() - Duration::from_millis(300));
+    PENDING_DEFERRED_REWRITES_ANY.store(true, Ordering::Release);
+
+    let res = unsafe {
+        flush_deferred_srv_rewrites_at_present_for_test(Duration::from_millis(25), |targets, _| {
+            u64::from(targets.contains_key(&fake_res))
+        })
+    };
+    let still_armed = super::super::super::list_x::has_armed_gpu_waits();
+    let pruned_after = super::super::super::list_x::stale_armed_waits_pruned();
+    let queued = PENDING_DEFERRED_REWRITES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&fake_res));
+    if let Some(m) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
+        m.remove(&fake_res);
+    }
+    if let Some(m) = DEFERRED.lock().unwrap().as_mut() {
+        if m.remove(&fake_res).is_some() {
+            DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    super::super::super::list_x::clear_test_gpu_wait(test_va);
+
+    assert_eq!(res, Ok(1), "fresh texture must rewrite once completed armed wait is pruned");
+    assert!(!still_armed, "completed armed wait must be pruned");
+    assert!(pruned_after > pruned_before, "stale_armed_waits_pruned counter must advance");
+    assert!(!queued, "rewritten texture must leave pending queue");
+}
+
+/// `rev#4223` Commit A: creating a new SRV on an already-ended deferred placeholder must return
+/// `NeedMaterialize` (not `Deferred`), increment `srv_on_ended_placeholder_count()`, and once
+/// `materialize_deferred(..., MaterializeWhy::View)` runs, resolve to `Materialized(real_res)`.
+#[test]
+fn new_srv_after_end_returns_need_materialize_and_revives_to_real_resource() {
+    use std::sync::atomic::Ordering;
+    let _guard = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no GPU for new_srv_after_end test");
+        return;
+    };
+    let prev_deferred = DEFERRED_LAZY_FOR_TEST.swap(true, Ordering::SeqCst);
+    let prev_srv = SRV_TRACKING_FOR_TEST.swap(true, Ordering::SeqCst);
+    struct FlagsGuard(bool, bool);
+    impl Drop for FlagsGuard {
+        fn drop(&mut self) {
+            DEFERRED_LAZY_FOR_TEST.store(self.0, Ordering::SeqCst);
+            SRV_TRACKING_FOR_TEST.store(self.1, Ordering::SeqCst);
+        }
+    }
+    let _flags = FlagsGuard(prev_deferred, prev_srv);
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut ph: Option<ID3D12Resource> = None;
+    let mut real: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut ph).unwrap();
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut real).unwrap();
+    }
+    let ph = ph.unwrap();
+    let real = real.unwrap();
+    let fake_res = ph.as_raw() as usize;
+    let dev_key = dev.as_raw() as usize;
+    {
+        let mut d = DEFERRED.lock().unwrap();
+        d.get_or_insert_with(HashMap::new).insert(
+            fake_res,
+            DeferredEntry {
+                dev_key,
+                va: fake_res,
+                desc,
+                initial_state: D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                console_bytes: Some(16 << 10),
+                placeholder_array: 1,
+                prefer_committed: true,
+                prefer_small_tex: false,
+                is_castable_alias: false,
+                ever_materialized: true,
+                ended_saved_bytes: 16 << 10,
+                oom_retry_after: None,
+                deferred_bytes: 16 << 10,
+                committed_bytes: 0,
+                materialized: None,
+                materialized_reserved: false,
+                materialized_l0: false,
+                texels: None,
+                touch_mask: 0,
+                min_srv_mip: None,
+                whole_upload_due: false,
+            },
+        );
+        DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    let before = srv_on_ended_placeholder_count();
+    let action_ended = resolve_deferred_for_srv(fake_res, None);
+    let after = srv_on_ended_placeholder_count();
+    let action_retry = resolve_deferred_for_srv_counting(fake_res, None, false);
+    let after_retry = srv_on_ended_placeholder_count();
+
+    // Simulate materialization completing and verify resolve returns Materialized(real).
+    if let Some(e) = DEFERRED.lock().unwrap().as_mut().and_then(|m| m.get_mut(&fake_res)) {
+        e.materialized = Some(real.clone());
+    }
+    let action_mat = resolve_deferred_for_srv(fake_res, None);
+
+    if let Some(m) = DEFERRED.lock().unwrap().as_mut() {
+        if m.remove(&fake_res).is_some() {
+            DEFERRED_LIVE_COUNT.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    assert!(matches!(action_ended, DeferredSrvAction::NeedMaterialize));
+    assert!(matches!(action_retry, DeferredSrvAction::NeedMaterialize));
+    assert_eq!(after, before + 1);
+    assert_eq!(after_retry, after, "retry check must not double-count ended SRV");
+    assert!(matches!(action_mat, DeferredSrvAction::Materialized(r) if r.as_raw() == real.as_raw()));
 }

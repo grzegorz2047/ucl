@@ -221,22 +221,32 @@ use state::*;
 pub use state::{on_create, reset_x};
 #[cfg(feature = "pipeline-resolution-bench")]
 pub use state::EmissionBookkeepingBench;
+pub(super) use barriers_and_copies::{copy_texture_region_is_partial, copy_texture_region_realigned, deferred_skip_counts};
 pub(super) use state::{
-    Deferred, any_recording_poisoned, clear_segment_state, clear_texture_transitions, execute_bundle,
-    note_shared_view_heap_use, note_texture_transitions, on_allocator_release, on_console_list_create,
-    on_create_with_backing, on_execute_bundle, on_release, poison_recording, record_native_generation,
-    record_sparse_read, recording_poisoned, reset_pc, resolve_and_record_pipeline_wait, retain_depth_uav_resources,
+    Deferred, any_recording_poisoned, clear_list_named_resources, clear_segment_state,
+    clear_texture_transitions, clear_texture_writes, collect_target_uses_into, execute_bundle,
+    note_list_named_many_use, note_list_named_use, note_shared_view_heap_use,
+    note_texture_transitions, note_texture_write_with_whole, on_allocator_release,
+    on_console_list_create, on_create_with_backing, on_execute_bundle, on_lists_submitted,
+    on_release, poison_recording, record_native_generation, record_sparse_read, record_target_use,
+    record_target_use_with_kind, record_target_uses, record_target_uses_with_kind,
+    recording_poisoned, reset_pc, resolve_and_record_pipeline_wait, retain_depth_uav_resources,
+    try_count_recorded_lists_referencing,
 };
 #[cfg(test)]
-pub(super) use state::{bound_pipeline_for_test, has_list_state, native_generation_count_for_test};
+pub(super) use state::{
+    bound_pipeline_for_test, clear_target_uses_for_test, has_list_state,
+    native_generation_count_for_test,
+};
 
 mod sync_graph;
 use sync_graph::*;
 pub(super) use sync_graph::{
-    break_cycles_before_title_signal, has_armed_gpu_waits, note_title_queue_signal, note_title_queue_wait,
+    break_cycles_before_title_signal, has_armed_gpu_waits, note_title_queue_signal,
+    note_title_queue_wait, prune_and_count_armed_gpu_waits, stale_armed_waits_pruned,
 };
 #[cfg(test)]
-pub(super) use sync_graph::forget_title_fence_for_test;
+pub(super) use sync_graph::{arm_test_gpu_wait, clear_test_gpu_wait, forget_title_fence_for_test};
 
 mod sync_watchdog;
 use sync_watchdog::*;
@@ -255,16 +265,25 @@ pub(super) use submission::{
     submit_title_chunk_gated,
 };
 
+#[cfg(test)]
+pub(super) use submission::{RAN, WATCHED};
+pub(super) use submission::mapped_after_wait;
+
 mod kickoff;
 use kickoff::*;
 pub use kickoff::kickoff_x;
+pub(super) use kickoff::kickoff_texture_write_count;
 pub(super) use kickoff::{defer_retained, in_deferred_native_reset, record_deferred, reset_stand_in, wait32_x, wait64_x};
 #[cfg(all(test, feature = "t-d3d12x-bind-pso"))]
 pub(super) use kickoff::reset_deferred_segment;
+#[cfg(test)]
+pub(super) use kickoff::move_list_state_for_test;
 
 mod memory_ops;
 use memory_ops::*;
 pub use memory_ops::write32_bottom_x;
+#[cfg(test)]
+pub(super) use memory_ops::BOTTOM_TIMESTAMPS;
 pub(super) use memory_ops::{
     copy_memory_x, copy_scratch_submitted, fill128_x, fill32_x, fill64_x, write32_bottom_of_shader_x,
     write32_top_x, write64_bottom_x, write64_top_x,
@@ -293,15 +312,82 @@ pub(super) use va_bindings::{
 pub(super) use va_bindings::{ensure_view_heap_with, set_bound_heaps_for_test};
 
 /// Count of PC command-list `Close()` failures across title lists, DMA lists, mid-list splits,
-/// and `KickoffX` (surfaced in telemetry so any non-zero count is caught immediately).
+/// console lists, UCL-internal lists, and `KickoffX` (surfaced loudly in telemetry).
 static CLOSE_FAILURES: AtomicU64 = AtomicU64::new(0);
+static FIRST_CLOSE_FAILURE: Mutex<Option<String>> = Mutex::new(None);
+#[cfg(test)]
+pub(in crate::hle::d3d12x) static CLOSE_FAILURE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+pub(in crate::hle::d3d12x) fn note_close_failure_detail(
+    site: &str,
+    list: usize,
+    list_type: i32,
+    hr: i32,
+) -> u64 {
+    let n = CLOSE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Ok(mut first) = FIRST_CLOSE_FAILURE.lock() {
+        if first.is_none() {
+            *first = Some(format!("{site} list={list:#x} type={list_type} hr={hr:#x}"));
+        }
+    }
+    n
+}
+
+#[allow(dead_code)]
 pub(in crate::hle::d3d12x) fn note_close_failure() -> u64 {
-    CLOSE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1
+    note_close_failure_detail("unknown", 0, -1, 0)
 }
 
 pub(in crate::hle::d3d12x) fn close_failures() -> u64 {
     CLOSE_FAILURES.load(Ordering::Relaxed)
+}
+
+pub(in crate::hle::d3d12x) fn first_close_failure() -> Option<String> {
+    FIRST_CLOSE_FAILURE.lock().ok().and_then(|g| g.clone())
+}
+
+pub(in crate::hle::d3d12x) fn log_close_failure_summary() {
+    let n = close_failures();
+    if n > 0 {
+        let first = first_close_failure();
+        crate::xlog_warn!(
+            "D3D12.X: RUN SUMMARY WARNING: {n} command-list Close() failure(s) (first: {})",
+            first.as_deref().unwrap_or("none")
+        );
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn snapshot_close_failures_for_test() -> (u64, Option<String>) {
+    (
+        CLOSE_FAILURES.load(Ordering::Relaxed),
+        FIRST_CLOSE_FAILURE.lock().unwrap().clone(),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn restore_close_failures_for_test(prev: (u64, Option<String>)) {
+    *FIRST_CLOSE_FAILURE.lock().unwrap() = prev.1;
+    CLOSE_FAILURES.store(prev.0, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn close_failure_detail_records_first_and_counts_all() {
+    let _guard = CLOSE_FAILURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let prev_n = CLOSE_FAILURES.load(Ordering::Relaxed);
+    let prev_first = FIRST_CLOSE_FAILURE.lock().unwrap().take();
+    assert_eq!(first_close_failure(), None);
+    let n1 = note_close_failure_detail("ucl_list", 0x1111, 0, -0x7ff8_ffa9);
+    let n2 = note_close_failure_detail("title_list", 0x2222, 2, -0x7fff_bffe);
+    assert_eq!(n1, prev_n + 1);
+    assert_eq!(n2, prev_n + 2);
+    assert_eq!(
+        first_close_failure().as_deref(),
+        Some("ucl_list list=0x1111 type=0 hr=0x80070057")
+    );
+    *FIRST_CLOSE_FAILURE.lock().unwrap() = prev_first;
+    CLOSE_FAILURES.store(prev_n, Ordering::Relaxed);
 }
 
 mod graphics_state;

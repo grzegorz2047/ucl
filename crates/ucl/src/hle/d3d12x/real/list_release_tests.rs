@@ -172,6 +172,7 @@ fn pc_forwarded_gpu_write_hooks_mark_uav_dirty_and_forward_args() {
     unsafe {
         super::super::bind::clear_uav_dirty(this);
         assert!(!super::super::bind::is_uav_dirty(this));
+        super::super::sparse::NAMED.with(|n| n.take());
         cl_copy_tiles(
             this,
             0x1111usize as *mut c_void,
@@ -182,6 +183,8 @@ fn pc_forwarded_gpu_write_hooks_mark_uav_dirty_and_forward_args() {
             D3D12_TILE_COPY_FLAGS(2),
         );
         assert!(super::super::bind::is_uav_dirty(this), "CopyTiles must mark uav_dirty");
+        let l = this as usize;
+        assert_eq!(super::super::sparse::NAMED.with(|n| n.take()), [(l, 0x2222), (l, 0x1111)], "both may lack memory");
         assert_eq!(
             *list.copy_tiles.lock().unwrap(),
             vec![(
@@ -216,6 +219,7 @@ fn pc_forwarded_gpu_write_hooks_mark_uav_dirty_and_forward_args() {
             dep_range_arr.as_ptr(),
         );
         assert!(super::super::bind::is_uav_dirty(this), "AtomicCopyBufferUINT must mark uav_dirty");
+        assert_eq!(super::super::sparse::NAMED.with(|n| n.take()), [(l, 0x5555), (l, 0x6666)]);
         assert_eq!(
             *list.atomic32.lock().unwrap(),
             vec![(
@@ -242,6 +246,7 @@ fn pc_forwarded_gpu_write_hooks_mark_uav_dirty_and_forward_args() {
             dep_range_arr.as_ptr(),
         );
         assert!(super::super::bind::is_uav_dirty(this), "AtomicCopyBufferUINT64 must mark uav_dirty");
+        assert_eq!(super::super::sparse::NAMED.with(|n| n.take()), [(l, 0x7777), (l, 0x8888)]);
         assert_eq!(
             *list.atomic64.lock().unwrap(),
             vec![(

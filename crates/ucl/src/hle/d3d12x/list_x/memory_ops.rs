@@ -3,7 +3,7 @@ use super::*;
 
 /// Write64BitValueBottomOfPipeX flags 1 / 2, Write64BitValueTopOfPipeX flags 4 / 8: the value
 /// written is a GPU / system timestamp
-pub(super) const BOTTOM_TIMESTAMPS: u32 = 0x3;
+pub(in crate::hle::d3d12x) const BOTTOM_TIMESTAMPS: u32 = 0x3;
 
 pub(super) const TOP_TIMESTAMPS: u32 = 0xC;
 
@@ -388,6 +388,7 @@ pub(super) unsafe fn write(list: *mut c_void, va: u64, words: &[u32], mode: D3D1
         return warn(&N, what, format_args!("{va:#x} is not {n}-byte aligned"));
     }
     // (in a GPU view: on its tiles, and the CPU view gets the value after the submit)
+    super::super::sparse::note_tile_write(list as usize, va, n);
     super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, n);
     let (Some((d, _)), Some(at)) = (real::uma_window_buffer_gpu(va as usize, n as usize), real::uma_va_of(va as usize)) else {
         // the title's own memory: written by the CPU once the GPU is there (never a GPU view)
@@ -484,6 +485,7 @@ unsafe fn timestamp(list: *mut c_void, va: u64, what: &str) {
         return warn(&N, what, format_args!("{va:#x} is not 8-byte aligned"));
     }
     // (in a GPU view: resolved into its tile, read back to the CPU view after the submit)
+    super::super::sparse::note_tile_write(list as usize, va, 8);
     super::super::bind::want_view(super::super::gpu_view_demand::Path::MemoryOp, va, 8);
     let uma_dst = real::uma_window_buffer_gpu(va as usize, 8);
     if uma_dst.is_none() && !super::super::cpu_writes::writable(va as usize, 8) {

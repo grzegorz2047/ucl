@@ -173,8 +173,10 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
     super::super::super::bind::seed_reset_state_for_test(list, 0x111, 0x222, vec![0x4444]);
     RESET_TEST_REPLACEMENT_VT.store(replacement as u64, Ordering::SeqCst);
 
+    super::super::super::sparse::name_for_test(key);
     RESET_TEST_HR.store(0x8000_4005, Ordering::SeqCst);
     assert!(unsafe { reset_x(list, 0x333, 0x555) } < 0);
+    assert!(super::super::super::sparse::names_anything(key), "the old recording may still be submitted");
     let failed_backing = super::super::super::alloc_pool::recording_backing_for_test(key);
     assert_eq!(object[0], ext);
     LISTS.with_if_present(key, |s| {
@@ -194,6 +196,7 @@ fn reset_commits_state_only_after_native_success_and_always_restores_vtable() {
 
     RESET_TEST_HR.store(0, Ordering::SeqCst);
     assert_eq!(unsafe { reset_x(list, 0x333, 0x555) }, 0);
+    assert!(!super::super::super::sparse::names_anything(key));
     let successful_backing = super::super::super::alloc_pool::recording_backing_for_test(key);
     assert_eq!(object[0], ext);
     LISTS.with_if_present(key, |s| {

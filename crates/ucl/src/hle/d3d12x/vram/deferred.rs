@@ -23,10 +23,22 @@ pub(super) struct DeferredEntry {
     /// True for small below-threshold textures (`UCL_VRAM_DEFERRED_SMALL_MIN_KB`) that skip
     /// `CreateReservedResource` and materialize directly as `CreateCommittedResource`.
     pub(super) prefer_committed: bool,
+    /// True for 2D `small_tex`-eligible textures (`UCL_DEFER_SMALL_TEX=1`) that stay on the 4x4
+    /// placeholder and materialize directly onto a 4 KiB `small_tex` heap (never falling back to
+    /// 64 KiB committed under OOM).
+    pub(super) prefer_small_tex: bool,
     /// True when this entry is a zero-VRAM single-resource castable alias whose `materialized`
     /// points directly at an adopted GPU-owned primary (`castable_alias`). Never touches
     /// `DEFERRED_STATS`, `placements`, or `forget_pages` on teardown.
     pub(super) is_castable_alias: bool,
+    /// True once this placeholder has materialized at least once (separates `never_materialized`
+    /// MB from `ended` MB after `dead_textures` unmaterializes it; Req (g)).
+    pub(super) ever_materialized: bool,
+    /// Bytes saved while currently in the `ended` state (for exact `ended` MB subtraction on comeback/destroy).
+    pub(super) ended_saved_bytes: u64,
+    /// Backoff gate after a failed `small_tex` materialization under OOM/no-slot (Req (e)):
+    /// `(retry_after, reclaim_open_epoch, small_tex_free_epoch)`.
+    pub(super) oom_retry_after: Option<(std::time::Instant, u64, u64)>,
     /// Estimated console bytes held off VRAM while unmaterialized (used for small→committed telemetry).
     pub(super) deferred_bytes: u64,
     /// PC committed bytes allocated on materialization (for `prefer_committed` telemetry).
@@ -63,10 +75,22 @@ pub(super) static DEFERRED_LIVE_COUNT: std::sync::atomic::AtomicUsize = std::syn
 /// `[3]` materialized total, `[4]` SRV slots rewritten total (all deferred), `[5]` destroyed while deferred.
 pub(super) static DEFERRED_STATS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 /// Small (committed-target, `UCL_VRAM_DEFERRED_SMALL_MIN_KB`) deferred stats:
-/// `[0]` live unmaterialized, `[1]` live committed, `[2]` created total,
+/// `[0]` live never-materialized, `[1]` live committed, `[2]` created total,
 /// `[3]` materialized (committed) total, `[4]` destroyed while deferred,
-/// `[5]` live unmaterialized console bytes saved, `[6]` live committed PC bytes.
+/// `[5]` live never-materialized console bytes saved, `[6]` live committed PC bytes.
 pub(super) static DEFERRED_SMALL_STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
+/// Small committed textures currently in the `ended` state: `[0]` count, `[1]` saved bytes.
+pub(super) static DEFERRED_SMALL_ENDED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Deferred `small_tex` stats (`UCL_DEFER_SMALL_TEX=1`):
+/// `[0]` never-mat live count, `[1]` never-mat live bytes,
+/// `[2]` ended live count, `[3]` ended live bytes,
+/// `[4]` placed live count, `[5]` placed live bytes,
+/// `[6]` created total, `[7]` placed total,
+/// `[8]` destroyed while never-mat, `[9]` destroyed while ended,
+/// `[10]` OOM/no-slot stayed placeholder.
+pub(super) static DEFERRED_SMALL_TEX_STATS: [std::sync::atomic::AtomicU64; 11] = [const { std::sync::atomic::AtomicU64::new(0) }; 11];
+/// OOM retry backoff window when `small_tex::place_unadopted` fails under pressure (Req (e)).
+const SMALL_TEX_OOM_BACKOFF: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// What made a deferred placeholder get its real resource (`materialize_deferred`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -96,17 +120,372 @@ impl MaterializeWhy {
 }
 
 /// Materializations by `MaterializeWhy` (only the call that created the real resource counts):
-/// `[0]` large (reserved-target) deferred textures, `[1]` small ones (`prefer_committed`).
-static MATERIALIZE_WHY: [[std::sync::atomic::AtomicU64; 8]; 2] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 2];
+/// `[0]` large (reserved-target), `[1]` small->committed, `[2]` small->small_tex.
+static MATERIALIZE_WHY: [[std::sync::atomic::AtomicU64; 8]; 3] = [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 3];
+/// GPU-write materializations split by whether the copy overwrote the whole subresource or only a
+/// sub-box (partial copies requeue a whole CPU upload first so recycled tiles never leak into title
+/// memory on readback).
+static DEFERRED_GPU_WRITE_WHOLE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFERRED_GPU_WRITE_PARTIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFERRED_GPU_WRITE_MULTI_SUB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DEFERRED_GPU_WRITE_MULTI_SUB_UNWRITTEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_INIT_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_INIT_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_RESIDUAL_OK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_RESIDUAL_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_RESIDUAL_PUT_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_DROPPED_UNPAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_SKIP_NON_CPU_BACKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_SKIP_SHADOWED_SHARED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_SKIP_ALIASED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static OWED_SKIP_UNMAPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Pending multi-subresource GPU-write materializations awaiting their first submitted write
+/// (`res -> total_subresource_count`).
+static GPU_WRITE_MULTI_PENDING: Mutex<Option<HashMap<usize, u32>>> = Mutex::new(None);
+
+/// Per-texture subresource initialization debt: subresources whose backing memory was allocated
+/// without content (recycled pool tiles or committed heap) and must be initialized from title CPU
+/// memory on `OWN_UPLOADS` before the next GPU write executes.
+/// Leaf lock only (never acquire `PAGES`, `DEFERRED`, or `TEXTURES` while holding `OWED_INIT`).
+#[derive(Clone, Debug, Default)]
+struct OwedSubresources {
+    mask_lo: u64,
+    extra: Vec<u32>,
+    subresource_count: u32,
+}
+
+impl OwedSubresources {
+    fn new(subresource_count: u32) -> Self {
+        Self { mask_lo: 0, extra: Vec::new(), subresource_count: subresource_count.max(1) }
+    }
+
+    fn insert(&mut self, sub: u32) {
+        if sub < 64 {
+            self.mask_lo |= 1u64 << sub;
+        } else if !self.extra.contains(&sub) {
+            self.extra.push(sub);
+        }
+    }
+
+    fn add_all(&mut self, count: u32) {
+        let n = count.max(1);
+        self.subresource_count = self.subresource_count.max(n);
+        if n >= 64 {
+            self.mask_lo = u64::MAX;
+            for s in 64..n {
+                self.insert(s);
+            }
+        } else {
+            self.mask_lo |= (1u64 << n) - 1;
+        }
+    }
+
+    fn add_levels(&mut self, mips: u32, array: u32, levels: &[u32]) {
+        let m = mips.max(1);
+        let a = array.max(1);
+        self.subresource_count = self.subresource_count.max(m.saturating_mul(a));
+        for slice in 0..a {
+            for &lv in levels {
+                if lv < m {
+                    self.insert(slice * m + lv);
+                }
+            }
+        }
+    }
+
+    fn contains(&self, sub: u32) -> bool {
+        if sub < 64 {
+            (self.mask_lo & (1u64 << sub)) != 0
+        } else {
+            self.extra.contains(&sub)
+        }
+    }
+
+    fn clear_sub(&mut self, sub: u32) {
+        if sub < 64 {
+            self.mask_lo &= !(1u64 << sub);
+        } else {
+            self.extra.retain(|&s| s != sub);
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mask_lo == 0 && self.extra.is_empty()
+    }
+
+    fn to_vec(&self) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut m = self.mask_lo;
+        while m != 0 {
+            let bit = m.trailing_zeros();
+            out.push(bit);
+            m &= m - 1;
+        }
+        if !self.extra.is_empty() {
+            out.extend_from_slice(&self.extra);
+            out.sort_unstable();
+            out.dedup();
+        }
+        out
+    }
+}
+
+static OWED_INIT: Mutex<Option<HashMap<usize, OwedSubresources>>> = Mutex::new(None);
+static OWED_INIT_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub(in crate::hle::d3d12x) fn desc_subresource_count(desc: &D3D12_RESOURCE_DESC) -> u32 {
+    let mips = desc.MipLevels.max(1) as u32;
+    let array = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        desc.DepthOrArraySize.max(1) as u32
+    };
+    mips.saturating_mul(array)
+}
+
+#[inline]
+pub(in crate::hle::d3d12x) fn any_owed_init() -> bool {
+    OWED_INIT_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
+#[inline]
+pub(in crate::hle::d3d12x) fn has_owed_init(res: usize) -> bool {
+    if res == 0 || !any_owed_init() {
+        return false;
+    }
+    OWED_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&res))
+}
+
+pub(in crate::hle::d3d12x) fn owed_subresources(res: usize) -> Vec<u32> {
+    if res == 0 || !any_owed_init() {
+        return Vec::new();
+    }
+    OWED_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&res))
+        .map_or_else(Vec::new, OwedSubresources::to_vec)
+}
+
+pub(in crate::hle::d3d12x) fn owed_init_keys() -> Vec<usize> {
+    if !any_owed_init() {
+        return Vec::new();
+    }
+    OWED_INIT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |m| m.keys().copied().collect())
+}
+
+pub(in crate::hle::d3d12x) fn mark_owed_all(res: usize, subresource_count: u32) {
+    if res == 0 {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    let entry = map.entry(res).or_insert_with(|| OwedSubresources::new(subresource_count));
+    entry.add_all(subresource_count);
+    OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+}
+
+pub(in crate::hle::d3d12x) fn mark_owed_levels(res: usize, mips: u32, array: u32, levels: &[u32]) {
+    if res == 0 || levels.is_empty() {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(HashMap::new);
+    let entry = map
+        .entry(res)
+        .or_insert_with(|| OwedSubresources::new(mips.max(1).saturating_mul(array.max(1))));
+    entry.add_levels(mips, array, levels);
+    OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+}
+
+pub(in crate::hle::d3d12x) fn clear_owed_subresources(res: usize, subs: &[u32]) {
+    if res == 0 || subs.is_empty() || !any_owed_init() {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_mut() else { return };
+    if let Some(entry) = map.get_mut(&res) {
+        for &s in subs {
+            entry.clear_sub(s);
+        }
+        if entry.is_empty() {
+            map.remove(&res);
+        }
+        OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+pub(in crate::hle::d3d12x) fn clear_owed_all(res: usize) {
+    if res == 0 || !any_owed_init() {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut() {
+        if map.remove(&res).is_some() {
+            OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Clear all owed subresources of `res` because a write covering all subresources was submitted;
+/// when `!overwrites_whole`, count any still-owed subresources as dropped unpaid (`rev#4207` #2).
+pub(in crate::hle::d3d12x) fn clear_owed_all_for_submitted_write(res: usize, overwrites_whole: bool) {
+    if res == 0 || !any_owed_init() {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut() {
+        if let Some(entry) = map.remove(&res) {
+            if !overwrites_whole && !entry.is_empty() {
+                OWED_DROPPED_UNPAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// Clear `subs` of `res` because a write covering those subresources was submitted; when
+/// `!overwrites_whole`, count any still-owed subresource removed here as dropped unpaid (`rev#4207` #2).
+pub(in crate::hle::d3d12x) fn clear_owed_subresources_for_submitted_write(res: usize, subs: &[u32], overwrites_whole: bool) {
+    if res == 0 || subs.is_empty() || !any_owed_init() {
+        return;
+    }
+    let mut g = OWED_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = g.as_mut() else { return };
+    if let Some(entry) = map.get_mut(&res) {
+        let mut unpaid = 0u64;
+        for &s in subs {
+            if entry.contains(s) && !overwrites_whole {
+                unpaid += 1;
+            }
+            entry.clear_sub(s);
+        }
+        if unpaid > 0 {
+            OWED_DROPPED_UNPAID.fetch_add(unpaid, std::sync::atomic::Ordering::Relaxed);
+        }
+        if entry.is_empty() {
+            map.remove(&res);
+        }
+        OWED_INIT_COUNT.store(map.len(), std::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn owed_dropped_unpaid_for_test() -> u64 {
+    OWED_DROPPED_UNPAID.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_init_ok() {
+    OWED_INIT_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_init_failed() {
+    OWED_INIT_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_residual_ok() {
+    OWED_RESIDUAL_OK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_residual_failed() {
+    OWED_RESIDUAL_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_residual_put_off() {
+    OWED_RESIDUAL_PUT_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn owed_residual_stats_for_test() -> (u64, u64, u64) {
+    (
+        OWED_RESIDUAL_OK.load(std::sync::atomic::Ordering::Relaxed),
+        OWED_RESIDUAL_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+        OWED_RESIDUAL_PUT_OFF.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_skip_non_cpu_backed() {
+    OWED_SKIP_NON_CPU_BACKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_skip_shadowed_shared() {
+    OWED_SKIP_SHADOWED_SHARED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(in crate::hle::d3d12x) fn note_owed_skip_unmapped() {
+    OWED_SKIP_UNMAPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn owed_init_stats() -> (u64, u64) {
+    (
+        OWED_INIT_OK.load(std::sync::atomic::Ordering::Relaxed),
+        OWED_INIT_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+pub(in crate::hle::d3d12x) fn note_gpu_write_first_submit(res: usize, written_all: bool, distinct_subs: usize) {
+    if res == 0 {
+        return;
+    }
+    let total = {
+        let mut g = GPU_WRITE_MULTI_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_mut().and_then(|m| m.remove(&res))
+    };
+    if let Some(sub_count) = total {
+        if !written_all && distinct_subs < sub_count as usize {
+            DEFERRED_GPU_WRITE_MULTI_SUB_UNWRITTEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// True ONLY when `resource` is ALREADY materialized with a pending `whole_upload_due` flag or
+/// carries an `OWED_INIT` subresource debt. NEVER returns true for never-materialized streaming
+/// textures (`entry.materialized.is_none()`), keeping normal first streaming uploads on the
+/// title's DIRECT queue (`rev#4204` §1).
+pub(in crate::hle::d3d12x) fn deferred_needs_own_queue_upload(resource: usize) -> bool {
+    if resource == 0 {
+        return false;
+    }
+    if has_owed_init(resource) {
+        return true;
+    }
+    if !any_deferred() {
+        return false;
+    }
+    lock_deferred()
+        .as_ref()
+        .and_then(|m| m.get(&resource))
+        .is_some_and(|e| e.materialized.is_some() && e.whole_upload_due)
+}
+
+pub(in crate::hle::d3d12x) fn deferred_gpu_write_copy_stats() -> (u64, u64) {
+    (
+        DEFERRED_GPU_WRITE_WHOLE.load(std::sync::atomic::Ordering::Relaxed),
+        DEFERRED_GPU_WRITE_PARTIAL.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
 /// `flush_deferred_srv_rewrites` stats: `[0]` flushes that ran, `[1]` total check/wait in µs,
 /// `[2]` longest check/wait in µs, `[3]` not quiet (re-queued for the next submission), `[4]` the
 /// longest a texture waited for its rewrite, in ms.
 pub(super) static REWRITE_WAITS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 /// `PresentX` deferred SRV rewrite drain telemetry counters (lock-free relaxed atomics):
 /// `[0]` nonzero drain attempts, `[1]` nonzero drain successes, `[2]` nonzero drain timeouts,
-/// `[3]` zero-wait probes, `[4]` 2 ms stale probes, `[5]` sync skips (`blocked_by_sync`).
-static PRESENT_REWRITE_STATS: [std::sync::atomic::AtomicU64; 6] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+/// `[3]` zero-wait probes, `[4]` 2 ms stale probes, `[5]` sync skips (`blocked_by_sync`),
+/// `[6]` adaptive drain attempts, `[7]` adaptive drain successes, `[8]` cumulative wait time (µs).
+static PRESENT_REWRITE_STATS: [std::sync::atomic::AtomicU64; 9] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct PresentRewriteStatsSnapshot {
@@ -116,23 +495,37 @@ struct PresentRewriteStatsSnapshot {
     zero_probes: u64,
     stale_probes: u64,
     sync_skips: u64,
+    adaptive_attempts: u64,
+    adaptive_succeeded: u64,
+    total_wait_us: u64,
 }
 
 fn record_present_rewrite_outcome(
-    stats: &[std::sync::atomic::AtomicU64; 6],
+    stats: &[std::sync::atomic::AtomicU64; 9],
     blocked_by_sync: bool,
     limit: std::time::Duration,
+    is_adaptive: bool,
     probe: std::time::Duration,
+    waited: std::time::Duration,
     result: &Result<u64, QuiesceError>,
 ) {
     use std::sync::atomic::Ordering::Relaxed;
+    if !waited.is_zero() {
+        stats[8].fetch_add(waited.as_micros().min(u64::MAX as u128) as u64, Relaxed);
+    }
     if blocked_by_sync {
         stats[5].fetch_add(1, Relaxed);
     } else if !limit.is_zero() {
         stats[0].fetch_add(1, Relaxed);
+        if is_adaptive {
+            stats[6].fetch_add(1, Relaxed);
+        }
         match result {
             Ok(_) => {
                 stats[1].fetch_add(1, Relaxed);
+                if is_adaptive {
+                    stats[7].fetch_add(1, Relaxed);
+                }
             }
             Err(QuiesceError::TimedOut) => {
                 stats[2].fetch_add(1, Relaxed);
@@ -147,7 +540,7 @@ fn record_present_rewrite_outcome(
 }
 
 fn present_rewrite_stats_snapshot(
-    stats: &[std::sync::atomic::AtomicU64; 6],
+    stats: &[std::sync::atomic::AtomicU64; 9],
 ) -> PresentRewriteStatsSnapshot {
     use std::sync::atomic::Ordering::Relaxed;
     PresentRewriteStatsSnapshot {
@@ -157,15 +550,33 @@ fn present_rewrite_stats_snapshot(
         zero_probes: stats[3].load(Relaxed),
         stale_probes: stats[4].load(Relaxed),
         sync_skips: stats[5].load(Relaxed),
+        adaptive_attempts: stats[6].load(Relaxed),
+        adaptive_succeeded: stats[7].load(Relaxed),
+        total_wait_us: stats[8].load(Relaxed),
     }
 }
 
-fn format_present_drain_stats(p: PresentRewriteStatsSnapshot) -> String {
+fn format_present_drain_stats(
+    p: PresentRewriteStatsSnapshot,
+    wall_ms: u64,
+    backlog_ms: u64,
+) -> String {
+    let wait_ms = p.total_wait_us / 1000;
+    let wait_share_pct = if wall_ms > 0 {
+        (p.total_wait_us as f64) / (wall_ms as f64 * 1000.0) * 100.0
+    } else {
+        0.0
+    };
     format!(
-        "present_drain(nonzero={} ok={} timeout={} zero_probes={} stale_probes={} sync_skips={})",
+        "present_drain(nonzero={} ok={} timeout={} adaptive={}/{} wait={}ms[{:.1}%] backlog={}ms zero_probes={} stale_probes={} sync_skips={})",
         p.nonzero_attempts,
         p.nonzero_succeeded,
         p.nonzero_timed_out,
+        p.adaptive_succeeded,
+        p.adaptive_attempts,
+        wait_ms,
+        wait_share_pct,
+        backlog_ms,
         p.zero_probes,
         p.stale_probes,
         p.sync_skips,
@@ -199,6 +610,12 @@ const PRESENT_FAST_REWRITE_ESCALATE_MS: u64 = 200;
 pub(super) const PRESENT_REWRITE_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
 const MIN_PRESENT_REWRITE_WAIT_MS: u64 = 1;
 const MAX_PRESENT_REWRITE_WAIT_MS: u64 = 2000;
+const ADAPTIVE_PRESENT_WAIT_MIN_AGE: std::time::Duration = ARMED_WAIT_OVERRIDE_AGE;
+const MAX_ADAPTIVE_PRESENT_WAIT_MS: u64 = 1500;
+const ADAPTIVE_PRESENT_COOLDOWN_MS: u64 = 5000;
+const ADAPTIVE_CREDIT_REFILL_DIV: u64 = 10;
+const MAX_FRAME_INTERVAL_SAMPLE_MS: u64 = 5000;
+const MIN_FRAME_INTERVAL_SAMPLE_MS: u64 = 16;
 /// Base minimum interval between fast `PresentX` quiescent drains (`200 ms -> 400 ms -> 800 ms`
 /// default on consecutive timeouts, overridden by `UCL_SRV_REWRITE_COOLDOWN_MS`, clamped to
 /// `50..=10000` ms, scaling `1x -> 2x -> 4x`, and resetting on any quiet flush).
@@ -233,6 +650,51 @@ fn midframe_rewrite_wait_forced() -> bool {
 fn srv_rewrite_clock_ms() -> u64 {
     static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// Minimum age before `flush_deferred_srv_rewrites_at_present` allows a bounded (`<= 25 ms`)
+/// quiescent drain despite genuinely armed cross-queue GPU waits (`rev#4219` b).
+pub(super) const ARMED_WAIT_OVERRIDE_AGE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Count of active `PresentX` SRV rewrite drains temporarily allowed to hold the drain gate while
+/// armed cross-queue GPU waits are present (bounded by `<= 25 ms` limit).
+static ALLOW_DRAIN_GATE_WITH_ARMED_WAITS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+pub(super) fn allow_drain_gate_with_armed_waits() -> bool {
+    ALLOW_DRAIN_GATE_WITH_ARMED_WAITS.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+struct ArmedWaitGateGuard {
+    active: bool,
+}
+
+impl ArmedWaitGateGuard {
+    fn enter(active: bool) -> Self {
+        if active {
+            ALLOW_DRAIN_GATE_WITH_ARMED_WAITS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+        Self { active }
+    }
+}
+
+impl Drop for ArmedWaitGateGuard {
+    fn drop(&mut self) {
+        if self.active {
+            ALLOW_DRAIN_GATE_WITH_ARMED_WAITS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+}
+
+/// Timestamp (`srv_rewrite_clock_ms()`) of the most recent successful SRV rewrite drain (`0` = none yet).
+static LAST_REWRITE_DRAIN_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Snapshot for frame dumps / `PICTURE-CHECK`: `(waiting_textures, oldest_waiting_ms, since_last_drain_s)`.
+pub(in crate::hle::d3d12x) fn deferred_srv_rewrite_picture_stats() -> (usize, u64, Option<f64>) {
+    let (waiting, oldest_ms) = pending_rewrite_snapshot();
+    let last = LAST_REWRITE_DRAIN_MS.load(std::sync::atomic::Ordering::Acquire);
+    let since_drain_s = (last != 0).then(|| srv_rewrite_clock_ms().saturating_sub(last) as f64 / 1000.0);
+    (waiting, oldest_ms, since_drain_s)
 }
 
 /// Timestamp (`srv_rewrite_clock_ms()`) of the most recent `PresentX` flush (`0` = none yet).
@@ -280,18 +742,246 @@ fn parse_present_rewrite_wait_ms(v: Option<&str>) -> u64 {
         .unwrap_or(PRESENT_REWRITE_WAIT.as_millis() as u64)
 }
 
-/// `UCL_SRV_REWRITE_WAIT_MS`: bounded quiescent drain window at `PresentX` in ms
-/// (default 25 ms, clamped to `1..=2000` ms).
-fn present_rewrite_wait() -> std::time::Duration {
-    static WAIT: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+/// Explicit `UCL_SRV_REWRITE_WAIT_MS` override if set and non-empty (`None` enables adaptive waits).
+fn explicit_present_rewrite_wait() -> Option<std::time::Duration> {
+    static WAIT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
     *WAIT.get_or_init(|| {
         let raw = std::env::var("UCL_SRV_REWRITE_WAIT_MS").ok();
-        let ms = parse_present_rewrite_wait_ms(raw.as_deref());
-        if raw.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-            crate::xlog_info!("D3D12.X: UCL_SRV_REWRITE_WAIT_MS={ms} ms for PresentX SRV rewrite drain");
-        }
-        std::time::Duration::from_millis(ms)
+        let trimmed = raw.as_deref().map(str::trim).filter(|s| !s.is_empty())?;
+        let parsed = trimmed.parse::<u64>().ok()?;
+        let ms = parsed.clamp(MIN_PRESENT_REWRITE_WAIT_MS, MAX_PRESENT_REWRITE_WAIT_MS);
+        crate::xlog_info!("D3D12.X: UCL_SRV_REWRITE_WAIT_MS={ms} ms for PresentX SRV rewrite drain (overrides adaptive)");
+        Some(std::time::Duration::from_millis(ms))
     })
+}
+
+/// `UCL_SRV_REWRITE_WAIT_MS`: bounded quiescent drain window at `PresentX` in ms
+/// (default 25 ms, clamped to `1..=2000` ms).
+#[cfg(test)]
+fn present_rewrite_wait() -> std::time::Duration {
+    explicit_present_rewrite_wait().unwrap_or(PRESENT_REWRITE_WAIT)
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PresentAdaptiveState {
+    first_present_at: Option<std::time::Instant>,
+    last_present_end: Option<std::time::Instant>,
+    frame_ema_ms: Option<u64>,
+    last_backlog_ms: u64,
+    last_ok_drain_ms: u64,
+    credit_ms: u64,
+    last_credit_at: Option<std::time::Instant>,
+    last_adaptive_at: Option<std::time::Instant>,
+    adaptive_consecutive_timeouts: u32,
+    total_wait_us: u64,
+}
+
+impl PresentAdaptiveState {
+    fn note_present_enter(&mut self, now: std::time::Instant) {
+        self.first_present_at.get_or_insert(now);
+        self.refill_credit(now);
+        if let Some(prev_end) = self.last_present_end {
+            let dt_ms = now.saturating_duration_since(prev_end).as_millis() as u64;
+            if dt_ms <= MAX_FRAME_INTERVAL_SAMPLE_MS {
+                let sample = dt_ms.clamp(MIN_FRAME_INTERVAL_SAMPLE_MS, 2000);
+                self.frame_ema_ms = Some(match self.frame_ema_ms {
+                    None => sample,
+                    Some(old) => (old.saturating_mul(3) + sample) / 4,
+                });
+            }
+        }
+    }
+
+    fn refill_credit(&mut self, now: std::time::Instant) {
+        match self.last_credit_at {
+            None => {
+                self.last_credit_at = Some(now);
+                self.credit_ms = 0;
+            }
+            Some(prev) => {
+                let dt_ms = now.saturating_duration_since(prev).as_millis() as u64;
+                let add = dt_ms / ADAPTIVE_CREDIT_REFILL_DIV;
+                if add > 0 {
+                    self.credit_ms = self
+                        .credit_ms
+                        .saturating_add(add)
+                        .min(MAX_ADAPTIVE_PRESENT_WAIT_MS);
+                    self.last_credit_at = Some(now);
+                }
+            }
+        }
+    }
+
+    fn spend_credit(&mut self, waited: std::time::Duration) {
+        self.credit_ms = self.credit_ms.saturating_sub(waited.as_millis() as u64);
+    }
+
+    fn note_present_exit(&mut self, end: std::time::Instant) {
+        self.last_present_end = Some(end);
+    }
+
+    fn wall_ms(&self, now: std::time::Instant) -> u64 {
+        self.first_present_at
+            .map_or(0, |t0| now.saturating_duration_since(t0).as_millis() as u64)
+    }
+
+    fn record_wait(&mut self, elapsed: std::time::Duration) {
+        self.total_wait_us = self
+            .total_wait_us
+            .saturating_add(elapsed.as_micros().min(u64::MAX as u128) as u64);
+    }
+}
+
+/// Adaptive backlog & capped-credit tracker for `PresentX` drains (leaf lock).
+static PRESENT_ADAPTIVE_STATE: Mutex<PresentAdaptiveState> = Mutex::new(PresentAdaptiveState {
+    first_present_at: None,
+    last_present_end: None,
+    frame_ema_ms: None,
+    last_backlog_ms: 0,
+    last_ok_drain_ms: 0,
+    credit_ms: 0,
+    last_credit_at: None,
+    last_adaptive_at: None,
+    adaptive_consecutive_timeouts: 0,
+    total_wait_us: 0,
+});
+
+/// Measure the current shared-view GPU backlog (ms): max of oldest in-flight receipt age and
+/// smoothed completed receipt latency EMA (`rev#4223`).
+fn shared_view_backlog_ms(now: std::time::Instant) -> u64 {
+    let (oldest_ms, ema_ms, retired) = {
+        let mut g = SHARED_VIEW_EPOCHS.lock().unwrap();
+        let retired = g.sweep_extracting(super::super::alloc_pool::SubmissionReceipt::is_complete);
+        let oldest = g.oldest_inflight_receipt_age_ms(now);
+        let ema = g.latency_ema_ms.unwrap_or(0);
+        (oldest, ema, retired)
+    };
+    drop(retired);
+    oldest_ms.max(ema_ms)
+}
+
+fn effective_adaptive_present_cooldown(consecutive_timeouts: u32) -> std::time::Duration {
+    let shift = consecutive_timeouts.min(1); // 6s -> 12s
+    std::time::Duration::from_millis(ADAPTIVE_PRESENT_COOLDOWN_MS.saturating_mul(1u64 << shift))
+}
+
+struct PresentExitGuard;
+
+impl Drop for PresentExitGuard {
+    fn drop(&mut self) {
+        PRESENT_ADAPTIVE_STATE
+            .lock()
+            .unwrap()
+            .note_present_exit(std::time::Instant::now());
+    }
+}
+
+/// Wait WITHOUT closing the drain gate for currently pending shared-view receipts (`rev#4226` #1).
+/// New submissions and armed-wait signalers continue unimpeded during this wait.
+fn wait_current_shared_view_receipts_ungated(limit: std::time::Duration) -> (std::time::Duration, bool) {
+    if limit.is_zero() {
+        return (std::time::Duration::ZERO, false);
+    }
+    let (receipts, retired) = {
+        let mut g = SHARED_VIEW_EPOCHS.lock().unwrap();
+        let retired = g.sweep_extracting(super::super::alloc_pool::SubmissionReceipt::is_complete);
+        let mut pending = Vec::new();
+        for (_, state) in &g.pending {
+            if let EpochRetirement::Receipt(r, _) = state {
+                pending.push(r.clone());
+            }
+        }
+        (pending, retired)
+    };
+    drop(retired);
+    if receipts.is_empty() {
+        return (std::time::Duration::ZERO, true);
+    }
+    let started = std::time::Instant::now();
+    let ok = super::super::alloc_pool::wait_all_receipts_until(&receipts, started + limit);
+    (started.elapsed(), ok)
+}
+
+/// Pure selector for the optional UNGATED pre-wait before the `<= 25 ms` gated drain (`rev#4226` #1):
+/// - Base from measured GPU backlog or last successful drain time, `x1.25`, `x2` after timeout,
+///   clamped `25..=1500 ms`, ONLY when `oldest_age >= 2 s` and no explicit `UCL_SRV_REWRITE_WAIT_MS`.
+/// - Capped credit bucket (at most `1500 ms`, no menu credit carryover) and `>= 5 s` spacing (`5->10 s`).
+/// - When refused (`Duration::ZERO`), caller MUST still fall through to the `<= 25 ms` gated drain!
+#[allow(clippy::too_many_arguments)]
+fn select_adaptive_prewait_limit(
+    now: std::time::Instant,
+    oldest_age: Option<std::time::Duration>,
+    full_wait: bool,
+    present_escalate_ms: u64,
+    explicit_present_wait: Option<std::time::Duration>,
+    backlog_ms: u64,
+    adaptive: &mut PresentAdaptiveState,
+) -> std::time::Duration {
+    adaptive.refill_credit(now);
+    if full_wait || present_escalate_ms == 0 || explicit_present_wait.is_some() {
+        return std::time::Duration::ZERO;
+    }
+    let Some(age) = oldest_age else {
+        return std::time::Duration::ZERO;
+    };
+    if age < ADAPTIVE_PRESENT_WAIT_MIN_AGE {
+        return std::time::Duration::ZERO;
+    }
+    let fast_ms = PRESENT_REWRITE_WAIT.as_millis() as u64;
+    let base_ms = backlog_ms.max(adaptive.last_ok_drain_ms);
+    let scaled_ms = (base_ms.saturating_mul(125) / 100)
+        .saturating_mul(1u64 << adaptive.adaptive_consecutive_timeouts.min(2));
+    let desired_ms = scaled_ms.clamp(fast_ms, MAX_ADAPTIVE_PRESENT_WAIT_MS);
+    if desired_ms <= fast_ms {
+        return std::time::Duration::ZERO;
+    }
+    let adaptive_cd = effective_adaptive_present_cooldown(adaptive.adaptive_consecutive_timeouts);
+    if adaptive.last_adaptive_at.is_some_and(|prev| now.saturating_duration_since(prev) < adaptive_cd) {
+        return std::time::Duration::ZERO;
+    }
+    if adaptive.credit_ms < desired_ms {
+        return std::time::Duration::ZERO;
+    }
+    adaptive.last_adaptive_at = Some(now);
+    std::time::Duration::from_millis(desired_ms)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn select_adaptive_present_wait_limit(
+    now: std::time::Instant,
+    oldest_age: Option<std::time::Duration>,
+    full_wait: bool,
+    present_escalate_ms: u64,
+    explicit_present_wait: Option<std::time::Duration>,
+    base_cooldown_ms: u64,
+    backlog_ms: u64,
+    adaptive: &mut PresentAdaptiveState,
+    state: &mut EscalateBackoff,
+) -> (std::time::Duration, bool) {
+    let pre = select_adaptive_prewait_limit(
+        now,
+        oldest_age,
+        full_wait,
+        present_escalate_ms,
+        explicit_present_wait,
+        backlog_ms,
+        adaptive,
+    );
+    if !pre.is_zero() {
+        return (pre, true);
+    }
+    // Always fall through to the bounded <= 25 ms gated drain on its own independent cooldown.
+    let gate = select_present_flush_wait_limit_with_config(
+        now,
+        oldest_age,
+        full_wait,
+        present_escalate_ms,
+        explicit_present_wait.unwrap_or(PRESENT_REWRITE_WAIT),
+        base_cooldown_ms,
+        state,
+    );
+    (gate, false)
 }
 
 fn parse_present_drain_cooldown_ms(v: Option<&str>) -> u64 {
@@ -398,6 +1088,61 @@ fn stale_srv_probes_are_throttled_and_do_not_postpone_the_long_drain() {
 }
 
 #[test]
+fn deferred_srv_census_env_defaults_off_and_parses_seconds() {
+    assert_eq!(deferred_srv_census_secs_from(None), 0);
+    assert_eq!(deferred_srv_census_secs_from(Some("")), 0);
+    assert_eq!(deferred_srv_census_secs_from(Some("0")), 0);
+    assert_eq!(deferred_srv_census_secs_from(Some("bad")), 0);
+    assert_eq!(deferred_srv_census_secs_from(Some("450")), 450);
+    // Unreadable / null / zero-length scans must return `Unreadable`, never `AllZero`.
+    assert_eq!(unsafe { readable_range_scan(0, 0, 4096, false) }, ScanResult::Unreadable);
+    assert_eq!(unsafe { readable_range_scan(0x1000, 0x1000, 0, false) }, ScanResult::Unreadable);
+    // `clear_points_at_placeholder` clears tracked placeholder flag on matching generation only.
+    let prev = SRV_TRACKING_FOR_TEST.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let slot = SrvSlot { heap_generation: 0xCE05_0001, slot: 7 };
+    let words = [0x11u32; 8];
+    let generation = {
+        let mut guard = TRACKED_SRVS.lock().unwrap();
+        let tracked = guard.get_or_insert_with(Default::default);
+        tracked.write(
+            slot,
+            Some(TrackedSrv {
+                generation: 0,
+                device: 1,
+                resource: 0xCE05_1234,
+                pc_srv: 0x100,
+                shared_srv: 0x200,
+                index: 1,
+                desc: None,
+                words,
+                created_ms: 10,
+                points_at_placeholder: true,
+            }),
+        );
+        tracked.by_slot[&slot].generation
+    };
+    let mut done = HashSet::new();
+    done.insert((slot, generation));
+    clear_points_at_placeholder(&done);
+    let still_ph = {
+        let mut guard = TRACKED_SRVS.lock().unwrap();
+        let tracked = guard.as_mut().unwrap();
+        let ph = tracked.by_slot[&slot].points_at_placeholder;
+        // `read_only_tracked_srvs` must not remove or mutate entries in `TRACKED_SRVS`.
+        let ro_present_before = tracked.by_slot.contains_key(&slot);
+        drop(guard);
+        let _ = read_only_tracked_srvs();
+        let mut guard = TRACKED_SRVS.lock().unwrap();
+        let tracked = guard.as_mut().unwrap();
+        assert!(ro_present_before && tracked.by_slot.contains_key(&slot));
+        tracked.write(slot, None);
+        ph
+    };
+    SRV_TRACKING_FOR_TEST.store(prev, std::sync::atomic::Ordering::Relaxed);
+    assert!(!still_ph, "clear_points_at_placeholder must clear flag for matching generation");
+}
+
+#[test]
 fn present_fast_drain_escalates_at_200ms_with_bounded_wait_and_env_override() {
     use std::time::{Duration, Instant};
     assert_eq!(parse_present_escalate_ms(None), 200);
@@ -500,33 +1245,113 @@ fn present_rewrite_split_counters_classify_and_format_all_outcomes() {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
-    let stats = [const { AtomicU64::new(0) }; 6];
+    let stats = [const { AtomicU64::new(0) }; 9];
     let ms = Duration::from_millis;
 
-    record_present_rewrite_outcome(&stats, true, Duration::ZERO, Duration::ZERO, &Err(QuiesceError::TimedOut));
-    record_present_rewrite_outcome(&stats, true, Duration::ZERO, Duration::ZERO, &Ok(0));
-    record_present_rewrite_outcome(&stats, false, ms(25), Duration::ZERO, &Ok(4));
-    record_present_rewrite_outcome(&stats, false, ms(250), Duration::ZERO, &Err(QuiesceError::TimedOut));
-    record_present_rewrite_outcome(&stats, false, ms(25), Duration::ZERO, &Err(QuiesceError::Disabled));
-    record_present_rewrite_outcome(&stats, false, Duration::ZERO, ms(2), &Err(QuiesceError::TimedOut));
-    record_present_rewrite_outcome(&stats, false, Duration::ZERO, Duration::ZERO, &Err(QuiesceError::TimedOut));
-    record_present_rewrite_outcome(&stats, false, Duration::ZERO, Duration::ZERO, &Ok(1));
+    record_present_rewrite_outcome(&stats, true, Duration::ZERO, false, Duration::ZERO, Duration::ZERO, &Err(QuiesceError::TimedOut));
+    record_present_rewrite_outcome(&stats, true, Duration::ZERO, false, Duration::ZERO, Duration::ZERO, &Ok(0));
+    record_present_rewrite_outcome(&stats, false, ms(25), false, Duration::ZERO, ms(12), &Ok(4));
+    record_present_rewrite_outcome(&stats, false, ms(750), true, Duration::ZERO, ms(750), &Err(QuiesceError::TimedOut));
+    record_present_rewrite_outcome(&stats, false, ms(750), true, Duration::ZERO, ms(238), &Ok(2));
+    record_present_rewrite_outcome(&stats, false, ms(25), false, Duration::ZERO, Duration::ZERO, &Err(QuiesceError::Disabled));
+    record_present_rewrite_outcome(&stats, false, Duration::ZERO, false, ms(2), ms(2), &Err(QuiesceError::TimedOut));
+    record_present_rewrite_outcome(&stats, false, Duration::ZERO, false, Duration::ZERO, Duration::ZERO, &Err(QuiesceError::TimedOut));
+    record_present_rewrite_outcome(&stats, false, Duration::ZERO, false, Duration::ZERO, Duration::ZERO, &Ok(1));
 
     let snap = present_rewrite_stats_snapshot(&stats);
     assert_eq!(
         snap,
         PresentRewriteStatsSnapshot {
-            nonzero_attempts: 3,
-            nonzero_succeeded: 1,
+            nonzero_attempts: 4,
+            nonzero_succeeded: 2,
             nonzero_timed_out: 1,
             zero_probes: 2,
             stale_probes: 1,
             sync_skips: 2,
+            adaptive_attempts: 2,
+            adaptive_succeeded: 1,
+            total_wait_us: 1_002_000,
         }
     );
     assert_eq!(
-        format_present_drain_stats(snap),
-        "present_drain(nonzero=3 ok=1 timeout=1 zero_probes=2 stale_probes=1 sync_skips=2)"
+        format_present_drain_stats(snap, 20_000, 1200),
+        "present_drain(nonzero=4 ok=2 timeout=1 adaptive=1/2 wait=1002ms[5.0%] backlog=1200ms zero_probes=2 stale_probes=1 sync_skips=2)"
+    );
+}
+
+#[test]
+fn adaptive_present_wait_rev4224_backlog_timeout_cap_credit_and_cooldown() {
+    use std::time::{Duration, Instant};
+    let t0 = Instant::now();
+    let ms = Duration::from_millis;
+
+    // 1. No credit saved up from a 250 s menu (capped at MAX_ADAPTIVE_PRESENT_WAIT_MS = 1500 ms).
+    let mut adaptive = PresentAdaptiveState::default();
+    adaptive.note_present_enter(t0);
+    let t_menu = t0 + ms(250_000);
+    adaptive.refill_credit(t_menu);
+    assert_eq!(adaptive.credit_ms, MAX_ADAPTIVE_PRESENT_WAIT_MS);
+
+    // 2. backlog 1000 ms -> prewait 1250 ms; < 2 s stays 25 ms gated.
+    let mut backoff = EscalateBackoff::default();
+    assert_eq!(
+        select_adaptive_present_wait_limit(t_menu, Some(ms(1999)), false, 200, None, 200, 1000, &mut adaptive, &mut backoff),
+        (ms(25), false)
+    );
+    backoff = EscalateBackoff::default();
+    assert_eq!(
+        select_adaptive_present_wait_limit(t_menu, Some(ms(2000)), false, 200, None, 200, 1000, &mut adaptive, &mut backoff),
+        (ms(1250), true)
+    );
+
+    // 3. Long pre-wait refused after 1 s (cooldown >= 5 s), MUST fall through to 25 ms gated drain!
+    assert_eq!(
+        select_adaptive_prewait_limit(t_menu + ms(1000), Some(ms(3000)), false, 200, None, 1000, &mut adaptive),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_adaptive_present_wait_limit(t_menu + ms(1000), Some(ms(3000)), false, 200, None, 200, 1000, &mut adaptive, &mut backoff),
+        (ms(25), false)
+    );
+
+    // 4. After a timeout -> x2 capped at 1500 ms.
+    adaptive.adaptive_consecutive_timeouts = 1;
+    let t_retry1 = t_menu + ms(10_000);
+    assert_eq!(
+        select_adaptive_prewait_limit(t_retry1, Some(ms(5000)), false, 200, None, 1000, &mut adaptive),
+        ms(MAX_ADAPTIVE_PRESENT_WAIT_MS)
+    );
+
+    // 5. Spending one full 1500 ms wait exhausts credit; 10 s later only 1000 ms refilled, so a
+    //    second 1500 ms pre-wait is refused (no 250 s menu credit carried over) and falls through to 25 ms!
+    adaptive.spend_credit(ms(1500));
+    assert_eq!(adaptive.credit_ms, 0);
+    assert_eq!(
+        select_adaptive_prewait_limit(t_retry1 + ms(10_000), Some(ms(7000)), false, 200, None, 1000, &mut adaptive),
+        Duration::ZERO
+    );
+    assert_eq!(
+        select_adaptive_present_wait_limit(t_retry1 + ms(10_000), Some(ms(7000)), false, 200, None, 200, 1000, &mut adaptive, &mut backoff),
+        (ms(25), false)
+    );
+
+    // 6. When backlog_ms is 0, `last_ok_drain_ms` drives the limit.
+    let mut ok_state = PresentAdaptiveState {
+        last_ok_drain_ms: 800,
+        credit_ms: MAX_ADAPTIVE_PRESENT_WAIT_MS,
+        last_credit_at: Some(t0),
+        ..Default::default()
+    };
+    assert_eq!(
+        select_adaptive_prewait_limit(t0 + ms(1000), Some(ms(2500)), false, 200, None, 0, &mut ok_state),
+        ms(1000) // 800 * 125 / 100 = 1000 ms
+    );
+
+    // 7. Explicit UCL_SRV_REWRITE_WAIT_MS disables adaptive pre-wait and overrides gated limit verbatim.
+    backoff = EscalateBackoff::default();
+    assert_eq!(
+        select_adaptive_present_wait_limit(t0 + ms(2000), Some(ms(3000)), false, 200, Some(ms(120)), 200, 5000, &mut ok_state, &mut backoff),
+        (ms(120), false)
     );
 }
 
@@ -707,6 +1532,130 @@ pub(in crate::hle::d3d12x) fn is_deferred(resource: usize) -> bool {
     lock_deferred().as_ref().is_some_and(|m| m.contains_key(&resource))
 }
 
+/// Human-readable state of a deferred placeholder key in `DEFERRED` (leaf lock only).
+pub(in crate::hle::d3d12x) fn deferred_state_name(resource: usize) -> &'static str {
+    if resource == 0 || !any_deferred() {
+        return "none";
+    }
+    lock_deferred()
+        .as_ref()
+        .and_then(|m| m.get(&resource))
+        .map_or("none", |e| {
+            if e.materialized.is_some() {
+                "materialized"
+            } else if e.ever_materialized {
+                "ended"
+            } else {
+                "never"
+            }
+        })
+}
+
+/// Default-off diagnostic switch (`UCL_CHECK_DEFERRED_PLACEHOLDER=1`): right before PC runtime
+/// copy / resolve / barrier calls, verify no resource pointer is still a deferred placeholder key
+/// in `DEFERRED` (log first 8 per site / 32 total with state, real/native PC descs, and backtrace).
+#[inline]
+pub(in crate::hle::d3d12x) fn check_deferred_placeholder_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_CHECK_DEFERRED_PLACEHOLDER").is_ok_and(|v| v.trim() == "1"))
+}
+
+static CHECK_PLACEHOLDER_TOTAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CHECK_PLACEHOLDER_SITES: Mutex<Option<HashMap<&'static str, u64>>> = Mutex::new(None);
+
+/// Diagnostic check for `UCL_CHECK_DEFERRED_PLACEHOLDER=1`: if `ptr` is a key in `DEFERRED`,
+/// count the hit per `site` and log the first 8 per site (up to 32 total) with state, kind,
+/// real/native PC descs, and a captured backtrace. Drops all locks before calling COM or capturing.
+pub(in crate::hle::d3d12x) unsafe fn check_pc_resource_not_placeholder(
+    site: &'static str,
+    list_type: i32,
+    role: &'static str,
+    ptr: usize,
+) {
+    if !check_deferred_placeholder_enabled() || ptr == 0 || !any_deferred() {
+        return;
+    }
+    let info = {
+        let g = lock_deferred();
+        let Some(e) = g.as_ref().and_then(|m| m.get(&ptr)) else {
+            return;
+        };
+        let state = if e.materialized.is_some() {
+            "materialized"
+        } else if e.ever_materialized {
+            "ended"
+        } else {
+            "never"
+        };
+        let kind = if e.is_castable_alias {
+            "castable_alias"
+        } else if e.prefer_small_tex {
+            "small_tex"
+        } else if e.prefer_committed {
+            "small_committed"
+        } else {
+            "large_reserved"
+        };
+        let mat_ptr = e.materialized.as_ref().map_or(0usize, |r| r.as_raw() as usize);
+        (state, kind, e.desc, mat_ptr)
+    };
+    let (state, kind, real_desc, mat_ptr) = info;
+    let total_n = CHECK_PLACEHOLDER_TOTAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let site_n = {
+        let mut g = CHECK_PLACEHOLDER_SITES.lock().unwrap();
+        let c = g.get_or_insert_with(HashMap::new).entry(site).or_insert(0);
+        *c += 1;
+        *c
+    };
+    if site_n <= 8 && total_n <= 32 {
+        // Call native `ID3D12Resource::GetDesc` (slot 10) via `orig_fn` so hooked `res_get_desc`
+        // cannot mask the true underlying PC placeholder dimensions (e.g. 4x4 vs 1x1).
+        let pc_desc = {
+            let native_fn = super::super::real::orig_fn(ptr as *mut c_void, 10);
+            if native_fn != 0 {
+                let f: unsafe extern "system" fn(*mut c_void, *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC =
+                    std::mem::transmute(native_fn);
+                let mut d = D3D12_RESOURCE_DESC::default();
+                f(ptr as *mut c_void, &mut d);
+                Some((d.Dimension.0, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels, d.Format.0))
+            } else {
+                None
+            }
+        };
+        let bt = std::backtrace::Backtrace::force_capture();
+        crate::xlog_warn!(
+            "CHECK_DEFERRED_PLACEHOLDER hit #{site_n} (total #{total_n}) tid={:?} site={site} list_type={list_type} role={role} ptr={ptr:#x} mat={mat_ptr:#x} kind={kind} state={state} real={}x{}x{} mips={} fmt={} pc={pc_desc:?}\n{bt}",
+            std::thread::current().id(),
+            real_desc.Width,
+            real_desc.Height,
+            real_desc.DepthOrArraySize,
+            real_desc.MipLevels,
+            real_desc.Format.0,
+        );
+    }
+}
+
+pub(in crate::hle::d3d12x) fn check_deferred_placeholder_summary() -> Option<String> {
+    let total = CHECK_PLACEHOLDER_TOTAL.load(std::sync::atomic::Ordering::Relaxed);
+    if total == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = CHECK_PLACEHOLDER_SITES
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|m| {
+            let mut kv: Vec<_> = m.iter().map(|(&k, &v)| (k, v)).collect();
+            kv.sort_by_key(|&(k, _)| k);
+            kv.into_iter().map(|(k, v)| format!("{k}={v}")).collect()
+        })
+        .unwrap_or_default();
+    if parts.is_empty() {
+        parts.push(format!("total={total}"));
+    }
+    Some(format!("placeholder_check_hits={total} [{}]", parts.join(", ")))
+}
+
 /// Non-blocking deferred lookup for `texture_is_known_unaliased`:
 /// - `None`: lock contention, unmaterialized placeholder, castable-alias placeholder, or
 ///   non-reserved (committed / L0) materialized entry -> caller MUST fail closed (`false`).
@@ -749,7 +1698,15 @@ pub(in crate::hle::d3d12x) fn is_small_deferred(resource: usize) -> bool {
     if resource == 0 || !any_deferred() {
         return false;
     }
-    lock_deferred().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.prefer_committed))
+    lock_deferred().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.prefer_committed || e.prefer_small_tex))
+}
+
+/// Whether `resource` is a deferred `small_tex` entry (`UCL_DEFER_SMALL_TEX=1`).
+pub(in crate::hle::d3d12x) fn is_small_tex_deferred(resource: usize) -> bool {
+    if resource == 0 || !any_deferred() {
+        return false;
+    }
+    lock_deferred().as_ref().is_some_and(|m| m.get(&resource).is_some_and(|e| e.prefer_small_tex))
 }
 
 pub(super) fn target_mapped_bytes(t: &Target) -> u64 {
@@ -872,6 +1829,11 @@ pub(in crate::hle::d3d12x) fn deferred_materialized_backing_of(resource: usize) 
             return None;
         }
         let mat = entry.materialized.as_ref()?;
+        if entry.prefer_small_tex && !entry.materialized_reserved {
+            let bytes = super::super::small_tex::placed_bytes_of(mat.as_raw() as usize)
+                .unwrap_or(entry.committed_bytes);
+            return Some((false, bytes));
+        }
         let committed = entry.prefer_committed || !entry.materialized_reserved;
         if committed {
             let bytes = if entry.committed_bytes != 0 { entry.committed_bytes } else { entry.deferred_bytes };
@@ -899,9 +1861,28 @@ pub(in crate::hle::d3d12x) fn deferred_small_committed_bytes_for(device: usize) 
     }
     DEFERRED.lock().unwrap().as_ref().map_or(0, |m| {
         m.values()
-            .filter(|e| e.dev_key == device && e.prefer_committed && e.materialized.is_some() && !e.materialized_l0)
+            .filter(|e| e.dev_key == device && e.prefer_committed && !e.prefer_small_tex && e.materialized.is_some() && !e.materialized_l0)
             .map(|e| e.committed_bytes)
             .sum()
+    })
+}
+
+/// Live materialized non-L0 `prefer_committed` entries `(placeholder, committed_bytes)` on `device`.
+pub(in crate::hle::d3d12x) fn deferred_small_committed_entries_for(device: usize) -> Vec<(usize, u64)> {
+    if device == 0 || !any_deferred() {
+        return Vec::new();
+    }
+    DEFERRED.lock().unwrap().as_ref().map_or(Vec::new(), |m| {
+        m.iter()
+            .filter(|(_, e)| {
+                e.dev_key == device
+                    && e.prefer_committed
+                    && !e.prefer_small_tex
+                    && e.materialized.is_some()
+                    && !e.materialized_l0
+            })
+            .map(|(&placeholder, e)| (placeholder, e.committed_bytes))
+            .collect()
     })
 }
 
@@ -1016,6 +1997,9 @@ pub(super) fn deferred_small_eligible(
 
 /// Build the 4x4 1-mip placeholder `D3D12_RESOURCE_DESC` for a read-only single-sampled 2D texture
 /// (`array = 6` when the real texture has >= 6 slices so cube/cube-array SRVs stay valid, else `1`).
+///
+/// Intentionally stays `4x4` even for `1x1..3x3` non-BCn textures so any accidental copy to/from an
+/// unresolved placeholder fails loudly with D3D12 Error #858 on PC instead of silently copying zeros.
 pub(super) fn deferred_placeholder_desc(real_desc: &D3D12_RESOURCE_DESC) -> Option<D3D12_RESOURCE_DESC> {
     if real_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
         || real_desc.SampleDesc.Count != 1
@@ -1147,11 +2131,42 @@ pub(in crate::hle::d3d12x) enum DeferredSrvAction {
     NeedMaterialize,
 }
 
+/// Count of new SRVs created on an already-ended deferred placeholder (`rev#4223`).
+static SRV_ON_ENDED_PLACEHOLDER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Total new SRVs created on an already-ended deferred placeholder.
+pub(in crate::hle::d3d12x) fn srv_on_ended_placeholder_count() -> u64 {
+    SRV_ON_ENDED_PLACEHOLDER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// True iff `resource` is a deferred entry that previously materialized and was later ended
+/// (`materialized.is_none() && ever_materialized`).
+pub(in crate::hle::d3d12x) fn is_deferred_ended(resource: usize) -> bool {
+    if resource == 0 || !any_deferred() {
+        return false;
+    }
+    lock_deferred()
+        .as_ref()
+        .and_then(|m| m.get(&resource))
+        .is_some_and(|e| e.materialized.is_none() && e.ever_materialized)
+}
+
 /// Inspect `resource` under `TRACKED_SRV_WRITES` so `CreateShaderResourceView` is serialized with
 /// concurrent materialization (`materialize_deferred` sets `materialized` under the same lock).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(in crate::hle::d3d12x) fn resolve_deferred_for_srv(
     resource: usize,
     desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+) -> DeferredSrvAction {
+    resolve_deferred_for_srv_counting(resource, desc, true)
+}
+
+/// Like [`resolve_deferred_for_srv`], optionally skipping incrementing `SRV_ON_ENDED_PLACEHOLDER`
+/// on post-materialization retry checks.
+pub(in crate::hle::d3d12x) fn resolve_deferred_for_srv_counting(
+    resource: usize,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    count_ended: bool,
 ) -> DeferredSrvAction {
     if resource == 0 || !any_deferred() {
         return DeferredSrvAction::NotDeferred;
@@ -1162,6 +2177,12 @@ pub(in crate::hle::d3d12x) fn resolve_deferred_for_srv(
     };
     if let Some(real_res) = &entry.materialized {
         return DeferredSrvAction::Materialized(real_res.clone());
+    }
+    if entry.ever_materialized {
+        if count_ended {
+            SRV_ON_ENDED_PLACEHOLDER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        return DeferredSrvAction::NeedMaterialize;
     }
     match clamp_deferred_srv_desc(&entry.desc, entry.placeholder_array, desc) {
         Some(clamped) => DeferredSrvAction::Deferred(clamped),
@@ -1182,7 +2203,7 @@ pub(super) fn overlapping_deferred_placeholders(dev_key: usize, target_keys: &Ha
         match g.as_ref() {
             Some(m) => m
                 .iter()
-                .filter(|(_, e)| e.dev_key == dev_key && e.materialized.is_none())
+                .filter(|(_, e)| e.dev_key == dev_key && e.materialized.is_none() && !e.prefer_small_tex)
                 .map(|(&k, e)| (k, e.va, e.console_bytes))
                 .collect(),
             None => Vec::new(),
@@ -1231,20 +2252,90 @@ fn estimated_2m_blocks(desc: &D3D12_RESOURCE_DESC, console_bytes: Option<u64>) -
 /// writes / non-SRV operations), all mip levels are immediately backed with pages. `why` is
 /// counted only by the call that creates the real resource.
 pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize, map_all: bool, why: MaterializeWhy) -> Option<ID3D12Resource> {
+    materialize_deferred_inner(placeholder_raw, map_all, why, false).map(|(r, _)| r)
+}
+
+/// Materialize a deferred texture for a GPU copy/resolve destination, recording whether the copy
+/// was partial or whole. Partial copies into non-aliased backing request a whole CPU upload before
+/// the list executes so recycled pool tiles cannot leak outside the written box on readback.
+pub(in crate::hle::d3d12x) unsafe fn materialize_deferred_gpu_write(
+    placeholder_raw: usize,
+    partial: bool,
+) -> Option<ID3D12Resource> {
+    let (res, won) = materialize_deferred_inner(placeholder_raw, true, MaterializeWhy::GpuWrite, partial)?;
+    if won {
+        if partial {
+            DEFERRED_GPU_WRITE_PARTIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            DEFERRED_GPU_WRITE_WHOLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    Some(res)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn force_small_tex_oom_backoff_for_test(placeholder_raw: usize) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let rec_ep = local_budget::reclaim_open_epoch();
+    let free_ep = super::super::small_tex::free_epoch();
+    if let Some(entry) = lock_deferred().as_mut().and_then(|m| m.get_mut(&placeholder_raw)) {
+        entry.oom_retry_after = Some((until, rec_ep, free_ep));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn clear_small_tex_oom_backoff_for_test(placeholder_raw: usize) {
+    if let Some(entry) = lock_deferred().as_mut().and_then(|m| m.get_mut(&placeholder_raw)) {
+        entry.oom_retry_after = None;
+    }
+}
+
+unsafe fn materialize_deferred_inner(
+    placeholder_raw: usize,
+    map_all: bool,
+    why: MaterializeWhy,
+    _partial_gpu_write: bool,
+) -> Option<(ID3D12Resource, bool)> {
     if placeholder_raw == 0 || !any_deferred() {
         return None;
     }
-    let (dev_key, va, desc, initial_state, console_bytes, prefer_committed, deferred_bytes, initial_min_srv_mip) = {
+    let (dev_key, va, desc, initial_state, console_bytes, prefer_committed, prefer_small_tex, deferred_bytes, initial_min_srv_mip) = {
         let g = lock_deferred();
         let entry = g.as_ref()?.get(&placeholder_raw)?;
         if let Some(real_res) = &entry.materialized {
             let cloned = real_res.clone();
             let was_reserved = entry.materialized_reserved;
+            let mips = entry.desc.MipLevels.max(1) as u32;
+            let array = if entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                entry.desc.DepthOrArraySize.max(1) as u32
+            };
             drop(g);
             if map_all && was_reserved {
-                map_levels(&cloned, None);
+                let fresh = map_levels(&cloned, None);
+                if !fresh.is_empty() {
+                    mark_owed_levels(placeholder_raw, mips, array, &fresh);
+                }
             }
-            return Some(cloned);
+            // `rev#4207` #6: reads before the first write trigger an ordinary upload so owed
+            // subresources are initialized before a read-only view/copy samples recycled tiles.
+            if !matches!(why, MaterializeWhy::GpuWrite | MaterializeWhy::Upload | MaterializeWhy::CpuWrite)
+                && has_owed_init(placeholder_raw)
+            {
+                super::super::title_textures::requeue_materialized(placeholder_raw);
+            }
+            return Some((cloned, false));
+        }
+        if entry.prefer_small_tex {
+            if let Some((until, rec_ep, free_ep)) = entry.oom_retry_after {
+                if std::time::Instant::now() < until
+                    && local_budget::reclaim_open_epoch() == rec_ep
+                    && super::super::small_tex::free_epoch() == free_ep
+                {
+                    return None;
+                }
+            }
         }
         (
             entry.dev_key,
@@ -1253,6 +2344,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             entry.initial_state,
             entry.console_bytes,
             entry.prefer_committed,
+            entry.prefer_small_tex,
             entry.deferred_bytes,
             entry.min_srv_mip,
         )
@@ -1293,12 +2385,14 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     if soft_l0_spill && local_budget::local_pressure_active() {
         local_budget::request_async_reclaim(dev, est, false);
     }
-    if !soft_l0_spill && (!prefer_committed || aliases_existing) {
+    if !soft_l0_spill && ((!prefer_committed && !prefer_small_tex) || aliases_existing) {
         let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc };
         let mut res_attempt = within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
         if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
-            reclaim_under_pressure(dev, dev_key);
-            res_attempt = within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
+            let again = || within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
+            if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
+                res_attempt = r;
+            }
         }
         if let Ok(real_res) = res_attempt {
             let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { real_res.GetDesc().MipLevels.max(1) as u32 };
@@ -1346,6 +2440,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                                 texels: None,
                                 recycle: None,
                                 touch_mask: 0,
+                                upload_skipped_while_unmapped: false,
                             },
                         );
                         let ranges = if alias_invalidate_enabled() {
@@ -1373,6 +2468,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                                         texels: None,
                                         recycle: None,
                                         touch_mask: 0,
+                                        upload_skipped_while_unmapped: false,
                                     },
                                 );
                                 (BindOutcome::Bound(Vec::new(), Vec::new()), ranges)
@@ -1391,8 +2487,9 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             let (mut outcome, mut ranges) = try_bind(levels);
             let mut bound_lazy = has_levels && matches!(outcome, BindOutcome::Bound(_, _));
             if matches!(outcome, BindOutcome::Failed) {
-                reclaim_under_pressure(dev, dev_key);
-                (outcome, ranges) = try_bind(None);
+                if let Some(r) = reclaim_and_retry(dev, dev_key, || try_bind(None), |r| !matches!(r.0, BindOutcome::Failed)) {
+                    (outcome, ranges) = r;
+                }
                 bound_lazy = false;
             }
             if matches!(outcome, BindOutcome::RefusedBudget) {
@@ -1407,11 +2504,36 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
         }
     }
 
-    // 2. Direct committed materialization (`prefer_committed`), proactive soft `CUSTOM(L0)` spill
-    //    for cold sampled textures near the local ceiling, or fallback when reserved creation or
-    //    binding failed.
+    // 2. For `prefer_small_tex`: place directly onto a 4 KiB `small_tex` heap (NEVER fall back to
+    //    64 KiB committed under pressure; stay placeholder with backoff on failure, Req (e)).
+    //    Otherwise: direct committed materialization (`prefer_committed`), proactive soft `CUSTOM(L0)`
+    //    spill for cold sampled textures near the local ceiling, or fallback when reserved failed.
+    let mut small_tex_zero_submitted = false;
+    let mut small_tex_placed_bytes = 0u64;
     let (candidate_res, is_reserved, fallback_committed_bytes, live_l0_bytes) = match created_reserved {
         Some(r) => (r, true, None, 0),
+        None if prefer_small_tex => {
+            match super::super::small_tex::place_unadopted(dev, &desc, initial_state, placeholder_raw) {
+                Some((r, placed_bytes, _is_l0, zero_submitted)) => {
+                    small_tex_zero_submitted = zero_submitted;
+                    small_tex_placed_bytes = placed_bytes;
+                    // `small_tex` L0 heaps are already tracked under `small_tex`'s own dedicated L0
+                    // quota inside `reserve_small_tex_units`; keep `live_l0_bytes = 0` here so
+                    // `deferred`'s soft-L0 quota never double-counts them.
+                    (r, false, None, 0)
+                }
+                None => {
+                    DEFERRED_SMALL_TEX_STATS[10].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let until = std::time::Instant::now() + SMALL_TEX_OOM_BACKOFF;
+                    let rec_ep = local_budget::reclaim_open_epoch();
+                    let free_ep = super::super::small_tex::free_epoch();
+                    if let Some(entry) = lock_deferred().as_mut().and_then(|m| m.get_mut(&placeholder_raw)) {
+                        entry.oom_retry_after = Some((until, rec_ep, free_ep));
+                    }
+                    return None;
+                }
+            }
+        }
         None => {
             let mut local_res = None;
             let (heap_props, mut used_l0) = if soft_l0_spill {
@@ -1459,11 +2581,15 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 });
             }
             if hr == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
-                reclaim_under_pressure(dev, dev_key);
                 used_l0 = false;
-                hr = within(Part::Driver, || {
-                    super::super::real::native_create_committed_resource_in(dev, &default_heap, &desc, initial_state)
-                });
+                let again = || {
+                    within(Part::Driver, || {
+                        super::super::real::native_create_committed_resource_in(dev, &default_heap, &desc, initial_state)
+                    })
+                };
+                if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
+                    hr = r;
+                }
             }
             match hr {
                 Ok(r) => {
@@ -1522,6 +2648,16 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
         0
     };
 
+    let sub_count = desc_subresource_count(&desc);
+    let arr_count = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+        1
+    } else {
+        desc.DepthOrArraySize.max(1) as u32
+    };
+    let should_owe_all = !aliases_existing
+        && (!is_reserved || !reserved_lazy_levels || map_all)
+        && (why == MaterializeWhy::GpuWrite
+            || should_requeue_materialized(why, is_reserved, reserved_lazy_levels, map_all, aliases_existing));
     let needs_whole_upload =
         should_requeue_materialized(why, is_reserved, reserved_lazy_levels, map_all, aliases_existing);
 
@@ -1537,8 +2673,17 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             drop(_write);
             if is_reserved {
                 let _ = forget_pages(candidate_raw, false);
+                drop(candidate_res);
+            } else if prefer_small_tex {
+                if small_tex_zero_submitted {
+                    super::super::late_release::hold_owned_resource(candidate_res);
+                } else {
+                    super::super::small_tex::gone(candidate_raw);
+                    drop(candidate_res);
+                }
+            } else {
+                drop(candidate_res);
             }
-            drop(candidate_res);
             return None;
         };
         if let Some(existing) = &entry.materialized {
@@ -1548,6 +2693,7 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
             entry.materialized_reserved = is_reserved;
             entry.materialized_l0 = live_l0_bytes > 0;
             entry.whole_upload_due = needs_whole_upload;
+            entry.oom_retry_after = None;
             let meta = if is_reserved {
                 Some((entry.texels.take(), entry.touch_mask, entry.min_srv_mip))
             } else {
@@ -1561,19 +2707,43 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
                 }
                 None
             };
-            if entry.prefer_committed {
+            if entry.prefer_small_tex {
+                let placed = if is_reserved { 0 } else { small_tex_placed_bytes };
+                entry.committed_bytes = placed;
+                if !entry.ever_materialized {
+                    entry.ever_materialized = true;
+                    DEFERRED_SMALL_TEX_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[1].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let saved = std::mem::take(&mut entry.ended_saved_bytes);
+                    DEFERRED_SMALL_TEX_STATS[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[3].fetch_sub(saved, std::sync::atomic::Ordering::Relaxed);
+                }
+                DEFERRED_SMALL_TEX_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                DEFERRED_SMALL_TEX_STATS[5].fetch_add(placed, std::sync::atomic::Ordering::Relaxed);
+                DEFERRED_SMALL_TEX_STATS[7].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MATERIALIZE_WHY[2][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if entry.prefer_committed {
                 entry.committed_bytes = pc_committed_bytes;
-                DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if !entry.ever_materialized {
+                    entry.ever_materialized = true;
+                    DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    let saved = std::mem::take(&mut entry.ended_saved_bytes);
+                    DEFERRED_SMALL_ENDED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_ENDED_STATS[1].fetch_sub(saved, std::sync::atomic::Ordering::Relaxed);
+                }
                 DEFERRED_SMALL_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_SMALL_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_SMALL_STATS[6].fetch_add(pc_committed_bytes, std::sync::atomic::Ordering::Relaxed);
+                MATERIALIZE_WHY[1][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
                 DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                MATERIALIZE_WHY[0][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            MATERIALIZE_WHY[entry.prefer_committed as usize][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let has_srvs = TRACKED_SRVS
                 .lock()
                 .unwrap()
@@ -1587,13 +2757,27 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
         // Another thread materialized this placeholder first; discard our private duplicate.
         if is_reserved {
             let _ = forget_pages(candidate_raw, false);
+            drop(candidate_res);
+        } else if prefer_small_tex {
+            if small_tex_zero_submitted {
+                super::super::late_release::hold_owned_resource(candidate_res);
+            } else {
+                super::super::small_tex::gone(candidate_raw);
+                drop(candidate_res);
+            }
+        } else {
+            drop(candidate_res);
         }
-        drop(candidate_res);
         if map_all {
-            map_levels(&winner, None);
+            let fresh = map_levels(&winner, None);
+            if !fresh.is_empty() {
+                mark_owed_levels(placeholder_raw, desc.MipLevels.max(1) as u32, arr_count, &fresh);
+            }
         }
-        return Some(winner);
+        return Some((winner, false));
     }
+
+    dead_textures::materialized(placeholder_raw);
 
     if live_l0_bytes > 0 {
         local_budget::note_fallback_l0(live_l0_bytes);
@@ -1669,10 +2853,38 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred(placeholder_raw: usize
     if map_all && is_reserved {
         map_levels(&winner, None);
     }
+    if why == MaterializeWhy::GpuWrite && aliases_existing {
+        let n = OWED_SKIP_ALIASED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            crate::xlog_info!(
+                "D3D12.X: owed-init skip aliased #{}: {}x{}x{} mips={} fmt={} reserved={} small_tex={} small_comm={}",
+                n + 1,
+                desc.Width,
+                desc.Height,
+                desc.DepthOrArraySize,
+                desc.MipLevels,
+                desc.Format.0,
+                is_reserved,
+                prefer_small_tex,
+                prefer_committed,
+            );
+        }
+    }
+    if why == MaterializeWhy::GpuWrite && sub_count > 1 {
+        DEFERRED_GPU_WRITE_MULTI_SUB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        GPU_WRITE_MULTI_PENDING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(placeholder_raw, sub_count);
+    }
+    if should_owe_all {
+        mark_owed_all(placeholder_raw, sub_count);
+    }
     if needs_whole_upload {
         super::super::title_textures::requeue_materialized(placeholder_raw);
     }
-    Some(winner)
+    Some((winner, true))
 }
 
 /// Whether a newly materialized deferred texture starts with uninitialized/recycled backing pages
@@ -1718,6 +2930,349 @@ pub(in crate::hle::d3d12x) unsafe fn materialize_deferred_raw_or_self(resource: 
 fn note_rewrite_age<'a>(since: impl Iterator<Item = &'a std::time::Instant>) {
     if let Some(oldest) = since.min() {
         REWRITE_WAITS[4].fetch_max(oldest.elapsed().as_millis() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+const REWRITE_LAT_CAP: usize = 65_536;
+struct RewriteLatRing {
+    buf: Vec<u32>,
+    next: usize,
+}
+impl RewriteLatRing {
+    const fn new() -> Self {
+        Self { buf: Vec::new(), next: 0 }
+    }
+    fn push(&mut self, ms: u32) {
+        if self.buf.len() < REWRITE_LAT_CAP {
+            self.buf.push(ms);
+        } else {
+            self.buf[self.next] = ms;
+            self.next = (self.next + 1) % REWRITE_LAT_CAP;
+        }
+    }
+}
+static REWRITE_LAT_MS: Mutex<RewriteLatRing> = Mutex::new(RewriteLatRing::new());
+static CENSUS_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Record actual completion latency only when the census is enabled (`rev#4207` c).
+fn record_rewrite_latencies(samples: &[u32]) {
+    if deferred_srv_census_secs() == 0 || samples.is_empty() {
+        return;
+    }
+    let mut g = REWRITE_LAT_MS.lock().unwrap_or_else(|e| e.into_inner());
+    for &ms in samples {
+        g.push(ms);
+    }
+}
+
+fn rewrite_latency_summary() -> Option<String> {
+    if deferred_srv_census_secs() == 0 {
+        return None;
+    }
+    let mut snap = REWRITE_LAT_MS.lock().unwrap_or_else(|e| e.into_inner()).buf.clone();
+    if snap.is_empty() {
+        return None;
+    }
+    snap.sort_unstable();
+    let n = snap.len();
+    let p50 = snap[n / 2];
+    let p95 = snap[((n - 1) * 95) / 100];
+    let max = snap[n - 1];
+    Some(format!("rewrite-lat: n={n} p50={p50}ms p95={p95}ms max={max}ms"))
+}
+
+fn deferred_srv_census_secs_from(val: Option<&str>) -> u64 {
+    val.and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn deferred_srv_census_secs() -> u64 {
+    static SECS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SECS.get_or_init(|| deferred_srv_census_secs_from(std::env::var("UCL_DEFERRED_SRV_CENSUS_SECS").ok().as_deref()))
+}
+
+fn maybe_spawn_deferred_srv_census() {
+    let secs = deferred_srv_census_secs();
+    if secs == 0 || CENSUS_STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    if tracked_srv_process_elapsed_ms() < secs.saturating_mul(1000) {
+        return;
+    }
+    if CENSUS_STARTED
+        .compare_exchange(
+            false,
+            true,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        )
+        .is_err()
+    {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("ucl-srv-census".to_string())
+        .spawn(run_deferred_srv_census);
+}
+
+fn avail_phys_bytes() -> u64 {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut st: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    st.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    if unsafe { GlobalMemoryStatusEx(&mut st) } != 0 {
+        st.ullAvailPhys
+    } else {
+        u64::MAX
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanResult {
+    NonZero,
+    AllZero,
+    Unreadable,
+}
+
+/// Read-only scan of `[src, src + len)` (or through `page_map_for_census` for `paged` textures),
+/// distinguishing `Unreadable` from `AllZero` so unmapped/unreadable ranges never skew census
+/// results (`rev#4207` b).
+unsafe fn readable_range_scan(va: usize, src: usize, len: usize, paged: bool) -> ScanResult {
+    use windows_sys::Win32::System::Memory::{
+        VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
+        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY,
+        PAGE_READWRITE, PAGE_WRITECOPY,
+    };
+    if len == 0 {
+        return ScanResult::Unreadable;
+    }
+    if paged {
+        let Some(pm) = super::super::title_textures::page_map_for_census(va, len) else {
+            return ScanResult::Unreadable;
+        };
+        if !pm.has_any_mapped() {
+            return ScanResult::Unreadable;
+        }
+        return if super::super::texture_upload::range_all_zero(Some(&pm), src, len) {
+            ScanResult::AllZero
+        } else {
+            ScanResult::NonZero
+        };
+    }
+    if src == 0 {
+        return ScanResult::Unreadable;
+    }
+    let end = src.saturating_add(len);
+    let mut p = src;
+    let mut saw_readable = false;
+    while p < end {
+        let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        if VirtualQuery(p as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 {
+            break;
+        }
+        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize).min(end);
+        if next <= p {
+            break;
+        }
+        let prot = m.Protect;
+        let readable = m.State == MEM_COMMIT
+            && (prot & PAGE_GUARD) == 0
+            && matches!(
+                prot & 0xFF,
+                PAGE_READONLY
+                    | PAGE_READWRITE
+                    | PAGE_WRITECOPY
+                    | PAGE_EXECUTE_READ
+                    | PAGE_EXECUTE_READWRITE
+                    | PAGE_EXECUTE_WRITECOPY
+            );
+        if readable {
+            saw_readable = true;
+            if !super::super::texture_upload::range_all_zero(None, p, next - p) {
+                return ScanResult::NonZero;
+            }
+        }
+        p = next;
+    }
+    if !saw_readable {
+        ScanResult::Unreadable
+    } else {
+        ScanResult::AllZero
+    }
+}
+
+/// One-shot read-only deferred SRV census (`rev#4202` §2 + `rev#4204` §6 + `rev#4207` a–d):
+///   1. Test `a`: read-only live tracked SRVs (never mutates/removes/pins `TRACKED_SRVS`).
+///   2. Snapshot `DEFERRED` and drop its lock.
+///   3. Test `c`: classify via `title_textures::census_classify_deferred` (drop all locks).
+///   4. Test `b`: read title memory (using `page_map_for_census` for paged textures) with ZERO
+///      locks held, stopping below 500 MB free RAM; separate `unreadable` and `shadowed-overlap`.
+fn run_deferred_srv_census() {
+    let now_ms = tracked_srv_process_elapsed_ms();
+    // 1. Test `a` first: truly read-only live SRVs per resource key.
+    let srvs = read_only_tracked_srvs();
+    let mut srv_map: HashMap<usize, (u32, u64, bool, u64)> = HashMap::new(); // res -> (count, min_created_ms, any_placeholder, oldest_placeholder_ms)
+    for (_, entry) in srvs {
+        let e = srv_map.entry(entry.resource).or_insert((0, entry.created_ms, false, u64::MAX));
+        e.0 += 1;
+        e.1 = e.1.min(entry.created_ms);
+        if entry.points_at_placeholder {
+            e.2 = true;
+            e.3 = e.3.min(entry.created_ms);
+        }
+    }
+
+    // 2. Snapshot `DEFERRED` and immediately release lock.
+    struct DefSnap {
+        key: usize,
+        va: usize,
+        console_bytes: u64,
+        mat: bool,
+        small_tex: bool,
+        small_comm: bool,
+        desc: D3D12_RESOURCE_DESC,
+    }
+    let defs: Vec<DefSnap> = {
+        let g = DEFERRED.lock().unwrap();
+        match g.as_ref() {
+            Some(m) => m
+                .iter()
+                .map(|(&key, e)| DefSnap {
+                    key,
+                    va: e.va,
+                    console_bytes: e.console_bytes.unwrap_or(e.deferred_bytes),
+                    mat: e.materialized.is_some(),
+                    small_tex: e.prefer_small_tex,
+                    small_comm: e.prefer_committed,
+                    desc: e.desc,
+                })
+                .collect(),
+            None => Vec::new(),
+        }
+    };
+
+    // Flag `real-exists-srv-on-placeholder` before filtering to unmaterialized entries.
+    let mut real_srv_ph_count = 0u64;
+    let mut real_srv_ph_bytes = 0u64;
+    let mut real_srv_ph_max_age = 0u64;
+    let mut unmat: Vec<DefSnap> = Vec::new();
+    for d in defs {
+        let srv_info = srv_map.get(&d.key).copied();
+        if d.mat {
+            if let Some((_, _, true, oldest_ph)) = srv_info {
+                real_srv_ph_count += 1;
+                real_srv_ph_bytes += d.console_bytes;
+                real_srv_ph_max_age = real_srv_ph_max_age.max(now_ms.saturating_sub(oldest_ph));
+            }
+        } else if srv_info.is_some() {
+            unmat.push(d);
+        }
+    }
+
+    // 3. Test `c` second: classify `unmat` against `RETRY` and `TEXTURES` (all locks dropped before return).
+    let query: Vec<(usize, usize, u64)> = unmat.iter().map(|d| (d.key, d.va, d.console_bytes)).collect();
+    let table_info = super::super::title_textures::census_classify_deferred(&query);
+
+    // 4. Test `b` last: zero locks held; stop below 500 MB free physical RAM.
+    const MIN_FREE_BYTES: u64 = 500 << 20;
+    let mut candidates = 0u64;
+    let mut candidate_bytes = 0u64;
+    let mut active_overlap_skipped = 0u64;
+    let mut active_overlap_bytes = 0u64;
+    let mut shadowed_overlap_skipped = 0u64;
+    let mut shadowed_overlap_bytes = 0u64;
+    let mut all_zero_count = 0u64;
+    let mut all_zero_bytes = 0u64;
+    let mut unreadable_count = 0u64;
+    let mut unreadable_bytes = 0u64;
+    let mut non_cpu_count = 0u64;
+    let mut non_cpu_bytes = 0u64;
+    let mut unscanned = 0u64;
+    let mut unscanned_bytes = 0u64;
+    let mut by_why: HashMap<&'static str, (u64, u64, u64)> = HashMap::new(); // why -> (count, bytes, max_age_ms)
+    let mut first20: Vec<String> = Vec::new();
+
+    for (d, info) in unmat.iter().zip(table_info.iter()) {
+        let (srv_cnt, min_created, _, _) = srv_map.get(&d.key).copied().unwrap_or((0, now_ms, false, now_ms));
+        let age_ms = now_ms.saturating_sub(min_created);
+        let bytes = d.console_bytes;
+        if info.has_active_overlap {
+            active_overlap_skipped += 1;
+            active_overlap_bytes += bytes;
+            continue;
+        }
+        if info.has_shadowed_overlap {
+            shadowed_overlap_skipped += 1;
+            shadowed_overlap_bytes += bytes;
+            continue;
+        }
+        if !info.cpu_backed && info.why_not_up != "missing_from_table" {
+            non_cpu_count += 1;
+            non_cpu_bytes += bytes;
+            continue;
+        }
+        if avail_phys_bytes() < MIN_FREE_BYTES {
+            unscanned += 1;
+            unscanned_bytes += bytes;
+            continue;
+        }
+        let scan_len = if info.size > 0 { info.size } else { usize::try_from(bytes).unwrap_or(0) };
+        match unsafe { readable_range_scan(info.va, info.src, scan_len, info.paged) } {
+            ScanResult::AllZero => {
+                all_zero_count += 1;
+                all_zero_bytes += bytes;
+                continue;
+            }
+            ScanResult::Unreadable => {
+                unreadable_count += 1;
+                unreadable_bytes += bytes;
+                continue;
+            }
+            ScanResult::NonZero => {}
+        }
+        candidates += 1;
+        candidate_bytes += bytes;
+        let w = by_why.entry(info.why_not_up).or_insert((0, 0, 0));
+        w.0 += 1;
+        w.1 += bytes;
+        w.2 = w.2.max(age_ms);
+        if first20.len() < 20 {
+            let kind = if d.small_tex { "stx" } else if d.small_comm { "scm" } else { "res" };
+            first20.push(format!(
+                "{kind} va={:#x} {}x{} fmt={} mips={} B={} srvs={srv_cnt} age={}ms why={}",
+                d.va, d.desc.Width, d.desc.Height, d.desc.Format.0, d.desc.MipLevels, bytes, age_ms, info.why_not_up
+            ));
+        }
+    }
+
+    let mut why_parts: Vec<_> = by_why
+        .into_iter()
+        .map(|(k, (c, b, ma))| format!("{k}={c} ({} MB, max-age {ma}ms)", b >> 20))
+        .collect();
+    why_parts.sort();
+    crate::xlog_info!(
+        "D3D12.X: deferred-srv-census at {}s: live-srv-unmat={} | candidates={} ({} MB) | active-overlap={} ({} MB) | shadowed-overlap={} ({} MB) | all-zero={} ({} MB) | unreadable={} ({} MB) | non-cpu={} ({} MB) | unscanned={} ({} MB) | real-exists-srv-on-placeholder={} ({} MB, max-age {}ms) | why_not_up: [{}]",
+        now_ms / 1000,
+        unmat.len(),
+        candidates,
+        candidate_bytes >> 20,
+        active_overlap_skipped,
+        active_overlap_bytes >> 20,
+        shadowed_overlap_skipped,
+        shadowed_overlap_bytes >> 20,
+        all_zero_count,
+        all_zero_bytes >> 20,
+        unreadable_count,
+        unreadable_bytes >> 20,
+        non_cpu_count,
+        non_cpu_bytes >> 20,
+        unscanned,
+        unscanned_bytes >> 20,
+        real_srv_ph_count,
+        real_srv_ph_bytes >> 20,
+        real_srv_ph_max_age,
+        why_parts.join(", "),
+    );
+    for (i, line) in first20.iter().enumerate() {
+        crate::xlog_info!("D3D12.X: deferred-srv-census[{i}]: {line}");
     }
 }
 
@@ -1801,8 +3356,8 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
     let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
         return;
     };
-    let blocked_by_sync =
-        super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits();
+    let (remaining_armed, _) = super::super::list_x::prune_and_count_armed_gpu_waits();
+    let blocked_by_sync = super::super::deferred_queue::has_held_queues() || remaining_armed > 0;
     let limit = if blocked_by_sync {
         std::time::Duration::ZERO
     } else if full_rewrite_waits() {
@@ -1839,19 +3394,73 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites() {
 /// `PRESENT_FAST_REWRITE_ESCALATE_MS` (`200 ms`, overridden by `UCL_SRV_REWRITE_ESCALATE_MS`) so
 /// rapid camera cuts never leave newly streamed textures on the 4x4 zero placeholder for seconds.
 pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
+    let now = std::time::Instant::now();
+    {
+        PRESENT_ADAPTIVE_STATE.lock().unwrap().note_present_enter(now);
+    }
+    let _exit_guard = PresentExitGuard;
     LAST_PRESENT_FLUSH_MS.store(srv_rewrite_clock_ms(), std::sync::atomic::Ordering::Release);
     super::levels::run_present_drain_live_mip_evict();
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
-    let now = std::time::Instant::now();
     let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
         return;
     };
+    let backlog_ms = shared_view_backlog_ms(now);
+    {
+        PRESENT_ADAPTIVE_STATE.lock().unwrap().last_backlog_ms = backlog_ms;
+    }
+    let (remaining_armed, _stale_pruned) = super::super::list_x::prune_and_count_armed_gpu_waits();
     let held_queues = super::super::deferred_queue::has_held_queues();
-    let armed_gpu_waits = super::super::list_x::has_armed_gpu_waits();
-    let blocked_by_sync = held_queues || armed_gpu_waits;
+    let armed_gpu_waits = remaining_armed > 0;
+    let override_armed_wait =
+        armed_gpu_waits && !held_queues && oldest_age >= ARMED_WAIT_OVERRIDE_AGE;
+    let blocked_by_sync = held_queues || (armed_gpu_waits && !override_armed_wait);
     let present_escalate_ms = present_rewrite_escalate_ms();
+    if override_armed_wait && present_escalate_ms > 0 {
+        static ARMED_OVERRIDES: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let n = ARMED_OVERRIDES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: PresentX SRV rewrite allowing bounded wait despite {remaining_armed} armed GPU wait(s) #{n} age_ms={} backlog_ms={backlog_ms}",
+                oldest_age.as_millis(),
+            );
+        }
+    }
+    // Phase A (rev#4226 #1): optional UNGATED pre-wait (<= 1500 ms) so submissions and armed-wait
+    // signalers NEVER block on the drain gate longer than PRESENT_REWRITE_WAIT (25 ms).
+    let (prewait_limit, pre_waited) = if blocked_by_sync {
+        (std::time::Duration::ZERO, std::time::Duration::ZERO)
+    } else {
+        let full_wait = full_rewrite_waits();
+        let explicit_wait = explicit_present_rewrite_wait();
+        let mut adaptive_copy = *PRESENT_ADAPTIVE_STATE.lock().unwrap();
+        let pre_lim = select_adaptive_prewait_limit(
+            now,
+            Some(oldest_age),
+            full_wait,
+            present_escalate_ms,
+            explicit_wait,
+            backlog_ms,
+            &mut adaptive_copy,
+        );
+        {
+            let mut a = PRESENT_ADAPTIVE_STATE.lock().unwrap();
+            a.last_adaptive_at = adaptive_copy.last_adaptive_at;
+            a.credit_ms = adaptive_copy.credit_ms;
+            a.last_credit_at = adaptive_copy.last_credit_at;
+        }
+        let pw = if !pre_lim.is_zero() {
+            wait_current_shared_view_receipts_ungated(pre_lim).0
+        } else {
+            std::time::Duration::ZERO
+        };
+        (pre_lim, pw)
+    };
+    let is_adaptive = !prewait_limit.is_zero();
+    // Phase B: bounded <= 25 ms gated drain (ALWAYS reachable even when Phase A is refused).
     let limit = if blocked_by_sync {
         if present_escalate_ms > 0
             && oldest_age >= std::time::Duration::from_millis(present_escalate_ms)
@@ -1868,9 +3477,12 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
             }
         }
         std::time::Duration::ZERO
+    } else if is_adaptive {
+        PRESENT_ESCALATE_STATE.lock().unwrap().last_escalated = Some(now);
+        PRESENT_REWRITE_WAIT
     } else {
         let full_wait = full_rewrite_waits();
-        let present_wait = present_rewrite_wait();
+        let explicit_wait = explicit_present_rewrite_wait();
         let present_cooldown_ms = present_drain_cooldown_base_ms();
         let mut state = PRESENT_ESCALATE_STATE.lock().unwrap();
         select_present_flush_wait_limit_with_config(
@@ -1878,7 +3490,7 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
             Some(oldest_age),
             full_wait,
             present_escalate_ms,
-            present_wait,
+            explicit_wait.unwrap_or(PRESENT_REWRITE_WAIT),
             present_cooldown_ms,
             &mut state,
         )
@@ -1890,14 +3502,69 @@ pub(in crate::hle::d3d12x) unsafe fn flush_deferred_srv_rewrites_at_present() {
         std::time::Duration::ZERO
     };
     let wait = limit.max(probe);
-    let result = flush_deferred_srv_rewrites_with_limit(wait, gate_allowed && !wait.is_zero());
-    record_present_rewrite_outcome(&PRESENT_REWRITE_STATS, blocked_by_sync, limit, probe, &result);
+    let wait_started = std::time::Instant::now();
+    let result = flush_deferred_srv_rewrites_with_limit_and_armed_override(
+        wait,
+        gate_allowed && !wait.is_zero(),
+        override_armed_wait,
+    );
+    let gated_waited = if !wait.is_zero() {
+        wait_started.elapsed()
+    } else {
+        std::time::Duration::ZERO
+    };
+    let waited = pre_waited.saturating_add(gated_waited);
+    if !waited.is_zero() {
+        PRESENT_ADAPTIVE_STATE.lock().unwrap().record_wait(waited);
+    }
+    record_present_rewrite_outcome(
+        &PRESENT_REWRITE_STATS,
+        blocked_by_sync,
+        limit,
+        is_adaptive,
+        probe,
+        waited,
+        &result,
+    );
     if !probe.is_zero() {
         static PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = PROBES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         if n.is_power_of_two() || matches!(result, Ok(count) if count > 0) {
             crate::xlog_info!("D3D12.X: stale SRV probe #{n} age_ms={} rewritten={:?}",
                 oldest_age.as_millis(), result.as_ref().ok());
+        }
+    }
+    if is_adaptive {
+        let mut a = PRESENT_ADAPTIVE_STATE.lock().unwrap();
+        a.spend_credit(pre_waited);
+        match &result {
+            Ok(_) => {
+                a.last_ok_drain_ms = waited.as_millis() as u64;
+                a.adaptive_consecutive_timeouts = 0;
+            }
+            Err(QuiesceError::TimedOut) => {
+                a.adaptive_consecutive_timeouts = a.adaptive_consecutive_timeouts.saturating_add(1).min(2);
+            }
+            _ => {}
+        }
+        drop(a);
+        static LONG_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = LONG_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 16 || n.is_power_of_two() || n % 16 == 0 {
+            let (outcome, rewritten) = match &result {
+                Ok(c) => ("ok", *c),
+                Err(QuiesceError::TimedOut) => ("timeout", 0),
+                Err(QuiesceError::Poisoned) => ("poisoned", 0),
+                Err(QuiesceError::Disabled) => ("disabled", 0),
+            };
+            crate::xlog_info!(
+                "D3D12.X: PresentX long SRV drain #{n}: pre_limit={}ms pre_waited={}ms gate_limit={}ms gate_waited={}ms backlog={}ms outcome={outcome} rewritten={rewritten}",
+                prewait_limit.as_millis(),
+                pre_waited.as_millis(),
+                limit.as_millis(),
+                gated_waited.as_millis(),
+                backlog_ms,
+            );
         }
     }
     match result {
@@ -1941,11 +3608,21 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
     limit: std::time::Duration,
     gate_new_reserves: bool,
 ) -> Result<u64, QuiesceError> {
-    flush_deferred_srv_rewrites_with_gate(limit, gate_new_reserves, |targets, remove_after| {
+    flush_deferred_srv_rewrites_with_limit_and_armed_override(limit, gate_new_reserves, false)
+}
+
+unsafe fn flush_deferred_srv_rewrites_with_limit_and_armed_override(
+    limit: std::time::Duration,
+    gate_new_reserves: bool,
+    allow_wait_with_armed_gpu_waits: bool,
+) -> Result<u64, QuiesceError> {
+    flush_deferred_srv_rewrites_with_gate_inner(limit, gate_new_reserves, allow_wait_with_armed_gpu_waits, |targets, remove_after| {
         // Re-scan under quiescence in case `CopyDescriptors` copied a pending slot before
         // this flush ran; iterate once more if any slot raced before `TRACKED_SRV_WRITES`.
         let mut total_rewritten = 0u64;
         let mut done_pairs: HashSet<(SrvSlot, u64)> = HashSet::new();
+        let mut rewritten_res: HashSet<usize> = HashSet::new();
+        let mut retry_res: HashSet<usize> = HashSet::new();
         for pass in 0..2 {
             let candidates: Vec<(SrvSlot, u64)> = TRACKED_SRVS
                 .lock()
@@ -1982,14 +3659,15 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
                         if let Some(clamped) = clamped {
                             rewritten_desc = Some(clamped);
                         }
-                        let keep_lazy = refused_mip_clamp_enabled()
-                            && local_budget::any_active()
+                        let keep_lazy = super::levels::lazy_srvs_stay_tracked()
                             && has_lazy_levels_raw(real_res.as_raw() as usize);
-                        if refused_clamped || keep_lazy {
+                        let keep_dead = dead_textures::tracks_srvs_of(m.entry.resource);
+                        if refused_clamped || keep_lazy || keep_dead {
                             // Keep this slot in `TRACKED_SRVS` while a temporary `refused_min_mip`
-                            // clamp is active OR while lazy-level reserved textures may later hit
-                            // budget-refused fine mips under `UCL_LOCAL_BUDGET`, so clamp/unclamp
-                            // rewrites can always update `ResourceMinLODClamp`.
+                            // clamp is active, while lazy-level reserved textures may later hit
+                            // budget-refused fine mips under `UCL_LOCAL_BUDGET`, or while
+                            // `UCL_RELEASE_DEAD_TEXTURES=1` may end this texture and later restore
+                            // its nulled shared-heap SRVs on comeback.
                             keep_slots.insert((m.slot, m.entry.generation));
                         }
                         super::super::real::native_create_srv(
@@ -1998,9 +3676,12 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
                             rewritten_desc.as_ref(),
                             m.heap.pc_srv,
                         );
-                        super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource);
+                        if super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource) {
+                            dead_textures::note_view_restored();
+                        }
                         // Only the generation actually published under write exclusion is done.
                         done_pairs.insert((m.slot, m.entry.generation));
+                        rewritten_res.insert(m.entry.resource);
                         count += 1;
                     }
                     count
@@ -2013,9 +3694,29 @@ unsafe fn flush_deferred_srv_rewrites_with_limit(
                 let retry = TRACKED_SRVS.lock().unwrap().as_ref().map(|tracked| {
                     tracked.pending_generation_targets(targets, &done_pairs)
                 }).unwrap_or_default();
+                for &(r, _) in &retry {
+                    retry_res.insert(r);
+                }
                 requeue_deferred_rewrites(retry);
                 break;
             }
+        }
+        // `rev#4207` a: ALWAYS clear `points_at_placeholder` for every rewritten slot (even when
+        // pass 0 rewrote everything and pass 1 broke out on `candidates.is_empty()`).
+        if !done_pairs.is_empty() {
+            clear_points_at_placeholder(&done_pairs);
+        }
+        // `rev#4207` c: record rewrite latency ONLY for textures actually rewritten (not retries).
+        if deferred_srv_census_secs() > 0 && !rewritten_res.is_empty() {
+            let mut lat_samples = Vec::new();
+            for &r in &rewritten_res {
+                if !retry_res.contains(&r) {
+                    if let Some(since) = targets.get(&r) {
+                        lat_samples.push(since.elapsed().as_millis().min(u32::MAX as u128) as u32);
+                    }
+                }
+            }
+            record_rewrite_latencies(&lat_samples);
         }
         total_rewritten
     })
@@ -2029,9 +3730,51 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with(
     flush_deferred_srv_rewrites_with_gate(limit, false, rewrite)
 }
 
+#[cfg(test)]
+pub(super) unsafe fn flush_deferred_srv_rewrites_at_present_for_test(
+    present_wait: std::time::Duration,
+    rewrite: impl FnOnce(&HashMap<usize, std::time::Instant>, bool) -> u64,
+) -> Result<u64, QuiesceError> {
+    let now = std::time::Instant::now();
+    let Some(oldest_age) = prune_pending_deferred_rewrites_and_oldest(now) else {
+        return Ok(0);
+    };
+    let (remaining_armed, _) = super::super::list_x::prune_and_count_armed_gpu_waits();
+    let held_queues = super::super::deferred_queue::has_held_queues();
+    let armed_gpu_waits = remaining_armed > 0;
+    let override_armed_wait =
+        armed_gpu_waits && !held_queues && oldest_age >= ARMED_WAIT_OVERRIDE_AGE;
+    let blocked_by_sync = held_queues || (armed_gpu_waits && !override_armed_wait);
+    let mut state = EscalateBackoff::default();
+    let limit = if blocked_by_sync {
+        std::time::Duration::ZERO
+    } else {
+        select_present_flush_wait_limit_with_config(
+            now,
+            Some(oldest_age),
+            false,
+            PRESENT_FAST_REWRITE_ESCALATE_MS,
+            present_wait,
+            0,
+            &mut state,
+        )
+    };
+    let gate = !blocked_by_sync && !limit.is_zero();
+    flush_deferred_srv_rewrites_with_gate_inner(limit, gate, override_armed_wait, rewrite)
+}
+
 pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
     limit: std::time::Duration,
     gate_new_reserves: bool,
+    rewrite: impl FnOnce(&HashMap<usize, std::time::Instant>, bool) -> u64,
+) -> Result<u64, QuiesceError> {
+    flush_deferred_srv_rewrites_with_gate_inner(limit, gate_new_reserves, false, rewrite)
+}
+
+unsafe fn flush_deferred_srv_rewrites_with_gate_inner(
+    limit: std::time::Duration,
+    gate_new_reserves: bool,
+    allow_wait_with_armed_gpu_waits: bool,
     rewrite: impl FnOnce(&HashMap<usize, std::time::Instant>, bool) -> u64,
 ) -> Result<u64, QuiesceError> {
     if !PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Acquire) {
@@ -2048,6 +3791,7 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
     }
     let remove_after = !budget_evict_enabled();
     let started = std::time::Instant::now();
+    let _armed_guard = ArmedWaitGateGuard::enter(gate_new_reserves && allow_wait_with_armed_gpu_waits);
     let res = with_quiescent_epochs_wait_with(
         srv_tracking_enabled(),
         &SHARED_VIEW_EPOCHS,
@@ -2058,11 +3802,13 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
         || {
             gate_new_reserves
                 && (super::super::deferred_queue::has_held_queues()
-                    || super::super::list_x::has_armed_gpu_waits())
+                    || (!allow_wait_with_armed_gpu_waits
+                        && super::super::list_x::has_armed_gpu_waits()))
         },
         limit,
         || rewrite(&targets, remove_after),
     );
+    drop(_armed_guard);
     if matches!(res, Ok(_) | Err(QuiesceError::TimedOut)) {
         let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         REWRITE_WAITS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2074,6 +3820,7 @@ pub(super) unsafe fn flush_deferred_srv_rewrites_with_gate(
     }
     match res {
         Ok(n) => {
+            LAST_REWRITE_DRAIN_MS.store(srv_rewrite_clock_ms(), std::sync::atomic::Ordering::Release);
             note_rewrite_age(targets.values());
             if n > 0 {
                 DEFERRED_STATS[4].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
@@ -2139,10 +3886,16 @@ pub(in crate::hle::d3d12x) fn forget_deferred(resource: usize) -> Option<ID3D12R
 /// committed VRAM until release completes.
 pub(in crate::hle::d3d12x) fn forget_deferred_with_bytes(resource: usize) -> Option<(ID3D12Resource, usize, u64)> {
     if resource == 0 || !any_deferred() {
+        clear_owed_all(resource);
         return None;
     }
     let entry = DEFERRED.lock().unwrap().as_mut().and_then(|m| m.remove(&resource))?;
+    clear_owed_all(resource);
+    if let Some(m) = GPU_WRITE_MULTI_PENDING.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        m.remove(&resource);
+    }
     forget_deferred_raw_va(resource);
+    dead_textures::forget(resource);
     DEFERRED_LIVE_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     if PENDING_DEFERRED_REWRITES_ANY.load(std::sync::atomic::Ordering::Relaxed) {
         if let Some(pending) = PENDING_DEFERRED_REWRITES.lock().unwrap().as_mut() {
@@ -2159,12 +3912,17 @@ pub(in crate::hle::d3d12x) fn forget_deferred_with_bytes(resource: usize) -> Opt
     PLACED_TEXTURES.remove(resource);
     // (as `forget_for_recycle`, which skips it now that it left `PLACED_TEXTURES`; the caller
     // or `late_release` says when it is `gone`)
-    if !entry.prefer_committed {
+    if !entry.prefer_committed && !entry.prefer_small_tex {
         super::super::placements::released(resource);
     }
     match entry.materialized {
         Some(real_res) => {
-            let committed_bytes = if entry.prefer_committed {
+            let committed_bytes = if entry.prefer_small_tex {
+                let placed = if entry.materialized_reserved { 0 } else { entry.committed_bytes };
+                DEFERRED_SMALL_TEX_STATS[4].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                DEFERRED_SMALL_TEX_STATS[5].fetch_sub(placed, std::sync::atomic::Ordering::Relaxed);
+                0
+            } else if entry.prefer_committed {
                 DEFERRED_SMALL_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_SMALL_STATS[6].fetch_sub(entry.committed_bytes, std::sync::atomic::Ordering::Relaxed);
                 entry.committed_bytes
@@ -2182,10 +3940,25 @@ pub(in crate::hle::d3d12x) fn forget_deferred_with_bytes(resource: usize) -> Opt
             Some((real_res, entry.dev_key, committed_bytes))
         }
         None => {
-            if entry.prefer_committed {
-                DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            if entry.prefer_small_tex {
+                if !entry.ever_materialized {
+                    DEFERRED_SMALL_TEX_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[1].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[8].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    DEFERRED_SMALL_TEX_STATS[2].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[3].fetch_sub(entry.ended_saved_bytes, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_TEX_STATS[9].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            } else if entry.prefer_committed {
+                if !entry.ever_materialized {
+                    DEFERRED_SMALL_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    DEFERRED_SMALL_ENDED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    DEFERRED_SMALL_ENDED_STATS[1].fetch_sub(entry.ended_saved_bytes, std::sync::atomic::Ordering::Relaxed);
+                }
                 DEFERRED_SMALL_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, std::sync::atomic::Ordering::Relaxed);
             } else {
                 DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_STATS[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2217,6 +3990,8 @@ pub fn deferred_materialized_va_line() -> Option<String> {
             let Some(real) = &e.materialized else { continue };
             if e.materialized_reserved {
                 reserved.push(real.as_raw() as usize);
+            } else if e.prefer_small_tex {
+                continue;
             } else if e.prefer_committed {
                 small.0 += 1;
                 small.1 += e.committed_bytes;
@@ -2243,6 +4018,94 @@ pub fn deferred_materialized_va_line() -> Option<String> {
             .collect()
     };
     Some(materialized_va_report(&tiles, small_committed, fallback_committed))
+}
+
+/// How much video memory the materialized deferred textures hold whose memory the title no longer
+/// keeps for them. UCL cannot see which textures the title's shaders still sample (their views
+/// stay in the heap), so only these could go back to video memory without a guess. For a line a
+/// minute with `UCL_ACTIVITY=1`: it asks the system about each texture's pages.
+pub fn deferred_memory_census() -> Option<String> {
+    if !any_deferred() {
+        return None;
+    }
+    // (names, small committed, its bytes)
+    let mut names = Vec::new();
+    let mut held = Vec::new();
+    {
+        let g = DEFERRED.lock().unwrap();
+        for (&key, e) in g.as_ref()? {
+            let Some(real) = e.materialized.as_ref().filter(|_| !e.is_castable_alias) else { continue };
+            names.push([key, real.as_raw() as usize]);
+            held.push((!e.materialized_reserved, e.committed_bytes));
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    {
+        let g = PAGES.lock().unwrap();
+        for ([_, real], h) in names.iter().zip(&mut held).filter(|(_, h)| !h.0) {
+            h.1 = g.values().flatten().find_map(|p| p.targets.get(real)).map_or(0, target_mapped_bytes);
+        }
+    }
+    let places = super::super::title_textures::places(&names);
+    let kinds = places.iter().map(|p| match *p {
+        super::super::title_textures::Place::Own(at, len) => match (committed_bytes_at(at, len), len) {
+            (0, _) => 3,
+            (c, len) if c < len => 1,
+            _ => 0,
+        },
+        super::super::title_textures::Place::Paged(at, len) => match crate::hle::kernelx::mirrors::unmapped_pages(at, len) {
+            (0, _) => 2,
+            (gone, all) if gone < all => 8,
+            _ => 7,
+        },
+        super::super::title_textures::Place::TakenOver { unmapped: false, same: false } => 4,
+        super::super::title_textures::Place::TakenOver { unmapped: false, same: true } => 9,
+        super::super::title_textures::Place::TakenOver { unmapped: true, .. } => 5,
+        super::super::title_textures::Place::Unknown => 6,
+    });
+    Some(memory_census_report(kinds.zip(held).map(|(k, (small, bytes))| (k, small, bytes))))
+}
+
+/// Bytes of `[at, at + len)` that are committed.
+fn committed_bytes_at(at: usize, len: usize) -> usize {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    let (end, mut p, mut sum) = (at.saturating_add(len), at, 0);
+    while p < end {
+        // SAFETY: the call takes any address and writes `m` only
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(p as *const _, &mut m, std::mem::size_of_val(&m)) } == 0 {
+            break;
+        }
+        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize).min(end);
+        if next <= p {
+            break;
+        }
+        if m.State == MEM_COMMIT {
+            sum += next - p;
+        }
+        p = next;
+    }
+    sum
+}
+
+/// `deferred_memory_census` of (kind, small committed, bytes).
+pub(super) fn memory_census_report(textures: impl Iterator<Item = (usize, bool, u64)>) -> String {
+    const NAMES: [&str; 10] = ["memory there", "partly given back", "paged", "given back", "taken over, still mapped", "taken over, unmapped", "not known", "paged, no page left", "paged, some pages left", "taken over by one at the same place"];
+    let mut by = [[(0u64, 0u64); 2]; NAMES.len()];
+    for (kind, small, bytes) in textures {
+        let b = &mut by[kind][usize::from(small)];
+        b.0 += 1;
+        b.1 += bytes;
+    }
+    let parts: Vec<String> = NAMES
+        .iter()
+        .zip(&by)
+        .filter(|(_, b)| b[0].0 + b[1].0 > 0)
+        .map(|(n, [r, c])| format!("{n}: {} reserved ({} MB), {} committed ({} MB)", r.0, r.1 >> 20, c.0, c.1 >> 20))
+        .collect();
+    format!("deferred textures by the title's memory: {}", parts.join("; "))
 }
 
 /// `deferred_materialized_va_line` of `tiles` ((tiles, tiles with pages) of each materialized
@@ -2294,9 +4157,13 @@ pub(super) fn materialized_va_report(tiles: &[(u64, u64)], small_committed: (u64
 pub fn deferred_lazy_summary() -> Option<String> {
     let s = |i: usize| DEFERRED_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
     let sm = |i: usize| DEFERRED_SMALL_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    let sm_end = |i: usize| DEFERRED_SMALL_ENDED_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
+    let stx = |i: usize| DEFERRED_SMALL_TEX_STATS[i].load(std::sync::atomic::Ordering::Relaxed);
     let created = s(2);
     let small_created = sm(2);
-    if created == 0 && small_created == 0 {
+    let stx_created = stx(6);
+    let eager_1d3d = super::super::small_tex::eager_1d3d_stats();
+    if created == 0 && small_created == 0 && stx_created == 0 && eager_1d3d.0 == 0 {
         return None;
     }
     let saved_2m: u64 = DEFERRED
@@ -2305,7 +4172,7 @@ pub fn deferred_lazy_summary() -> Option<String> {
         .as_ref()
         .map(|m| {
             m.values()
-                .filter(|e| !e.prefer_committed && e.materialized.is_none())
+                .filter(|e| !e.prefer_committed && !e.prefer_small_tex && e.materialized.is_none())
                 .map(|e| estimated_2m_blocks(&e.desc, e.console_bytes))
                 .sum()
         })
@@ -2320,7 +4187,15 @@ pub fn deferred_lazy_summary() -> Option<String> {
     };
     let why = why_of(0);
     let w = |i: usize| REWRITE_WAITS[i].load(std::sync::atomic::Ordering::Relaxed);
-    let present_drain = format_present_drain_stats(present_rewrite_stats_snapshot(&PRESENT_REWRITE_STATS));
+    let (wall_ms, backlog_ms) = {
+        let a = PRESENT_ADAPTIVE_STATE.lock().unwrap();
+        (a.wall_ms(std::time::Instant::now()), a.last_backlog_ms)
+    };
+    let present_drain = format_present_drain_stats(
+        present_rewrite_stats_snapshot(&PRESENT_REWRITE_STATS),
+        wall_ms,
+        backlog_ms,
+    );
     let (waiting_textures, oldest_waiting_ms) = pending_rewrite_snapshot();
     let epochs_poisoned = {
         let g = SHARED_VIEW_EPOCHS.lock().unwrap();
@@ -2337,8 +4212,13 @@ pub fn deferred_lazy_summary() -> Option<String> {
         )
     };
     let small_part = if small_created > 0 {
+        let ended_part = if sm_end(0) > 0 {
+            format!(" + {} ended ({} MB saved)", sm_end(0), sm_end(1) >> 20)
+        } else {
+            String::new()
+        };
         format!(
-            "; small->committed: live {} deferred ({} MB saved) + {} committed ({} MB) (total: {} created, {} committed, {} destroyed-deferred; committed by: {})",
+            "; small->committed: live {} never-mat ({} MB saved){ended_part} + {} committed ({} MB) (total: {} created, {} committed, {} destroyed-deferred; committed by: {})",
             sm(0),
             sm(5) >> 20,
             sm(1),
@@ -2351,8 +4231,114 @@ pub fn deferred_lazy_summary() -> Option<String> {
     } else {
         String::new()
     };
+    let small_tex_part = if stx_created > 0 || eager_1d3d.0 > 0 {
+        let zc = super::super::small_tex::zero_copy_stats();
+        let ezf = super::super::small_tex::eager_zero_copy_failed();
+        let ezf_part = if ezf > 0 { format!(", eager-zero-fail: {ezf}") } else { String::new() };
+        let dq = dead_textures::small_queue_len();
+        let ds = dead_textures::small_stale_stats();
+        let ss = dead_textures::small_live_srv_stats();
+        let sc = dead_textures::small_cover_diag_stats();
+        let (gc, gb, ec, eb, h_bytes, h_us) = dead_textures::small_evidence_gauges();
+        let (mk_m, mk_c, mk_gc) = dead_textures::marker_stats();
+        let markers_part = if dead_textures::markers_enabled() || mk_m > 0 || mk_c > 0 || mk_gc > 0 {
+            format!("; markers(mag2d={mk_m} cyan={mk_c} gone_cp={mk_gc})")
+        } else {
+            String::new()
+        };
+        let ro = super::super::small_tex::reuse_owner_stats();
+        let heap_mb = super::super::small_tex::heap_bytes_total() >> 20;
+        format!(
+            "; small->small_tex: live {} never-mat ({} MB) + {} ended ({} MB) + {} placed ({} MB) heap={}MB (total: {} created, {} placed, {} oom-stay; zero-reuse: {} [{} MB, {} subs, {} us, {} waits]{ezf_part}; reuse-owner: checked={} shared_real={} shared_ph={} tracked={} staging={} lists={} skipped={}; small_srv: with_srv={} slots={} nulled_tex={} back={}; small_cover(w_yes/no): eq={}/{} cont={}/{} part={}/{} unk={}; small_ev_ended(ch={}/{}M az={}/{}M) small_ev_live(same={}/{}M part={}/{}M unk_no={}/{}M unk_pk={}/{}M unk_gw={}/{}M nolc={}/{}M hash={}M/{}ms){markers_part}; dead-q: {dq} (stale: g={} r={} p={} st={} ne={}); eager-1d3d: {} live [{} MB, {} total]; placed by: {})",
+            stx(0),
+            stx(1) >> 20,
+            stx(2),
+            stx(3) >> 20,
+            stx(4),
+            stx(5) >> 20,
+            heap_mb,
+            stx_created,
+            stx(7),
+            stx(10),
+            zc.0,
+            zc.1 >> 20,
+            zc.2,
+            zc.3,
+            zc.4,
+            ro[0],
+            ro[1],
+            ro[2],
+            ro[3],
+            ro[4],
+            ro[5],
+            ro[6],
+            ss[0],
+            ss[1],
+            ss[2],
+            ss[3],
+            sc[0],
+            sc[1],
+            sc[2],
+            sc[3],
+            sc[4],
+            sc[5],
+            sc[6],
+            ec[0], eb[0] >> 20,
+            ec[1], eb[1] >> 20,
+            gc[0], gb[0] >> 20,
+            gc[1], gb[1] >> 20,
+            gc[2], gb[2] >> 20,
+            gc[3], gb[3] >> 20,
+            gc[4], gb[4] >> 20,
+            gc[5], gb[5] >> 20,
+            h_bytes >> 20,
+            h_us / 1000,
+            ds[0],
+            ds[1],
+            ds[2],
+            ds[3],
+            ds[4],
+            eager_1d3d.1,
+            eager_1d3d.2 >> 20,
+            eager_1d3d.0,
+            why_of(2),
+        )
+    } else {
+        String::new()
+    };
+    let (dl_res, dl_miss) = super::super::title_textures::download_deferred_stats();
+    let (gw_whole, gw_partial) = deferred_gpu_write_copy_stats();
+    let gw_multi = DEFERRED_GPU_WRITE_MULTI_SUB.load(std::sync::atomic::Ordering::Relaxed);
+    let gw_multi_unwritten = DEFERRED_GPU_WRITE_MULTI_SUB_UNWRITTEN.load(std::sync::atomic::Ordering::Relaxed);
+    let owed_ok = OWED_INIT_OK.load(std::sync::atomic::Ordering::Relaxed);
+    let owed_fail = OWED_INIT_FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    let owed_unpaid = OWED_DROPPED_UNPAID.load(std::sync::atomic::Ordering::Relaxed);
+    let res_ok = OWED_RESIDUAL_OK.load(std::sync::atomic::Ordering::Relaxed);
+    let res_fail = OWED_RESIDUAL_FAILED.load(std::sync::atomic::Ordering::Relaxed);
+    let res_put_off = OWED_RESIDUAL_PUT_OFF.load(std::sync::atomic::Ordering::Relaxed);
+    let skip_ncpu = OWED_SKIP_NON_CPU_BACKED.load(std::sync::atomic::Ordering::Relaxed);
+    let skip_sh = OWED_SKIP_SHADOWED_SHARED.load(std::sync::atomic::Ordering::Relaxed);
+    let skip_alias = OWED_SKIP_ALIASED.load(std::sync::atomic::Ordering::Relaxed);
+    let skip_unmap = OWED_SKIP_UNMAPPED.load(std::sync::atomic::Ordering::Relaxed);
+    let (copy_skips, barrier_skips) = super::super::list_x::deferred_skip_counts();
+    let kickoff_tw = super::super::list_x::kickoff_texture_write_count();
+    let upload_q = super::super::title_textures::upload_queue_timing_summary();
+    let va_rev = super::super::title_textures::view_at_revive_stats();
+    let srv_ended = srv_on_ended_placeholder_count();
+    let fence_dl_part = format!(
+        "; fence-dl: resolved {dl_res}, not-mat {dl_miss}; gpu-write-mat: whole {gw_whole}, partial {gw_partial}, multi-sub {gw_multi} (unwritten {gw_multi_unwritten}); owed-init: ok {owed_ok}, fail {owed_fail}, unpaid {owed_unpaid}, residual ok {res_ok}/fail {res_fail}/put-off {res_put_off} (skip non-cpu={skip_ncpu}, shadowed-shared={skip_sh}, aliased={skip_alias}, unmapped={skip_unmap}); view_at_revive(cov={} end={} up={} same={} ref_pl={} ct={} cl={} cs={} gw_k={} gw_c={}); srv_on_ended={srv_ended}; kickoff-tex-writes {kickoff_tw}; mat-skips: copy {copy_skips}, barrier {barrier_skips}; {upload_q}",
+        va_rev[0], va_rev[1], va_rev[2], va_rev[3], va_rev[4], va_rev[5], va_rev[6], va_rev[7], va_rev[8], va_rev[9],
+    );
+    let check_part = check_deferred_placeholder_summary()
+        .map(|s| format!("; {s}"))
+        .unwrap_or_default();
+    let lat_part = rewrite_latency_summary()
+        .map(|s| format!("; {s}"))
+        .unwrap_or_default();
+    maybe_spawn_deferred_srv_census();
+    let stale_armed = super::super::list_x::stale_armed_waits_pruned();
     Some(format!(
-        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred{small_part}; materialized by: {why}; srv-rewrite flushes {} ({} ms waited, max {} ms, {} not quiet; {present_drain}; {rewrite_tail})",
+        "deferred lazy textures: live {} deferred (~{}x2M VA saved) + {} materialized; total: {} created, {} materialized, {} srv-rewritten, {} destroyed-deferred{small_part}{small_tex_part}{fence_dl_part}{check_part}{lat_part}; materialized by: {why}; srv-rewrite flushes {} ({} ms waited, max {} ms, {} not quiet; {present_drain}; stale_armed_pruned={stale_armed}; {rewrite_tail})",
         s(0),
         saved_2m,
         s(1),
@@ -2365,6 +4351,28 @@ pub fn deferred_lazy_summary() -> Option<String> {
         w(2) / 1000,
         w(3),
     ))
+}
+
+/// Log-only gauge splitting materialized `small->committed` entries (`rev#4230` Items 1-2).
+pub fn small_committed_gauge_line() -> Option<String> {
+    if !any_deferred() {
+        return None;
+    }
+    let entries: Vec<(usize, u64)> = DEFERRED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or_else(Vec::new, |m| {
+            m.iter()
+                .filter(|(_, e)| e.prefer_committed && !e.prefer_small_tex && e.materialized.is_some())
+                .map(|(&placeholder, e)| (placeholder, e.committed_bytes))
+                .collect()
+        });
+    if entries.is_empty() {
+        return None;
+    }
+    let gauge = super::super::title_textures::small_committed_gauge_snapshot(&entries);
+    Some(gauge.format_line())
 }
 
 #[cfg(test)]

@@ -652,6 +652,11 @@ impl Lw {
             }
         }
         if self.heap_mem.is_some() || self.gfx.is_some() {
+            // the loads follow each other from the first
+            let guard = match loads.first() {
+                Some(&(a, _)) => self.guard_part(guard, a, 4 * total as u32),
+                None => guard,
+            };
             return self.with_mem_i32s(guard, total, &mut |lw, m, flat_ok| {
                 let z = lw.c(0);
                 let mut out = Vec::with_capacity(total);
@@ -917,8 +922,11 @@ impl Lw {
     fn with_atomic_mem(
         &mut self,
         ty: super::module::Ty,
+        a: Value,
         f: &mut dyn FnMut(&mut Lw, RawUav) -> Vec<Value>,
     ) -> Value {
+        let bytes = if ty == self.s.m.int(64) { 8 } else { 4 };
+        let ready = self.guard_part(None, a, bytes);
         if self.heap_mem.is_some()
             && self.mems.len() > 1
             && !self.cur_win_uniform
@@ -927,17 +935,17 @@ impl Lw {
         {
             let w = self.rd(super::lower::VAR_WIN);
             if self.s.m.const_u64(w).is_none() {
-                return self.with_mem_switch(None, &[ty], f)[0];
+                return self.with_mem_switch(ready, &[ty], f)[0];
             }
         }
-        self.with_mem_many_tys(None, &[ty], f)[0]
+        self.with_mem_many_tys(ready, &[ty], f)[0]
     }
 
     fn mraw_atomic(&mut self, op: AtomicOp, a: Value, v: Value) -> Value {
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
         let ty = self.s.m.type_of(v);
-        let out = self.with_atomic_mem(ty, &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)]);
+        let out = self.with_atomic_mem(ty, a, &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)]);
         self.cur_mem_coherent = prev;
         out
     }
@@ -946,13 +954,14 @@ impl Lw {
     /// execute atomically at L2 regardless of `globallycoherent`).
     fn mraw_atomic_non_glc(&mut self, op: AtomicOp, a: Value, v: Value) -> Value {
         let ty = self.s.m.type_of(v);
-        self.with_mem_many_tys(None, &[ty], &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)])[0]
+        let ready = self.guard_part(None, a, 4);
+        self.with_mem_many_tys(ready, &[ty], &mut |lw, m| vec![lw.s.raw_atomic(m, op, a, v)])[0]
     }
     fn mraw_cmpxchg(&mut self, a: Value, c: Value, n: Value) -> Value {
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
         let ty = self.s.m.type_of(c);
-        let out = self.with_atomic_mem(ty, &mut |lw, m| vec![lw.s.raw_cmpxchg(m, a, c, n)]);
+        let out = self.with_atomic_mem(ty, a, &mut |lw, m| vec![lw.s.raw_cmpxchg(m, a, c, n)]);
         self.cur_mem_coherent = prev;
         out
     }
@@ -987,16 +996,19 @@ impl Lw {
     /// `mem.Store(a & ~3, v)`
     pub fn mem_st(&mut self, a: Value, v: Value) {
         let a = self.andc(a, !3);
-        self.with_mem_void(None, &mut |lw, m| lw.s.raw_store(m, a, &[v]));
+        let ready = self.guard_part(None, a, 4);
+        self.with_mem_void(ready, &mut |lw, m| lw.s.raw_store(m, a, &[v]));
     }
     /// `mem.Store<uint16_t>(a, v)` at a 2-byte-aligned byte address `a`.
     fn mem_st_i16(&mut self, a: Value, v: Value) {
-        self.with_mem_void(None, &mut |lw, m| lw.s.raw_store_i16(m, a, v));
+        let ready = self.guard_part(None, a, 4);
+        self.with_mem_void(ready, &mut |lw, m| lw.s.raw_store_i16(m, a, v));
     }
     /// `mem.Store1..4(a & ~3, vals)` in one window switch.
     fn mem_st_n(&mut self, guard: Option<Value>, a: Value, vals: &[Value]) {
         debug_assert!((1..=4).contains(&vals.len()));
         let a = self.andc(a, !3);
+        let guard = self.guard_part(guard, a, 4 * vals.len() as u32);
         self.with_mem_void(guard, &mut |lw, m| lw.s.raw_store(m, a, vals));
     }
 
@@ -1042,7 +1054,8 @@ impl Lw {
         let nm = self.not(m);
         if self.uniform_mem_handles {
             let vm = self.and(v, m);
-            self.with_mem_void(None, &mut |lw, h| {
+            let ready = self.guard_part(None, b, 4);
+            self.with_mem_void(ready, &mut |lw, h| {
                 lw.s.raw_atomic(h, AtomicOp::And, b, nm);
                 lw.s.raw_atomic(h, AtomicOp::Or, b, vm);
             });
@@ -1570,7 +1583,13 @@ impl Lw {
             };
         if hoist {
             let mut res = Ok(());
-            self.with_mem_void_opt(None, false, &mut |lw, m| {
+            // up to 16 bytes from an unaligned address, in whole dwords
+            let mut ready = None;
+            if self.part_guard {
+                let first = self.andc(a, !3);
+                ready = self.guard_part(None, first, 20);
+            }
+            self.with_mem_void_opt(ready, false, &mut |lw, m| {
                 res = lw.st_bytes_rmw_body(Some(m), a, r, n, format_store);
             });
             res
@@ -2406,7 +2425,15 @@ impl Lw {
         });
         let [(ok0, slot0), (ok1, slot1)] = cases;
         let slot = self.sel(carry, slot1, slot0);
-        let valid = self.sel(carry, ok1, ok0);
+        let mut valid = self.sel(carry, ok1, ok0);
+        let mut ready = None;
+        if self.part_guard {
+            let w = self.sel(carry, w1, w0);
+            ready = self.part_ready(w, aligned, 4 * count);
+            if let Some(r) = ready {
+                valid = self.land(valid, r);
+            }
+        }
         // SMEM (`s_load_*` / `s_buffer_load_*`) addresses are SGPR-only and wave-uniform when
         // all input SGPRs (`sbase`, optional `soff`) are untainted by divergence.
         let nonuniform = !self.uniform_mem_handles || !smem_uniform;
@@ -2429,7 +2456,8 @@ impl Lw {
             // dwords of an invalid window with the ordinary SMEM bounds check.
             let lim0 = self.sel(ok0, limit, z);
             let lim1 = self.sel(ok1, limit, z);
-            (vals, self.sel(carry, lim1, lim0))
+            let lim = self.sel(carry, lim1, lim0);
+            (vals, ready.map_or(lim, |r| self.sel(r, lim, z)))
         }
     }
 
@@ -2769,7 +2797,8 @@ impl Lw {
                     let a_al = self.andc(a, !3);
                     let last_ok = oks[live - 1];
                     let any_ok = self.land(act, oks[0]);
-                    self.with_mem_void(Some(any_ok), &mut |lw, m| {
+                    let any_ok = self.guard_part(Some(any_ok), a_al, 16);
+                    self.with_mem_void(any_ok, &mut |lw, m| {
                         let from = lw.cur();
                         let fast = lw.block(None);
                         let slow = lw.block(None);
@@ -3240,7 +3269,7 @@ impl Lw {
         let ty = self.s.m.type_of(v);
         let prev = self.cur_mem_coherent;
         self.cur_mem_coherent = true;
-        let out = self.with_atomic_mem(ty, &mut |lw, m| {
+        let out = self.with_atomic_mem(ty, a, &mut |lw, m| {
             let val = match lw.s.m.const_u64(pp) {
                 Some(1) => lw.s.raw_atomic(m, pos, a, v),
                 Some(0) => lw.s.raw_atomic(m, neg, a, v),
@@ -4855,6 +4884,131 @@ mod norm_decode_tests {
                 !rdna2_op_uses_native_16bit_store(enc, op),
                 "expected {enc}/{op} NOT to invalidate warm base cache"
             );
+        }
+    }
+
+    /// `PART_GUARD`: what `part_ready` says for windows, parts and both ends of a part, against a
+    /// model; and that loads, stores and atomics in a part that is not ready read zero and leave
+    /// memory as it is, while the same accesses in a ready part and in other windows go through.
+    #[test]
+    fn gpu_part_guard_follows_the_ready_mask() {
+        use super::super::kernel::{Entry, KernelOptions};
+        use super::super::lower::{Lw, VAR_WIN};
+        use super::super::validate;
+        use crate::gpu::dxil::ops::AtomicOp;
+        use crate::gpu::recomp::{self, runner, CsInterface, HEAP_FLAT, HEAP_WINDOWS, PART_GUARD};
+
+        // descriptor of a lane at 1024 + 16 * index: { a, window, value, _ }; results from 0
+        let build = |flat: bool, guard: bool, access: bool| -> Vec<u8> {
+            let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
+            let mem_windows = 8 | HEAP_WINDOWS | if flat { HEAP_FLAT } else { 0 } | if guard { PART_GUARD } else { 0 };
+            let opts = KernelOptions { wave64: false, split: false, mem_windows, sampler_base: 0 };
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs));
+            let (tid, _) = lw.setup_lanes_compute([32, 1, 1], false);
+            let io = lw.init.io.expect("io");
+            let zero = lw.c(0);
+            let first = lw.s.raw_load(io, zero, 1)[0];
+            let idx = lw.add(first, tid);
+            let desc = lw.shlc(idx, 4);
+            let desc = lw.addc(desc, 1024);
+            lw.wr(VAR_WIN, zero);
+            let d = lw.mem_ld_n(None, desc, 4);
+            let (a, w, v) = (d[0], d[1], d[2]);
+            let out = lw.shlc(tid, 4);
+            let vals = if access {
+                lw.wr(VAR_WIN, w);
+                let raw = lw.ld_raw_guarded(None, a);
+                let a_st = lw.addc(a, 4);
+                lw.mem_st(a_st, v);
+                let a_at = lw.addc(a, 8);
+                let old = lw.mraw_atomic(AtomicOp::Add, a_at, v);
+                vec![raw[0], raw[3], old, zero]
+            } else {
+                let one = lw.c(1);
+                let ready = |lw: &mut Lw, bytes| match lw.part_ready(w, a, bytes) {
+                    Some(r) => lw.sel(r, one, zero),
+                    None => one,
+                };
+                vec![ready(&mut lw, 4), ready(&mut lw, 20), ready(&mut lw, 112), zero]
+            };
+            lw.wr(VAR_WIN, zero);
+            lw.mem_st_n(None, out, &vals);
+            lw.s.m.ret();
+            let k = lw.finish([32, 1, 1], 32).expect("finish");
+            validate::validate(&k.dxil).expect("validate");
+            k.dxil
+        };
+        let shaders: Vec<_> = [(false, true), (true, true), (true, false)].map(|(flat, guard)| (flat, guard, build(flat, guard, false), build(flat, guard, true))).into();
+        if runner::wave32_supported() != Ok(true) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
+        let Ok(dev) = runner::device() else {
+            runner::skip_test("no D3D12 device");
+            return;
+        };
+        use windows::Win32::Graphics::Direct3D12::*;
+        let rs = recomp::pso::abi_root_signature(&dev, false).expect("abi rs");
+        let make_pso = |dxil: &[u8]| -> ID3D12PipelineState {
+            unsafe {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() },
+                    ..Default::default()
+                };
+                let pso = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                pso
+            }
+        };
+        const PART: u32 = 1 << 26;
+        // window 4: parts 0, 31, 63; window 5: part 32
+        let mask = [1 | 1 << 31, 1 << 31, 0, 1];
+        let addresses = [0, PART - 4, PART, 31 * PART, 32 * PART - 16, 32 * PART, 33 * PART - 4, 33 * PART, 62 * PART, 63 * PART, 0xFFFF_FF90, 0xFFFF_FF94, 0xFFFF_FFEC, 0xFFFF_FFF0, 0xFFFF_FFF8, 0xFFFF_FFFC];
+        let model = |a: u32, w: u32, bytes: u32| {
+            if !(4..6).contains(&w) {
+                return 1;
+            }
+            let part = a >> 26;
+            (mask[((w - 4) * 2 + part / 32) as usize] >> (part % 32) & 1 == 1 && a as u64 + bytes as u64 <= 1 << 32) as u32
+        };
+        for (flat, guard, ready_dxil, access_dxil) in &shaders {
+            let _mask = runner::set_part_mask_for_test(mask);
+            let (ready_pso, access_pso) = (make_pso(ready_dxil), make_pso(access_dxil));
+            for windows in [[0u32, 4], [5, 6], [3, 5], [4, 7]] {
+                let mut mem = vec![0u32; 1024];
+                for lane in 0..32 {
+                    let at = 256 + 4 * lane;
+                    mem[at] = addresses[lane % 16];
+                    mem[at + 1] = windows[lane / 16];
+                }
+                let got = runner::dispatch_on(&dev, &ready_pso, &rs, [1, 1, 1], &[0, 0], &mem).expect("ready");
+                for lane in 0..32 {
+                    let (a, w) = (addresses[lane % 16], windows[lane / 16]);
+                    let want = if *guard { [4, 20, 112].map(|n| model(a, w, n)) } else { [1; 3] };
+                    assert_eq!(got[4 * lane..4 * lane + 3], want, "flat {flat} guard {guard} a {a:#x} window {w}");
+                }
+            }
+            // each lane its own 32 bytes from 2048, in part 0: ready in window 4, not in window 5
+            let mut mem: Vec<u32> = (0..1024u32).map(|i| i.wrapping_mul(0x9E37_79B9)).collect();
+            for lane in 0..32usize {
+                mem[256 + 4 * lane..][..4].copy_from_slice(&[2048 + 32 * lane as u32, [0, 4, 5, 6][lane % 4], 0x100 + lane as u32, 0]);
+            }
+            let got = runner::dispatch_on(&dev, &access_pso, &rs, [1, 1, 1], &[0, 0], &mem).expect("access");
+            for lane in 0..32usize {
+                let (at, v) = (512 + 8 * lane, 0x100 + lane as u32);
+                let dropped = *guard && lane % 4 == 2;
+                let mut after = mem[at..at + 8].to_vec();
+                let mut read = [mem[at], mem[at + 3], mem[at + 2]];
+                if dropped {
+                    read = [0; 3];
+                } else {
+                    after[1] = v;
+                    after[2] = after[2].wrapping_add(v);
+                }
+                assert_eq!(got[4 * lane..4 * lane + 3], read, "flat {flat} guard {guard} lane {lane}: what it read");
+                assert_eq!(got[at..at + 8], after[..], "flat {flat} guard {guard} lane {lane}: what it left");
+            }
         }
     }
 

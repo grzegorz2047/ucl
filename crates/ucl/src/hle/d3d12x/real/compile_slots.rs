@@ -1364,8 +1364,9 @@ fn driver_compile_identified_inner<R>(
     if gated {
         super::super::pso_async::note_driver_slot_enter();
     }
+    let exclude_deferred_wait = compile_wait_exclude_deferred_enabled();
     let _slot = if gated {
-        let _waiting = (!cached_gated).then(|| DRIVER_BUILDS.waiting());
+        let _waiting = (!cached_gated && !exclude_deferred_wait).then(|| DRIVER_BUILDS.waiting());
         if cached_gated {
             let lane = &*CACHED_BLOB_COMPILES;
             let guard = if cached_mesh_candidate(lane.mode, kind, bytes) && compile_slots_ram_cap_enabled() {
@@ -1428,6 +1429,17 @@ fn driver_compile_identified_inner<R>(
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     super::super::pso_async::note_driver_slot_exit(sequence);
+    let critical_cold_timeout = critical_single_cold_timeout();
+    let critical_cold_min_free_mb = critical_cold_min_free_mb();
+    let should_gate_cold = || {
+        should_gate_cold_compile(
+            super::super::governor::real_free_mb(),
+            critical_cold_min_free_mb,
+            super::super::governor::level() == super::super::governor::Level::Critical,
+        )
+    };
+    let _critical_cold = (!cached && critical_cold_timeout > std::time::Duration::ZERO)
+        .then(|| CRITICAL_COLD_GATE.enter(should_gate_cold(), critical_cold_timeout, should_gate_cold));
     let log = pso_trace() || bytes >= huge_bytes || medium;
     if bytes >= huge_bytes {
         super::super::pso_async::note_huge();
@@ -1447,6 +1459,8 @@ fn driver_compile_identified_inner<R>(
         None
     };
     let started = std::time::Instant::now();
+    let compile_heap_log = !cached && compile_heap_log_enabled();
+    let real_free_before = compile_heap_log.then(super::super::governor::real_free_mb).flatten();
     let _blob = BlobSupplied::set(cached);
     let _active = ActiveDriverCompileGuard::enter(started, record, bytes, cached);
     let _active_track = super::super::pso_async::enter_active_driver_compile(kind, sequence, record, bytes);
@@ -1456,6 +1470,13 @@ fn driver_compile_identified_inner<R>(
     drop(_active_track);
     drop(_active);
     let took = started.elapsed();
+    if compile_heap_log {
+        let real_free_after = super::super::governor::real_free_mb();
+        crate::xlog_info!(
+            "D3D12.X: cold_compile #{sequence} kind={kind} dxil={bytes}B ms={} real_free_mb={real_free_before:?}->{real_free_after:?}",
+            took.as_millis()
+        );
+    }
     let succeeded = succeeded_of(&r);
     if let Some(id) = recipe_id {
         super::super::pso_recipes::note_compile_finish(id, kind, bytes, record, cached, took.as_millis(), succeeded);
@@ -1652,6 +1673,8 @@ fn try_compile_turn_inner(
     let mut n = slots.n.lock().unwrap();
     let mut counts = WaitCounts { slots, urgent: false, wanted: false, blocked: false };
     let mut parked = None;
+    let adaptive_wait = compile_wait_exclude_deferred_enabled() && !slots.mode.is_cached_blob();
+    let mut driver_wait = None;
     let guard = loop {
         if bail() {
             let had_waiter = counts.blocked || counts.wanted || counts.urgent;
@@ -1680,6 +1703,16 @@ fn try_compile_turn_inner(
         });
         // Even a blocked build may not start a second large allocation under pressure.
         // The first one always remains eligible under the normal class and lane rules.
+        if adaptive_wait {
+            let headroom_ok = is_wanted || commit_free();
+            if should_count_driver_wait(is_wanted, headroom_ok, true) {
+                if driver_wait.is_none() {
+                    driver_wait = Some(DRIVER_BUILDS.waiting());
+                }
+            } else {
+                driver_wait = None;
+            }
+        }
         if open
             && *n < cap
             && (mesh_limit.is_none() || slots.mesh_active.load(Ordering::Relaxed) == 0)
@@ -1759,6 +1792,7 @@ fn try_compile_turn_inner(
         }
         n = slots.cv.wait_timeout(n, LOOK).unwrap().0;
     };
+    drop(driver_wait);
     drop(counts);
     Some(guard)
 }
@@ -1805,8 +1839,60 @@ fn headroom_for(bytes: usize, late: bool) -> u64 {
 /// of it — the driver's compile of a 29.8 MB program grew past 14 GB free before it was stopped
 /// (#1269), and programs of ~1 MB took several GB each on an 8 GB card (same issue). The floor
 /// leaves every program up to 6 MiB of DXIL waiting for exactly what it waited for before.
+fn parse_flag_env(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    )
+}
+
+/// `UCL_COMPILE_WAIT_EXCLUDE_DEFERRED=1` (default OFF): unwanted builds parked solely on memory
+/// headroom deferral do not hold `DRIVER_BUILDS.waiting()`, avoiding stuck `waiting=2` overlays.
+fn compile_wait_exclude_deferred_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_flag_env(std::env::var("UCL_COMPILE_WAIT_EXCLUDE_DEFERRED").ok().as_deref()))
+}
+
+/// `UCL_BIG_COMPILE_ADAPTIVE_HEADROOM=1` (default OFF): on Wine/UMA, scales the big-compile
+/// headroom floor from measured `total_phys` instead of a fixed 3 GiB constant.
+fn big_compile_adaptive_headroom_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_flag_env(std::env::var("UCL_BIG_COMPILE_ADAPTIVE_HEADROOM").ok().as_deref()))
+}
+
+/// When `exclude_deferred` is true (`UCL_COMPILE_WAIT_EXCLUDE_DEFERRED=1`), unwanted builds parked
+/// solely on memory headroom deferral do not hold `DRIVER_BUILDS.waiting()`.
+#[inline]
+fn should_count_driver_wait(is_wanted: bool, headroom_ok: bool, exclude_deferred: bool) -> bool {
+    !exclude_deferred || is_wanted || headroom_ok
+}
+
+/// Pure headroom formula for big/medium driver compiles.
+/// When `!adaptive` (default OFF), keeps the exact 3 GiB floor (`3 GiB.max(dxil_len * 512)`).
+/// When `adaptive` (`UCL_BIG_COMPILE_ADAPTIVE_HEADROOM=1`) on Wine/UMA with known `total_phys`,
+/// scales the floor from measured RAM (`(total_phys / 12).clamp(512 MiB, 3 GiB)`).
+pub(super) fn big_compile_headroom_for_memory(
+    dxil_len: usize,
+    total_phys: u64,
+    under_wine: bool,
+    adaptive: bool,
+) -> u64 {
+    let base = if adaptive && under_wine && total_phys > 0 {
+        (total_phys / 12).clamp(512u64 << 20, 3u64 << 30)
+    } else {
+        3u64 << 30
+    };
+    base.max(dxil_len as u64 * 512)
+}
+
 pub(super) fn big_compile_headroom(dxil_len: usize) -> u64 {
-    (3u64 << 30).max(dxil_len as u64 * 512)
+    let adaptive = big_compile_adaptive_headroom_enabled();
+    let total_phys = if adaptive {
+        total_physical_ram().unwrap_or(0)
+    } else {
+        0
+    };
+    big_compile_headroom_for_memory(dxil_len, total_phys, crate::util::under_wine(), adaptive)
 }
 
 fn big_compile_avail_for(avail_phys: u64, avail_pagefile: u64, under_wine: bool) -> u64 {
@@ -2062,5 +2148,376 @@ mod bulk_ram_gate_tests {
             ),
             7
         );
+    }
+
+    #[test]
+    fn adaptive_headroom_scales_with_total_ram_and_keeps_default_3gib() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        assert!(!parse_flag_env(None) && !parse_flag_env(Some("0")) && parse_flag_env(Some("1")));
+        // Default OFF keeps exact 3 GiB floor even on 12.5 GiB Wine/UMA.
+        assert_eq!(
+            big_compile_headroom_for_memory(256 * 1024, 12_512 * MIB, true, false),
+            3 * GIB
+        );
+        // Adaptive ON on 12.5 GiB PS5 UMA: ~1.04 GiB floor (< 1.9 GiB unpins, < 1 GiB throttles).
+        let ps5_floor = big_compile_headroom_for_memory(256 * 1024, 12_512 * MIB, true, true);
+        assert!(ps5_floor > 1_000 * MIB && ps5_floor < 1_900 * MIB, "unexpected ps5 floor: {ps5_floor}");
+        // Huge DXIL still scales up by 512x.
+        assert_eq!(
+            big_compile_headroom_for_memory(8 * 1024 * 1024, 12_512 * MIB, true, true),
+            4 * GIB
+        );
+        // Non-Wine keeps exact 3 GiB floor.
+        assert_eq!(
+            big_compile_headroom_for_memory(256 * 1024, 12_512 * MIB, false, true),
+            3 * GIB
+        );
+    }
+
+    #[test]
+    fn headroom_deferred_unwanted_build_does_not_pin_driver_waiting() {
+        assert!(should_count_driver_wait(false, false, false));
+        assert!(!should_count_driver_wait(false, false, true));
+        assert!(should_count_driver_wait(true, false, true));
+        assert!(should_count_driver_wait(false, true, true));
+    }
+
+    #[test]
+    fn critical_cold_gate_serializes_when_critical() {
+        use std::sync::Arc;
+        let gate = Arc::new(CriticalColdGate::new());
+        let g1 = gate.clone();
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let h1 = std::thread::spawn(move || {
+            let _guard = g1.enter(true, std::time::Duration::from_secs(2), || true);
+            tx_in.send(()).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(80));
+        });
+        rx_in.recv().unwrap();
+        let t0 = std::time::Instant::now();
+        let _guard2 = gate.enter(true, std::time::Duration::from_secs(2), || true);
+        let waited = t0.elapsed();
+        drop(_guard2);
+        h1.join().unwrap();
+        assert!(waited >= std::time::Duration::from_millis(50), "expected wait, got {waited:?}");
+        let snap = gate.stats();
+        assert_eq!(snap.max_concurrent, 1);
+        assert_eq!(snap.waits, 1);
+        assert_eq!(snap.timeouts, 0);
+        assert_eq!(snap.entered, 2);
+    }
+
+    #[test]
+    fn critical_cold_gate_counts_compiles_started_before_critical() {
+        use std::sync::Arc;
+        let gate = Arc::new(CriticalColdGate::new());
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let (tx_rel, rx_rel) = std::sync::mpsc::channel();
+        let rx_rel = Arc::new(Mutex::new(rx_rel));
+        let mut hs = Vec::new();
+        for _ in 0..2 {
+            let g = gate.clone();
+            let tx = tx_in.clone();
+            let rx = rx_rel.clone();
+            hs.push(std::thread::spawn(move || {
+                let _guard = g.enter(false, std::time::Duration::from_secs(2), || false);
+                tx.send(()).unwrap();
+                rx.lock().unwrap().recv().unwrap();
+            }));
+        }
+        rx_in.recv().unwrap();
+        rx_in.recv().unwrap();
+        assert_eq!(gate.stats().max_concurrent, 2);
+
+        let g3 = gate.clone();
+        let (tx3, rx3) = std::sync::mpsc::channel();
+        let h3 = std::thread::spawn(move || {
+            let _guard = g3.enter(true, std::time::Duration::from_secs(2), || true);
+            tx3.send(()).unwrap();
+        });
+        assert!(rx3.recv_timeout(std::time::Duration::from_millis(60)).is_err(), "3rd compile at critical must wait for pre-critical in-flight compiles");
+        tx_rel.send(()).unwrap();
+        assert!(rx3.recv_timeout(std::time::Duration::from_millis(60)).is_err(), "3rd compile must still wait while 1 pre-critical compile remains");
+        tx_rel.send(()).unwrap();
+        rx3.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        h3.join().unwrap();
+        for h in hs { h.join().unwrap(); }
+        let snap = gate.stats();
+        assert_eq!(snap.entered, 3);
+        assert_eq!(snap.waits, 1);
+        assert_eq!(snap.max_concurrent, 2);
+    }
+
+    #[test]
+    fn critical_cold_gate_timeout_releases_one_at_a_time() {
+        use std::sync::Arc;
+        let gate = Arc::new(CriticalColdGate::new());
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let g1 = gate.clone();
+        let h1 = std::thread::spawn(move || {
+            let _guard = g1.enter(true, std::time::Duration::from_secs(5), || true);
+            tx_in.send(()).unwrap();
+            rx_done.recv().unwrap();
+        });
+        rx_in.recv().unwrap();
+
+        let (tx_pass, rx_pass) = std::sync::mpsc::channel();
+        let t0 = std::time::Instant::now();
+        let mut hs = Vec::new();
+        for _ in 0..3 {
+            let g = gate.clone();
+            let tx = tx_pass.clone();
+            hs.push(std::thread::spawn(move || {
+                let _guard = g.enter(true, std::time::Duration::from_millis(80), || true);
+                tx.send(t0.elapsed()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(400));
+            }));
+        }
+        let p1 = rx_pass.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let p2 = rx_pass.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        let p3 = rx_pass.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        assert!(p2.saturating_sub(p1) >= std::time::Duration::from_millis(55), "expected staggered release: p1={p1:?} p2={p2:?}");
+        assert!(p3.saturating_sub(p2) >= std::time::Duration::from_millis(55), "expected staggered release: p2={p2:?} p3={p3:?}");
+        let snap = gate.stats();
+        assert_eq!(snap.timeouts, 3);
+        assert_eq!(snap.waits, 3);
+        assert_eq!(snap.max_concurrent, 4);
+        tx_done.send(()).unwrap();
+        for h in hs { h.join().unwrap(); }
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn critical_cold_gate_wakes_promptly_when_leaving_critical() {
+        use std::sync::{Arc, atomic::AtomicBool};
+        let gate = Arc::new(CriticalColdGate::new());
+        let crit = Arc::new(AtomicBool::new(true));
+        let (tx_in, rx_in) = std::sync::mpsc::channel();
+        let (tx_done, rx_done) = std::sync::mpsc::channel();
+        let g1 = gate.clone();
+        let c1 = crit.clone();
+        let h1 = std::thread::spawn(move || {
+            let _guard = g1.enter(true, std::time::Duration::from_secs(5), || c1.load(Ordering::Relaxed));
+            tx_in.send(()).unwrap();
+            rx_done.recv().unwrap();
+        });
+        rx_in.recv().unwrap();
+        let c2 = crit.clone();
+        let flipper = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            c2.store(false, Ordering::Relaxed);
+        });
+        let t0 = std::time::Instant::now();
+        let _guard2 = gate.enter(true, std::time::Duration::from_secs(5), || crit.load(Ordering::Relaxed));
+        let took = t0.elapsed();
+        assert!(took < std::time::Duration::from_millis(700), "expected wake within ~250ms of leaving critical, got {took:?}");
+        assert_eq!(gate.stats().timeouts, 0);
+        tx_done.send(()).unwrap();
+        drop(_guard2);
+        flipper.join().unwrap();
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn critical_cold_gate_parses_default_off() {
+        assert_eq!(parse_critical_single_cold_ms(None), 0);
+        assert_eq!(parse_critical_single_cold_ms(Some("0")), 0);
+        assert_eq!(parse_critical_single_cold_ms(Some("15000")), 15000);
+    }
+
+    #[test]
+    fn critical_cold_min_free_mb_parses_default_600_and_overrides() {
+        assert_eq!(critical_cold_min_free_mb_of(None), 600);
+        assert_eq!(critical_cold_min_free_mb_of(Some("")), 600);
+        assert_eq!(critical_cold_min_free_mb_of(Some("bad")), 600);
+        assert_eq!(critical_cold_min_free_mb_of(Some("0")), 1);
+        assert_eq!(critical_cold_min_free_mb_of(Some("450")), 450);
+        assert_eq!(critical_cold_min_free_mb_of(Some("999999")), 65536);
+    }
+
+    #[test]
+    fn should_gate_cold_compile_prefers_real_free_over_governor_critical() {
+        assert!(!should_gate_cold_compile(Some(1472), 600, true));
+        assert!(!should_gate_cold_compile(Some(600), 600, true));
+        assert!(should_gate_cold_compile(Some(599), 600, false));
+        assert!(should_gate_cold_compile(Some(599), 600, true));
+        assert!(should_gate_cold_compile(None, 600, true));
+        assert!(!should_gate_cold_compile(None, 600, false));
+    }
+}
+
+/// Parse `UCL_CRITICAL_SINGLE_COLD_MS` (default `0` = off; positive value enables single cold
+/// driver compile serialization when free direct memory is low, with that wait timeout in ms).
+fn parse_critical_single_cold_ms(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
+}
+
+fn critical_single_cold_timeout() -> std::time::Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let ms = *MS.get_or_init(|| {
+        parse_critical_single_cold_ms(std::env::var("UCL_CRITICAL_SINGLE_COLD_MS").ok().as_deref())
+    });
+    std::time::Duration::from_millis(ms)
+}
+
+/// Parse `UCL_CRITICAL_COLD_MIN_FREE_MB` (default `600`, clamped to `1..=65536`).
+fn critical_cold_min_free_mb_of(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(600).clamp(1, 65536)
+}
+
+fn critical_cold_min_free_mb() -> u32 {
+    static MB: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        critical_cold_min_free_mb_of(std::env::var("UCL_CRITICAL_COLD_MIN_FREE_MB").ok().as_deref())
+    })
+}
+
+/// Prefer real free direct memory (`pieces` before RADV's 512 MiB + 5% Wine headroom subtraction)
+/// when available; fall back to `governor::level() == Critical` on older Wine builds.
+fn should_gate_cold_compile(real_free_mb: Option<u32>, min_free_mb: u32, governor_critical: bool) -> bool {
+    match real_free_mb {
+        Some(mb) => mb < min_free_mb,
+        None => governor_critical,
+    }
+}
+
+/// `UCL_COMPILE_HEAP_LOG=1` (default OFF): logs per-cold-compile `kind`, `dxil`, `ms`, and
+/// `real_free_mb` delta so RADV's `compile_heap` line pairs cleanly with UCL's compile record.
+fn compile_heap_log_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_flag_env(std::env::var("UCL_COMPILE_HEAP_LOG").ok().as_deref()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CriticalColdStats {
+    entered: u64,
+    waits: u64,
+    wait_ms_total: u64,
+    timeouts: u64,
+    max_concurrent: usize,
+}
+
+struct CriticalColdState {
+    active: usize,
+    last_timeout_pass: Option<std::time::Instant>,
+}
+
+struct CriticalColdGate {
+    state: Mutex<CriticalColdState>,
+    cv: std::sync::Condvar,
+    entered: AtomicU64,
+    waits: AtomicU64,
+    wait_ms_total: AtomicU64,
+    timeouts: AtomicU64,
+    max_concurrent: AtomicUsize,
+}
+
+struct CriticalColdGuard<'a>(&'a CriticalColdGate);
+
+impl Drop for CriticalColdGuard<'_> {
+    fn drop(&mut self) {
+        let mut st = self.0.state.lock().unwrap();
+        st.active = st.active.saturating_sub(1);
+        self.0.cv.notify_all();
+    }
+}
+
+static CRITICAL_COLD_GATE: CriticalColdGate = CriticalColdGate::new();
+
+impl CriticalColdGate {
+    const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+
+    const fn new() -> Self {
+        CriticalColdGate {
+            state: Mutex::new(CriticalColdState { active: 0, last_timeout_pass: None }),
+            cv: std::sync::Condvar::new(),
+            entered: AtomicU64::new(0),
+            waits: AtomicU64::new(0),
+            wait_ms_total: AtomicU64::new(0),
+            timeouts: AtomicU64::new(0),
+            max_concurrent: AtomicUsize::new(0),
+        }
+    }
+
+    fn stats(&self) -> CriticalColdStats {
+        CriticalColdStats {
+            entered: self.entered.load(Ordering::Relaxed),
+            waits: self.waits.load(Ordering::Relaxed),
+            wait_ms_total: self.wait_ms_total.load(Ordering::Relaxed),
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+            max_concurrent: self.max_concurrent.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Always counts every cold compile while the switch is enabled (even when not critical),
+    /// waits only at `critical`, polls every 250 ms to notice recovery promptly, and lets at most
+    /// ONE waiter bypass per `timeout` interval (no thundering herd).
+    fn enter(
+        &self,
+        is_critical: bool,
+        timeout: std::time::Duration,
+        still_critical: impl Fn() -> bool,
+    ) -> CriticalColdGuard<'_> {
+        let mut st = self.state.lock().unwrap();
+        let mut waited_any = false;
+        let mut timed_out = false;
+        let start = std::time::Instant::now();
+        if is_critical && !timeout.is_zero() {
+            while st.active > 0 && still_critical() {
+                let now = std::time::Instant::now();
+                let own_elapsed = now.duration_since(start);
+                let bypass_ready = own_elapsed >= timeout
+                    && st.last_timeout_pass.is_none_or(|last| now.duration_since(last) >= timeout);
+                if bypass_ready {
+                    st.last_timeout_pass = Some(now);
+                    timed_out = true;
+                    break;
+                }
+                if !waited_any {
+                    waited_any = true;
+                    self.waits.fetch_add(1, Ordering::Relaxed);
+                }
+                let own_remain = timeout.saturating_sub(own_elapsed);
+                let pace_remain = st
+                    .last_timeout_pass
+                    .map_or(std::time::Duration::ZERO, |last| timeout.saturating_sub(now.duration_since(last)));
+                let wait_for = own_remain.max(pace_remain).min(Self::POLL_INTERVAL);
+                let (next, _) = self.cv.wait_timeout(st, wait_for).unwrap();
+                st = next;
+            }
+        }
+        st.active += 1;
+        let cur = st.active;
+        drop(st);
+        let mut prev_max = self.max_concurrent.load(Ordering::Relaxed);
+        while cur > prev_max {
+            match self.max_concurrent.compare_exchange_weak(
+                prev_max,
+                cur,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => prev_max = actual,
+            }
+        }
+        let entered = self.entered.fetch_add(1, Ordering::Relaxed) + 1;
+        let waited_ms = if waited_any { start.elapsed().as_millis() as u64 } else { 0 };
+        if waited_ms > 0 {
+            self.wait_ms_total.fetch_add(waited_ms, Ordering::Relaxed);
+        }
+        if timed_out {
+            self.timeouts.fetch_add(1, Ordering::Relaxed);
+        }
+        if waited_any || timed_out || entered % 16 == 0 {
+            let snap = self.stats();
+            crate::xlog_info!(
+                "D3D12.X: critical cold compile gate: entered={} waits={} wait_ms_total={} timeouts={} max_concurrent={} (this_wait_ms={} timed_out={})",
+                snap.entered, snap.waits, snap.wait_ms_total, snap.timeouts, snap.max_concurrent, waited_ms, timed_out
+            );
+        }
+        CriticalColdGuard(self)
     }
 }

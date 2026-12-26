@@ -230,7 +230,8 @@ impl Lw {
                 // Load the whole node in one window switch using 4-dword rawBufferLoads.
                 let at_al = lw.andc(at, !3);
                 let chunks = if box32 { 7usize } else { 4usize };
-                let words = lw.with_mem_i32s(None, chunks * 4, &mut |lw, m, flat_ok| {
+                let ready = lw.guard_part(None, at_al, 16 * chunks as u32);
+                let words = lw.with_mem_i32s(ready, chunks * 4, &mut |lw, m, flat_ok| {
                     let z = lw.c(0);
                     let mut out = Vec::with_capacity(chunks * 4);
                     for j in 0..chunks {
@@ -349,7 +350,13 @@ impl Lw {
             let p2 = lw.add(at, a2);
             let p60 = lw.addc(at, 60);
             let (p0, p1, p2, p60) = (lw.andc(p0, !3), lw.andc(p1, !3), lw.andc(p2, !3), lw.andc(p60, !3));
-            let words = lw.with_mem_i32s(None, 10, &mut |lw, m, flat_ok| {
+            // `at` is the lowest address: p0 need not be
+            let mut ready = None;
+            if lw.part_guard {
+                let first = lw.andc(at, !3);
+                ready = lw.guard_part(None, first, 64);
+            }
+            let words = lw.with_mem_i32s(ready, 10, &mut |lw, m, flat_ok| {
                 let z = lw.c(0);
                 let clamp = |lw: &mut Lw, a: Value| match flat_ok {
                     Some(ok) => lw.sel(ok, a, z),

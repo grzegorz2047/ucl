@@ -506,7 +506,7 @@ pub(in crate::hle::d3d12x) fn uma_window_buffer(p: usize, len: usize) -> Option<
     let k = u.window_of(p).filter(|&k| !u.is_view_window(k))?;
     let base = u.window(k).0;
     let size = u.buffer_size(k);
-    if p - base + len > size {
+    if (p - base).checked_add(len).is_none_or(|end| end > size) {
         return None;
     }
     if let Some(raw) = uma_window_raw(k) {
@@ -527,17 +527,33 @@ pub(in crate::hle::d3d12x) fn uma_window_buffer_gpu(p: usize, len: usize) -> Opt
     let k = u.window_of(p)?;
     let base = u.window(k).0;
     let size = u.buffer_size(k);
-    if p - base + len > size {
+    if (p - base).checked_add(len).is_none_or(|end| end > size) {
+        warn_past_view_cap(u, k, p, len);
         return None;
     }
     if let Some(raw) = uma_window_raw(k) {
-        return Some((raw, (p - base) as u64));
+        return super::super::view_parts::ensure(p, len).then_some((raw, (p - base) as u64));
     }
     let mut raw = UMA_BUFFER.lock().ok()?.get(k)?.0;
     if raw == 0 && (u.is_sparse_window(k) || u.is_view_window(k)) && u.is_title_address(p) && unsafe { super::super::sparse::ensure_window(k) } {
         raw = uma_window_raw(k).unwrap_or_else(|| UMA_BUFFER.lock().ok().and_then(|g| g.get(k).map(|b| b.0)).unwrap_or(0));
     }
-    (raw != 0).then_some((raw, (p - base) as u64))
+    (raw != 0 && super::super::view_parts::ensure(p, len)).then_some((raw, (p - base) as u64))
+}
+
+/// Say once per view window that the title used `[p, p + len)` past the window's capped buffer
+/// (`UCL_VIEW_WINDOW_MB`): the GPU does not get those bytes.
+fn warn_past_view_cap(u: &crate::gpu::uma::Uma, k: usize, p: usize, len: usize) {
+    static WARNED: AtomicU32 = AtomicU32::new(0);
+    let cap = u.buffer_size(k);
+    let bit = 1u32 << k;
+    if cap < crate::gpu::uma::WINDOW && u.is_view_window(k) && WARNED.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
+        crate::xlog_warn!(
+            "D3D12.X: GPU-view range {p:#x} + {len:#x} (window {k} offset {} MiB) exceeds view buffer cap {} MiB (raise UCL_VIEW_WINDOW_MB)",
+            (p - u.window(k).0) >> 20,
+            cap >> 20
+        );
+    }
 }
 
 /// GPU virtual address of a UMA address (None: not in UMA or not open on the GPU).
@@ -548,14 +564,7 @@ pub fn uma_va_of(p: usize) -> Option<u64> {
     let off = p - base;
     let buf_size = u.buffer_size(k);
     if off >= buf_size {
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if u.is_view_window(k) && !WARNED.swap(true, Ordering::AcqRel) {
-            crate::xlog_warn!(
-                "D3D12.X: GPU-view address {p:#x} (window {k} offset {} MiB) exceeds view buffer cap {} MiB (raise UCL_VIEW_WINDOW_MB)",
-                off >> 20,
-                buf_size >> 20
-            );
-        }
+        warn_past_view_cap(u, k, p, 1);
         return None;
     }
     let w = uma_window_va(k).or_else(|| {
@@ -563,7 +572,7 @@ pub fn uma_va_of(p: usize) -> Option<u64> {
             .then(|| uma_window_va(k))
             .flatten()
     })?;
-    Some(w + off as u64)
+    super::super::view_parts::ensure(p, 1).then_some(w + off as u64)
 }
 
 /// What the start-up check of the coherent UMA windows found (`check_uma_import`): empty – not
@@ -707,6 +716,10 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
         );
         Ok(heap)
     };
+    let sample_dxgi = || {
+        let (l, nl) = super::super::memory_report::video_memory(device.as_raw());
+        (l.map(|s| s.usage), nl.map(|s| s.usage))
+    };
     let n = u.shader_windows();
     let mut bufs: Vec<(usize, u64)> = vec![(0, 0); n];
     let mut heaps: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
@@ -720,13 +733,23 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
         // GPU's loads and atomics on imported pages are an order of magnitude slower (`uma_driver`)
         if allow_driver_remap && shadow_choice() != Some(true) && super::super::uma_driver::wanted(device) {
             let (base, size) = u.window(k);
+            let (bl, bnl) = sample_dxgi();
             match super::super::uma_driver::remake_window(device, base, size, u.committed_window() == Some(k)) {
                 Ok(remade) => {
                     u.set_driver_window(k);
+                    let (al, anl) = sample_dxgi();
                     let l0 = remade.watched_regions.as_ref().map_or(size, |segs| segs.iter().map(|&(_, l)| l).sum()) as u64;
                     let l1 = (size as u64).saturating_sub(l0);
-                    uma_non_local = uma_non_local.saturating_add(l0);
-                    uma_local = uma_local.saturating_add(l1);
+                    let (dnl, dl) = super::super::memory_report::classify_uma_dxgi_charge(
+                        size as u64, bl, bnl, al, anl,
+                    );
+                    if l1 > 0 && (dnl > 0 || dl > 0) {
+                        uma_non_local = uma_non_local.saturating_add(l0);
+                        uma_local = uma_local.saturating_add(l1);
+                    } else {
+                        uma_non_local = uma_non_local.saturating_add(dnl);
+                        uma_local = uma_local.saturating_add(dl);
+                    }
                     if let Some(segs) = remade.watched_regions {
                         crate::gpu::uma::set_driver_watch_segments(k, segs);
                     }
@@ -737,6 +760,7 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
                 Err(e) => crate::xlog_warn!("D3D12.X: coherent window {k} stays imported: {e}"),
             }
         }
+        let (bl, bnl) = sample_dxgi();
         let made = open(k).and_then(|heap| {
             let shadowed = heap.is_none();
             let heap = match heap {
@@ -758,7 +782,13 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
                 bufs[k] = (buf_raw, va);
                 heaps[k] = vec![(0, u.window(k).1, heap_raw)];
                 if !shadowed {
-                    uma_non_local = uma_non_local.saturating_add(u.window(k).1 as u64);
+                    let (al, anl) = sample_dxgi();
+                    let (dnl, dl) = super::super::memory_report::classify_uma_dxgi_charge(
+                        u.window(k).1 as u64, bl, bnl, al, anl,
+                    );
+                    uma_non_local = uma_non_local.saturating_add(dnl);
+                    uma_local = uma_local.saturating_add(dl);
+                    crate::hle::kernelx::window_use::watched::imported(u.window(k).0, u.window(k).1);
                 }
             }
             Err(e) => {
@@ -768,6 +798,12 @@ pub(super) unsafe fn open_uma(device: &ID3D12Device, allow_driver_remap: bool) {
             }
         }
     }
+    crate::xlog_info!(
+        "D3D12.X: UMA DXGI charge measured: local={} MB, non_local={} MB (of {} MB coherent)",
+        uma_local >> 20,
+        uma_non_local >> 20,
+        u.size() >> 20
+    );
     let check = if !shadows.is_empty() {
         Ok("not run: the coherent window has a copy in video memory (no host-memory heaps on this D3D12)".into())
     } else if std::env::var("UCL_UMA_CHECK").is_ok_and(|v| v == "0") {

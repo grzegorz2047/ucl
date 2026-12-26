@@ -184,6 +184,7 @@ pub(super) unsafe extern "system" fn res_get_desc1(a: *mut c_void, b: *mut c_voi
 /// WriteToSubresource(subresource, box, data, row pitch, depth pitch): the CPU writing texels.
 /// Every console resource is CPU-visible memory, a PC texture only in a CPU-visible heap.
 pub(super) unsafe extern "system" fn res_write_to_subresource(this: *mut c_void, sub: u32, dst_box: *const D3D12_BOX, data: *const c_void, row_pitch: u32, depth_pitch: u32) -> HRESULT {
+    super::super::target_uses::note(this as usize, super::super::target_uses::By::CpuWrite);
     let hr = if let Some(real_res) = super::super::vram::materialize_deferred(this as usize, true, super::super::vram::MaterializeWhy::CpuWrite) {
         match real_res.WriteToSubresource(sub, dst_box.as_ref().map(|b| b as *const _), data, row_pitch, depth_pitch) {
             Ok(()) => S_OK,
@@ -417,6 +418,22 @@ pub(super) unsafe fn note_adopted_committed_resource(dev_raw: *mut c_void, res_r
     if bytes == 0 {
         return;
     }
+    // what a memory report's "other committed DEFAULT" is made of: the large ones, the first of them
+    static LARGE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if bytes >= 4 << 20 && LARGE.fetch_add(1, Ordering::Relaxed) < 200 {
+        crate::xlog_info!(
+            "D3D12.X: committed DEFAULT resource of {} KiB: dimension {} {}x{}x{}, {} mips, format {}, {} samples, flags {:#x}",
+            bytes >> 10,
+            desc.Dimension.0,
+            desc.Width,
+            desc.Height,
+            desc.DepthOrArraySize,
+            desc.MipLevels,
+            desc.Format.0,
+            desc.SampleDesc.Count,
+            desc.Flags.0
+        );
+    }
     COMMITTED_DEFAULT_ACTIVE.store(true, Ordering::Release);
     COMMITTED_DEFAULT
         .lock()
@@ -483,6 +500,34 @@ pub(in crate::hle::d3d12x) fn committed_default_bytes_for(device: usize, owner: 
         .as_ref()
         .and_then(|t| t.by_dev.get(&device).map(|b| b[owner as usize]))
         .unwrap_or(0)
+}
+
+/// Snapshot `(TrackedSampledTexture, Other)` adopted committed DEFAULT entries `(res, bytes)` on
+/// `device` under one lock acquisition for periodic dead-memory reporting.
+pub(in crate::hle::d3d12x) fn committed_default_entries_pair(
+    device: usize,
+) -> (Vec<(usize, u64)>, Vec<(usize, u64)>) {
+    if device == 0 || !COMMITTED_DEFAULT_ACTIVE.load(Ordering::Acquire) {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(t) = COMMITTED_DEFAULT.lock().unwrap().as_ref().map(|t| {
+        let mut tracked = Vec::new();
+        let mut other = Vec::new();
+        for (&res, &(dev, bytes, owner)) in &t.by_res {
+            if dev != device {
+                continue;
+            }
+            match owner {
+                CommittedOwner::TrackedSampledTexture => tracked.push((res, bytes)),
+                CommittedOwner::Other => other.push((res, bytes)),
+                _ => {}
+            }
+        }
+        (tracked, other)
+    }) else {
+        return (Vec::new(), Vec::new());
+    };
+    t
 }
 
 /// Live video-memory bytes of depth/stencil UAV twins and their stencil copy buffers for `device`.
@@ -709,6 +754,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         let final_state = super::super::title_textures::forget(this as usize);
         super::super::lut3d::forget(this as usize);
         super::super::tiny_uav_probe::forget_resource(this as usize);
+        super::super::hdr_target_scan::forget_resource(this as usize);
         if !had_private_data {
             if let (Some(info), Some(state)) = (recycle, final_state) {
                 super::super::vram::park_recyclable(this as usize, info, state.0 as u32);
@@ -749,7 +795,10 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
         if let Some(bytes) = scratch {
             dispatch_chain::scratch_gone_after(bytes);
         }
-        drop(deferred_real.map(|(r, _, _)| r));
+        if let Some((r, _, _)) = deferred_real {
+            super::super::small_tex::gone(r.as_raw() as usize);
+            drop(r);
+        }
     }
     n
 }

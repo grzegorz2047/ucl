@@ -244,7 +244,7 @@ fn cpu_producer_completion_precedes_the_continuation_wait() {
     let mut chunks = Vec::new();
     let mut transition_chunks = Vec::new();
     unsafe {
-        let leftovers = execute_submission_plan_with_completions(std::ptr::null_mut(), &plan, &[], |chunk| {
+        let leftovers = execute_submission_plan_with_completions(std::ptr::null_mut(), &plan, &[], |_, _, _| (), |chunk| {
             let lists = chunk.lists().to_vec();
             chunks.push(lists.clone());
             transition_chunks.push(chunk.effects.iter().flat_map(|e| &e.texture_transitions).map(|t| t.res).collect::<Vec<_>>());
@@ -271,7 +271,7 @@ fn cpu_producer_completion_precedes_the_continuation_wait() {
 
     let mut callbacks = 0;
     let completed_all = unsafe {
-        execute_submission_plan_with_completions(std::ptr::null_mut(), &plan, &[], |_| {
+        execute_submission_plan_with_completions(std::ptr::null_mut(), &plan, &[], |_, _, _| (), |_| {
             callbacks += 1;
             (false, None)
         })
@@ -328,7 +328,7 @@ fn reserved_closed_standby_cannot_kickoff_stale_recording_state() {
         allocator: 0xa110,
         list_type: Some(D3D12_COMMAND_LIST_TYPE_COMPUTE),
         pending_waits: vec![wait],
-        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x4800, generation: 2, subresource: 0, level_pages_only: false }],
+        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x4800, generation: 2, subresource: 0, level_pages_only: false, overwrites_whole: false }],
         cpu_writes: vec![super::super::super::cpu_writes::Write::Immediate(0x5000, vec![1])],
         ..Default::default()
     };
@@ -365,7 +365,7 @@ fn wrapper_kickoff_defers_effect_consumption_until_close_succeeds() {
     let wait = PendingWait { va: 0x4000, width: 8, comparison: 7, value: 1, mask: u64::MAX, after_write64: false };
     let mut state = ListState {
         pending_waits: vec![wait],
-        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x4800, generation: 3, subresource: 1, level_pages_only: false }],
+        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x4800, generation: 3, subresource: 1, level_pages_only: false, overwrites_whole: false }],
         cpu_writes: vec![super::super::super::cpu_writes::Write::Immediate(0x5000, vec![1])],
         ..Default::default()
     };
@@ -441,7 +441,7 @@ fn split_carry_recreates_the_continuation_state() {
         pending_waits: vec![PendingWait { va: 0xd440, width: 8, comparison: 7, value: 5, mask: u64::MAX, after_write64: false }],
         write64_signals: vec![(0xe550, 6)],
         sparse_writes: vec![(0xf660, 8)],
-        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0xf770, generation: 5, subresource: 0, level_pages_only: false }],
+        texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0xf770, generation: 5, subresource: 0, level_pages_only: false, overwrites_whole: false }],
         bindings: Bindings { heaps: vec![0x1010, 0x2020], topology: Some(4), stencil: Some(9), ..Default::default() },
         ..Default::default()
     };

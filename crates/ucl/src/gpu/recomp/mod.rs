@@ -55,6 +55,7 @@ pub mod cfg;
 pub mod dxc;
 pub mod dxil;
 pub mod lane_masks;
+pub(crate) mod lanes_on;
 pub mod lower;
 pub mod lower_dxil;
 pub(crate) mod emit;
@@ -96,6 +97,21 @@ pub const HEAP_WINDOWS: u32 = 0x100;
 /// the direct DXIL translator reads the heap windows of compute stages without a branch
 /// (`Lw::with_mem_i32s`). The HLSL path ignores it.
 pub const HEAP_FLAT: u32 = 0x200;
+
+/// Flag in a memory-windows count next to `HEAP_WINDOWS` (the caches' keys): the direct DXIL
+/// translator lets an access into a view window through only where the mask at `PART_MASK` says
+/// its 64 MiB part is ready (`pso::part_guard`). The HLSL path ignores it.
+pub const PART_GUARD: u32 = 0x400;
+
+/// Every flag a memory-windows count can carry.
+pub const WINDOW_FLAGS: u32 = HEAP_WINDOWS | HEAP_FLAT | PART_GUARD;
+
+/// The windows `PART_GUARD` looks at (the 4 GiB view windows) and their first.
+pub const GUARDED_FIRST: u32 = 4;
+pub const GUARDED_WINDOWS: u32 = 2;
+
+/// Raw SRV of the ready mask, two dwords for each guarded window: bit p of the 64 is part p.
+pub const PART_MASK: u32 = MEM_NULL_STORE + 1;
 
 pub(crate) fn valid_window_count(windows: usize, heap: bool) -> bool {
     windows <= crate::gpu::uma::MAX_WINDOWS
@@ -2701,7 +2717,7 @@ fn translate_inner(code: &[u8], opt: &Options) -> Result<Translation, String> {
     let program = code;
     let normalized;
     let opt = if opt.mem_windows & HEAP_WINDOWS != 0 {
-        normalized = Options { mem_windows: opt.mem_windows & !(HEAP_WINDOWS | HEAP_FLAT), heap_windows: true, ..opt.clone() };
+        normalized = Options { mem_windows: opt.mem_windows & !WINDOW_FLAGS, heap_windows: true, ..opt.clone() };
         &normalized
     } else {
         opt

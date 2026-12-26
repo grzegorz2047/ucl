@@ -594,6 +594,54 @@ unsafe fn msaa_fill(dev: &ID3D12Device, list: &ID3D12GraphicsCommandList, t: &Te
     Ok(MsaaFill { tex, _data: data, _pso: pso, _rs: rs, _rtv: rtv_heap })
 }
 
+/// The ready mask (`super::PART_MASK`): a raw SRV over an upload buffer with it.
+fn part_mask_view(dev: &ID3D12Device, heap: &ID3D12DescriptorHeap, inc: usize) -> Result<ID3D12Resource, String> {
+    let buf = buffer(dev, 256, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, false)?;
+    #[cfg(test)]
+    let mask = PART_MASK_FOR_TEST.with(|m| m.get());
+    #[cfg(not(test))]
+    let mask = [u32::MAX; 4];
+    unsafe {
+        let mut p = std::ptr::null_mut();
+        buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+        p.cast::<[u32; 4]>().write(mask);
+        buf.Unmap(0, None);
+        let mut h = heap.GetCPUDescriptorHandleForHeapStart();
+        h.ptr += super::PART_MASK as usize * inc;
+        dev.CreateShaderResourceView(&buf, Some(&part_mask_srv()), h);
+    }
+    Ok(buf)
+}
+
+/// The view of the ready mask: 16 raw bytes.
+pub fn part_mask_srv() -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV { FirstElement: 0, NumElements: 4, StructureByteStride: 0, Flags: D3D12_BUFFER_SRV_FLAG_RAW },
+        },
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static PART_MASK_FOR_TEST: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([u32::MAX; 4]) };
+}
+
+/// This thread's dispatches run with `mask` until the guard is dropped.
+#[cfg(test)]
+pub(crate) fn set_part_mask_for_test(mask: [u32; 4]) -> impl Drop {
+    struct Restore([u32; 4]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PART_MASK_FOR_TEST.with(|m| m.set(self.0));
+        }
+    }
+    Restore(PART_MASK_FOR_TEST.with(|m| m.replace(mask)))
+}
+
 fn buffer(dev: &ID3D12Device, size: u64, heap: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, uav: bool) -> Result<ID3D12Resource, String> {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -1838,7 +1886,7 @@ pub fn direct_mesh_draw_grid_opts(
             let dh: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::MEM_NULL_STORE + 1),
+                    NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::PART_MASK + 1),
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -1854,8 +1902,9 @@ pub fn direct_mesh_draw_grid_opts(
                 h.ptr += idx as usize * inc;
                 dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_window_uav(4)), h);
             }
+            let mask = part_mask_view(dev, &dh, inc)?;
             list.SetDescriptorHeaps(&[Some(dh.clone()), Some(_bound._heaps[1].clone())]);
-            Some(dh)
+            Some((dh, mask))
         } else {
             None
         };
@@ -2002,7 +2051,7 @@ fn run_in_region(dxil: &[u8], state: &KernelState, arena: &Arena) -> Result<Kern
         let dh: ID3D12DescriptorHeap = dev
             .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::MEM_NULL_STORE + 1),
+                NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::PART_MASK + 1),
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })
@@ -2019,6 +2068,7 @@ fn run_in_region(dxil: &[u8], state: &KernelState, arena: &Arena) -> Result<Kern
             h.ptr += idx as usize * inc;
             dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_window_uav(4)), h);
         }
+        let _mask = part_mask_view(dev, &dh, inc)?;
         list.SetDescriptorHeaps(&[Some(dh.clone())]);
         list.SetComputeRootSignature(&gpu.rs);
         list.SetComputeRootUnorderedAccessView(0, io_buf.GetGPUVirtualAddress());
@@ -2378,7 +2428,7 @@ fn dispatch_with_views(
             transition(&res_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
         ]);
         let bound = bind_resources(dev, &list, textures, &[])?;
-        let _window_heap: Option<ID3D12DescriptorHeap> = if textures.is_empty() {
+        let _window_heap: Option<(ID3D12DescriptorHeap, ID3D12Resource)> = if textures.is_empty() {
             // A PSO built by the backend's hook uses the runtime's window count: with heap windows
             // (`Options::heap_windows`) its accesses go to ResourceDescriptorHeap[MEM_HEAP_BASE + w],
             // so every window slot is a raw view of `mem` (no textures here to share the heap with).
@@ -2386,7 +2436,7 @@ fn dispatch_with_views(
             let dh: ID3D12DescriptorHeap = dev
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                    NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::MEM_NULL_STORE + 1),
+                    NumDescriptors: (super::MEM_HEAP_BASE + win_count as u32).max(super::PART_MASK + 1),
                     Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                     NodeMask: 0,
                 })
@@ -2402,8 +2452,9 @@ fn dispatch_with_views(
                 h.ptr += idx as usize * inc;
                 dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&raw_window_uav(4)), h);
             }
+            let mask = part_mask_view(dev, &dh, inc)?;
             list.SetDescriptorHeaps(&[Some(dh.clone()), Some(bound._heaps[1].clone())]);
-            Some(dh)
+            Some((dh, mask))
         } else {
             None
         };

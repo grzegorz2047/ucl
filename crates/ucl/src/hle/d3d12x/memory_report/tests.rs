@@ -57,24 +57,49 @@ fn signed_remainders_truncate_and_saturate() {
 }
 
 #[test]
-fn heap_charge_and_uma_segment_avoid_double_counting() {
+fn heap_charge_and_uma_measurement_cover_all_three_cases() {
     const M: u64 = 1 << 20;
-    let local = Some(Segment { usage: 6_000 * M, budget: 7_200 * M });
-    let non_local = Some(Segment { usage: 4_500 * M, budget: 16_000 * M });
-    // Discrete GPU: coherent UMA window lives in non-local, and is subtracted once from D3D12 heaps commit.
-    assert_eq!(uma_segment(non_local), Kind::NonLocal);
-    assert_eq!(heap_charge(local, non_local, 4_096 * M), 6_404 * M);
-    // Mixed UMA window (e.g. 512 MiB GPU_UPLOAD + 3584 MiB CUSTOM L0): total shared = 4096 MiB subtracted once.
-    assert_eq!(heap_charge(local, non_local, 512 * M + 3_584 * M), 6_404 * M);
-    // Shadowed or unimported window (shared = 0): full local + non-local charged to D3D12 heaps.
-    assert_eq!(heap_charge(local, non_local, 0), 10_500 * M);
-    // Never underflows when shared exceeds stale/smaller DXGI totals, and 0 when either segment is unknown.
-    assert_eq!(heap_charge(Some(Segment { usage: 100 * M, budget: 1 }), non_local, 8_000 * M), 0);
-    assert_eq!(heap_charge(local, None, 4_096 * M), 0);
-    assert_eq!(heap_charge(None, non_local, 4_096 * M), 0);
-    // Single-segment adapter (integrated GPU, non-local budget 0) or unknown non-local: UMA lives on local.
-    assert_eq!(uma_segment(Some(Segment { usage: 0, budget: 0 })), Kind::Video);
-    assert_eq!(uma_segment(None), Kind::Video);
+    // Case 1 (PS5): imported window NOT counted by driver in either segment (delta 0, 0).
+    let ps5_local = Some(Segment { usage: 4_464 * M, budget: 4_464 * M });
+    let ps5_nl = Some(Segment { usage: 0, budget: 0 });
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, Some(100 * M), Some(0), Some(100 * M), Some(0)), (0, 0));
+    assert_eq!(heap_charge(ps5_local, ps5_nl, 0, 0), 4_464 * M);
+    let ps5_snap = Snapshot {
+        commit: None, // Wine/PS5 PrivateUsage == 0 treated as unknown
+        local: ps5_local,
+        non_local: ps5_nl,
+        parts: vec![
+            Part { owner: "UMA window", kind: Kind::Commit, bytes: 3_072 * M },
+            Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(ps5_local, ps5_nl, 0, 0) },
+            Part { owner: "named video owners", kind: Kind::Video, bytes: 3_405 * M },
+        ],
+        aside_allocators: None,
+        view_at_textures: None,
+    };
+    assert_eq!(ps5_snap.other(Kind::Video), Some(1_059 * M as i64));
+    assert_eq!(ps5_snap.other(Kind::NonLocal), Some(0));
+    assert!(ps5_snap.line().contains("commit unknown (UMA window 3072, D3D12 heaps 4464)"));
+
+    // Case 2 (PC discrete GPU): driver counts coherent UMA window in non-local.
+    let pc_local = Some(Segment { usage: 1_392 * M, budget: 8_192 * M });
+    let pc_nl = Some(Segment { usage: 3_584 * M, budget: 16_384 * M });
+    let (dnl, dl) = classify_uma_dxgi_charge(3_072 * M, Some(1_392 * M), Some(512 * M), Some(1_392 * M), Some(3_584 * M));
+    assert_eq!((dnl, dl), (3_072 * M, 0));
+    assert_eq!(heap_charge(pc_local, pc_nl, dnl, dl), 1_904 * M);
+    // Integrated / driver-counted local case.
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, Some(100 * M), Some(0), Some(3_172 * M), Some(0)), (0, 3_072 * M));
+
+    // Missing query before or after must count nothing rather than treating unknown as 0.
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, None, Some(0), Some(2_048 * M), Some(0)), (0, 0));
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, Some(0), None, Some(0), Some(2_048 * M)), (0, 0));
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, Some(0), Some(0), None, Some(2_048 * M)), (0, 0));
+    assert_eq!(classify_uma_dxgi_charge(3_072 * M, Some(0), Some(0), Some(2_048 * M), None), (0, 0));
+
+    // Case 3 (Clamped): over-count in non-local clamps non-local to 0 WITHOUT borrowing from local.
+    assert_eq!(heap_charge(pc_local, pc_nl, 4_096 * M, 0), 1_392 * M);
+    // Unknown segment -> 0 charge.
+    assert_eq!(heap_charge(pc_local, None, 3_072 * M, 0), 0);
+    assert_eq!(heap_charge(None, pc_nl, 3_072 * M, 0), 0);
 }
 
 #[test]
@@ -138,8 +163,13 @@ fn device_snapshot_has_budget_and_all_owners() {
     }
     assert!(s.aside_allocators.is_some());
     assert!(s.line().contains("; put-aside PC allocators "), "{}", s.line());
-    let dxgi_uma_kind = uma_segment(s.non_local);
-    assert!(s.parts.iter().any(|p| p.kind == dxgi_uma_kind && p.owner == "UMA window"), "DXGI UMA window missing: {}", s.line());
+    let (uma_nl, uma_l) = super::super::real::uma_dxgi_bytes_for(super::super::real::device_raw() as usize);
+    if uma_nl > 0 {
+        assert!(s.parts.iter().any(|p| p.kind == Kind::NonLocal && p.owner == "UMA window"), "non-local UMA window missing: {}", s.line());
+    }
+    if uma_l > 0 {
+        assert!(s.parts.iter().any(|p| p.kind == Kind::Video && p.owner == "UMA window (local)"), "local UMA window missing: {}", s.line());
+    }
 }
 
 #[test]
@@ -565,6 +595,20 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
     let lines = sweep.format_lines("test");
     assert!(lines.iter().any(|l| l.contains("other-mem sweep (test,")), "{lines:?}");
 
+    // Its content: 256 pieces, one with mixed bytes, one filled with a value, one unreadable.
+    const PIECE: usize = 64 << 10;
+    let whole = found.unwrap().whole;
+    assert_eq!(whole, Some((base, base + SIZE)));
+    unsafe {
+        *(ptr as *mut u8).add(3 * PIECE + 1) = 0xab;
+        std::ptr::write_bytes((ptr as *mut u8).add(9 * PIECE), 0x55, PIECE);
+        let mut old = 0;
+        windows_sys::Win32::System::Memory::VirtualProtect(ptr, PIECE, windows_sys::Win32::System::Memory::PAGE_NOACCESS, &mut old);
+    }
+    let c = va_sweep::block_content(&crate::gpu::nv_shader_heap::Rpm, whole.unwrap(), SIZE, std::time::Duration::from_secs(60));
+    assert_eq!((c.unread, c.zero, c.filled, c.mixed), (1, 253, 1, 1));
+    assert_eq!((c.nonzero, c.scanned, c.skipped), (Some((3 * PIECE, 9 * PIECE)), SIZE, 0));
+
     // Opt-in (UCL_OTHER_MEM_SWEEP_HEAP=1): queries default-heap HeapSummary cleanly.
     let _heap_on = va_sweep::set_other_mem_sweep_heap_enabled_for_test(true);
     let sweep_heap = va_sweep::capture();
@@ -573,6 +617,65 @@ fn other_mem_sweep_live_process_captures_heaps_and_private_alloc() {
         .default_heap
         .expect("HeapSummary should succeed on default process heap when opted in");
     assert!(def.committed > 0, "expected positive committed default-heap bytes");
+}
+
+/// Only a block whose unknown bytes are one whole region from its base on is read, and nothing
+/// outside that region; the byte and the time budget end the reading.
+#[test]
+fn other_mem_sweep_reads_only_a_whole_unknown_block() {
+    use va_sweep::{KnownRanges, RawVaRegion, block_content, classify_va_regions};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, MEM_RESERVE, PAGE_READWRITE};
+
+    const M: usize = 1 << 20;
+    const PIECE: usize = 64 << 10;
+    const LONG: std::time::Duration = std::time::Duration::from_secs(60);
+    /// Zeros in `.0...1`; a read of anything else is a mistake.
+    struct Only(usize, usize, std::cell::Cell<usize>);
+    impl crate::gpu::nv_shader_heap::Mem for Only {
+        fn read(&self, at: usize, out: &mut [u8]) -> bool {
+            assert!(at >= self.0 && at + out.len() <= self.1, "read {at:#x} + {:#x}", out.len());
+            self.2.set(self.2.get() + out.len());
+            out.fill(0);
+            true
+        }
+    }
+    let region = |base, alloc_base, size, state| RawVaRegion { base, alloc_base, size, state, mem_type: MEM_PRIVATE, protect: PAGE_READWRITE };
+    let known = KnownRanges {
+        // the first 4 MiB of one block, 4 MiB in the middle of another
+        kernelx_phys_pool: vec![(0x20_0000_0000, 4 * M), (0x30_0100_0000, 4 * M)],
+        ..Default::default()
+    };
+    let regions = vec![
+        // 4 MiB reserved before the committed part
+        region(0x10_0000_0000, 0x10_0000_0000, 4 * M, MEM_RESERVE),
+        region(0x10_0040_0000, 0x10_0000_0000, 64 * M, MEM_COMMIT),
+        region(0x20_0000_0000, 0x20_0000_0000, 60 * M, MEM_COMMIT),
+        region(0x30_0000_0000, 0x30_0000_0000, 56 * M, MEM_COMMIT),
+        // two regions
+        region(0x40_0000_0000, 0x40_0000_0000, 30 * M, MEM_COMMIT),
+        region(0x40_0200_0000, 0x40_0000_0000, 20 * M, MEM_COMMIT),
+        // the smallest of them, and the only one to read
+        region(0x50_0000_0000, 0x50_0000_0000, 16 * M, MEM_COMMIT),
+        // too small
+        region(0x60_0000_0000, 0x60_0000_0000, 8 * M, MEM_COMMIT),
+    ];
+    let s = classify_va_regions(&regions, &known, &Default::default());
+    assert_eq!(s.top_unknown_bases.len(), 6);
+    let (i, b, range) = s.content_block().expect("the whole block");
+    assert_eq!((i, b.alloc_base, range), (4, 0x50_0000_0000, (0x50_0000_0000, 0x50_0000_0000 + 16 * M)));
+
+    let mem = Only(range.0, range.1, Default::default());
+    let c = block_content(&mem, range, 512 * M, LONG);
+    assert_eq!((c.zero, c.nonzero, c.scanned, c.skipped, mem.2.get()), (256, None, 16 * M, 0, 16 * M));
+    // a last piece shorter than 64 KiB
+    let c = block_content(&mem, (range.0, range.0 + PIECE + 0x1000), 512 * M, LONG);
+    assert_eq!((c.zero, c.scanned, c.skipped), (2, PIECE + 0x1000, 0));
+    let c = block_content(&mem, range, 4 * M, LONG);
+    assert_eq!((c.zero, c.scanned, c.skipped), (64, 4 * M, 12 * M), "the byte budget");
+    let c = block_content(&mem, range, PIECE + 1, LONG);
+    assert_eq!((c.zero, c.scanned, c.skipped), (2, PIECE + 1, 16 * M - PIECE - 1), "a budget that ends inside a piece");
+    let c = block_content(&mem, range, 512 * M, std::time::Duration::ZERO);
+    assert_eq!((c.zero, c.scanned, c.skipped), (0, 0, 16 * M), "the time budget");
 }
 
 #[test]

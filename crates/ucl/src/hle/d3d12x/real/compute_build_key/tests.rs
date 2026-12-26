@@ -143,6 +143,6 @@ fn build_key_shares_the_owned_shader_allocation() {
     let shader: Arc<[u8]> = [7, 8, 9].into();
     let pointer = shader.as_ptr();
     let key = ComputeBuildKey::from_parts(1, 0, 0, shader.clone(), 1, false, policy());
-    assert_eq!(key.shader.as_ptr(), pointer);
+    assert!(matches!(&key.shader, KeyShader::Bytes(b) if b.as_ptr() == pointer));
     assert_eq!(Arc::strong_count(&shader), 2);
 }

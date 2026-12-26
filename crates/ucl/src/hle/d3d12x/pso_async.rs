@@ -34,6 +34,7 @@ pub(in crate::hle::d3d12x) use build_stats::{
     COMPILE_PHASE_BULK_COMPILE, compile_phase, compile_progress_snapshot, compile_progress_token,
     note_build_completion, on_present, watchdog_compile_summary,
 };
+pub(crate) use build_stats::shader_prep_trace_enabled;
 #[cfg(test)]
 pub(in crate::hle::d3d12x) use build_stats::build_completions;
 

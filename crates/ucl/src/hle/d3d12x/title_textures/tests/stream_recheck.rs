@@ -33,6 +33,7 @@ fn stream_recheck_schedule_catches_late_writes_and_resets_milestones() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let e_gpu = Entry {
         device: 0,
@@ -55,6 +56,7 @@ fn stream_recheck_schedule_catches_late_writes_and_resets_milestones() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     {
         let mut t = TEXTURES.lock().unwrap();
@@ -166,6 +168,7 @@ fn stream_recheck_keeps_the_whole_upload_baseline_over_partial_uploads() {
             generation: 0,
             known: Default::default(),
             target: false,
+            dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
             committed_bytes: 0,
             committed_reason: CommittedReason::None,
             gpu_writers: Vec::new(),
@@ -282,6 +285,7 @@ fn stream_recheck_partial_upload_without_an_entry_queues_a_whole_upload() {
             generation: 0,
             known: Default::default(),
             target: false,
+            dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
             committed_bytes: 0,
             committed_reason: CommittedReason::None,
             gpu_writers: Vec::new(),

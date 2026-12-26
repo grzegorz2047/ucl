@@ -608,7 +608,7 @@ pub(super) struct StagedMirrorGpuWrite {
     pub(super) newly_seen: Vec<usize>,
     pub(super) newly_pinned: Vec<(usize, u32)>,
     pub(super) newly_marked_entry: Vec<usize>,
-    pub(super) mirror_write_asks: Vec<(usize, usize)>,
+    pub(super) mirror_write_asks: Vec<WriteAsk>,
     pub(super) uav_req_delta: u64,
     pub(super) uav_map_delta: u64,
     pub(super) uav_fill_delta: u64,
@@ -2096,16 +2096,25 @@ pub(in crate::hle::d3d12x) fn memory_bytes_for(device: usize) -> (usize, usize, 
     // Log after unlocking. Unpinned/full does not prove that a page is safe to alias.
     let views = (super::super::memory_report::enabled() && (s.mirrored != 0 || s.page_views.is_some())).then(|| {
         let b = mirror_backing(&s.mirrors, &s.mapped, &s.pinned, &s.aliased_tiles, |h| s.free.is_l0(h));
-        (b, s.mirrored, s.page_views.as_ref().map(|p| p.live.len()))
+        (b, s.mirrored, s.page_views.as_ref().map(|p| p.sample()))
     });
     drop(_held);
     drop(g);
-    if let Some((b, mirrored, direct)) = views {
+    if let Some((b, mirrored, page_views)) = views {
+        let direct = page_views.map(|p| p.live);
         crate::xlog_info!(
             "sparse mirrors: pooled_refs={mirrored} direct_live={direct:?} linked_alias_refs={} linked_private_KiB(L1={} L0={}) L1_subsets_KiB(pinned={} unpinned_partial={}) logical_source_KiB={}",
             b.alias_refs, b.private_l1 * TILE / 1024, b.private_l0 * TILE / 1024,
             b.pinned_l1 * TILE / 1024, b.unpinned_partial_l1 * TILE / 1024, b.source_pages * PAGE / 1024,
         );
+        if let Some(p) = page_views {
+            crate::xlog_info!("{}", p.line(super::super::page_view::WineViewMaker::query_raw()));
+        }
+    }
+    if super::super::memory_report::enabled() {
+        if let Some(line) = crate::gpu::uma::existing().and_then(|u| mirrors::VIEW_DEMAND.line(|k| u.buffer_size(k))) {
+            crate::xlog_info!("{line}");
+        }
     }
     (pools, occupied, retired, committed, non_local, empty.saturating_mul(POOL_TILES as usize).saturating_mul(TILE))
 }
@@ -2205,7 +2214,7 @@ impl State {
     /// (Parked tiles are not flushed for it: freed now, they would wait and cool all the same.)
     pub(super) unsafe fn take_tile(&mut self) -> Option<((u32, u32), bool)> {
         #[cfg(test)]
-        if tests::NO_TILES.with(|c| c.get()) {
+        if tests::NO_TILES.with(|c| c.get()) || tests::NO_TILES_UNTIL.with(|c| c.get()).is_some_and(|t| std::time::Instant::now() < t) {
             return None;
         }
         self.drain_quarantined();
@@ -2585,7 +2594,7 @@ impl State {
             blocked.insert(va);
         }
         for job in &rq.rb_jobs {
-            for &(va, _, len, _) in &job.copies {
+            for &(va, _, len, _, _) in &job.copies {
                 let end = va.saturating_add(len);
                 let mut cur = va & !(TILE - 1);
                 while cur < end {
@@ -3819,9 +3828,21 @@ impl State {
         self.retire_free_pools_with(unsafe { super::super::real::fence_completed(&self.fence) });
     }
 
+    /// `tiles` without those in a part of a window that is not ready (`view_parts`), or None when
+    /// there are none: a mapping there loses the device. No tile gets memory in such a part, so
+    /// only an unmap of one that never had any is expected here.
+    fn open_only<T: Copy>(&self, tiles: &[T], at: impl Fn(&T) -> usize) -> Option<Vec<T>> {
+        let parts = self.parts.as_ref()?;
+        let open = |t: &T| parts.is_ready(at(t), TILE);
+        (!tiles.iter().all(open)).then(|| tiles.iter().copied().filter(open).collect())
+    }
+
     /// Map `tiles` (tile addresses) of `res` (starting at `res_base`) onto pool tiles,
     /// batched per pool heap with contiguous runs merged into single regions.
     pub(super) unsafe fn map_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[(usize, (u32, u32))]) {
+        let open = self.open_only(tiles, |t| t.0);
+        debug_assert!(open.is_none(), "a tile has memory in a part of its window that is not ready");
+        let tiles = open.as_deref().unwrap_or(tiles);
         if tiles.is_empty() {
             return;
         }
@@ -3887,6 +3908,8 @@ impl State {
     }
 
     pub(super) unsafe fn unmap_tiles(&self, res: &ID3D12Resource, res_base: usize, tiles: &[usize]) {
+        let open = self.open_only(tiles, |&t| t);
+        let tiles = open.as_deref().unwrap_or(tiles);
         if tiles.is_empty() {
             return;
         }
@@ -4070,9 +4093,13 @@ impl State {
     pub(super) unsafe fn materialize(&mut self, a: usize, n: usize, force: bool, reused: &mut Vec<(usize, usize)>) -> (usize, usize) {
         let end = a.saturating_add(n);
         let mut t = a & !(TILE - 1);
-        let (mut got, mut left) = (0, 0);
+        let (mut got, mut left, mut closed) = (0, 0, 0);
         while t < end {
-            if self.mapped.get(&t).is_some_and(|e| e.pool == LAZY) {
+            let lazy = self.mapped.get(&t).is_some_and(|e| e.pool == LAZY);
+            if lazy && !self.tile_open(t) {
+                // (no lack of video memory: the other tiles get theirs)
+                closed += 1;
+            } else if lazy {
                 let at_hand = !self.free.is_empty()
                     || cooled_with(
                         &self.cooling,
@@ -4114,7 +4141,7 @@ impl State {
                 None => break,
             }
         }
-        (got, left)
+        (got, left + closed)
     }
 
     /// The title's lists about to be submitted write `ranges` on the GPU (`will_write`): their
@@ -4141,7 +4168,7 @@ impl State {
         let mut detach_by_window: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         let mut t = first;
         while t < end {
-            if !self.mapped.contains_key(&t) && !self.mirror_src.contains_key(&t) && self.window_index(t).is_some() {
+            if !self.mapped.contains_key(&t) && !self.mirror_src.contains_key(&t) && self.window_index(t).is_some() && self.tile_open(t) {
                 // still mapped there: no new mapping, what it held is cleared — unless another
                 // live VA currently aliases this pool tile, in which case detaching `t` to a fresh
                 // tile avoids zeroing or clobbering the other holder's data.

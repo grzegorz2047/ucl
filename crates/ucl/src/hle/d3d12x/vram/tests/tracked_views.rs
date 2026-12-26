@@ -96,6 +96,7 @@ fn tracked_entry(resource: usize, pc_srv: u64) -> TrackedSrv {
     TrackedSrv {
         generation: 0, device: 7, resource, pc_srv, shared_srv: pc_srv + 1,
         index: pc_srv as u32, desc: Some(D3D12_SHADER_RESOURCE_VIEW_DESC::default()), words,
+        created_ms: 0, points_at_placeholder: false,
     }
 }
 
@@ -686,6 +687,8 @@ fn tracked_srvs_effects_cover_copy_deltas_self_copy_non_shared_pin_heap_forget_a
         index: idx,
         desc: None,
         words,
+        created_ms: 0,
+        points_at_placeholder: false,
     };
 
     // Write A -> s0, B -> s1.

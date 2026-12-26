@@ -50,6 +50,10 @@ fn lower_with<I: Ir>(insts: &[Decoded], stage: Stage, wave64: bool, mut ir: I, s
     if matches!(stage, Stage::Compute(_)) && insts.iter().any(|d| d.inst.name == "S_BARRIER") {
         return Err("s_barrier: the lanes past a dispatch's thread limit leave at the start".into());
     }
+    // so would a whole-wave reduction read their registers
+    if matches!(stage, Stage::Compute(_)) && super::super::lanes_on::turns_lanes_on(insts) {
+        return Err("lanes turned on by the program: those past a dispatch's thread limit leave at the start".into());
+    }
     let kernel = matches!(stage, Stage::Kernel);
     let graphics = matches!(stage, Stage::Vertex | Stage::Pixel);
     let coherent_vscnt_sync = !graphics

@@ -1256,6 +1256,7 @@ pub(super) fn start_stats() {
             let mut last_cs_skips = CS_UNBUILT_SKIPS.load(Ordering::Relaxed);
             let mut last_slow_wait_count = slow_wait_summaries_snapshot().0.total.count;
             let mut last_all_wait_count = all_duration_wait_summary_snapshot().all.total.count;
+            let mut last_sub100_wait_count = sub100ms_wait_summary_snapshot().all.count;
             let mut last_blob_total = 0u64;
             let mut last_blob_outcome_total = 0u64;
             let mut blob_ticks = 0u64;
@@ -1405,6 +1406,13 @@ pub(super) fn start_stats() {
                     crate::xlog_info!("{}", format_all_wait_causes_line(&all_waits));
                     last_all_wait_count = all_waits.all.total.count;
                 }
+                if shader_prep_trace_enabled() {
+                    let sub100 = sub100ms_wait_summary_snapshot();
+                    if sub100.all.count > last_sub100_wait_count {
+                        crate::xlog_info!("{}", format_sub100ms_wait_breakdown_line(&sub100));
+                        last_sub100_wait_count = sub100.all.count;
+                    }
+                }
                 let (slow_waits, slow_waits_gameplay) = slow_wait_summaries_snapshot();
                 if slow_waits.total.count > last_slow_wait_count {
                     crate::xlog_info!("{}", format_slow_wait_summary_line(&slow_waits));
@@ -1461,6 +1469,226 @@ pub(super) fn start_stats() {
     });
 }
 pub(super) static QUEUED_BUILDS: AtomicUsize = AtomicUsize::new(0);
+
+/// Pure parser for the default-off `UCL_TRACE_SHADER_PREP` switch (cache-neutral: excluded by
+/// `warm_settings.rs` because of the `UCL_TRACE_` prefix).
+pub(crate) fn parse_shader_prep_trace(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on")
+    )
+}
+
+/// Whether split shader-prep counters and sub-100 ms first-bind wait breakdowns are enabled
+/// (`UCL_TRACE_SHADER_PREP=1`, default OFF).
+pub(crate) fn shader_prep_trace_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_shader_prep_trace(std::env::var("UCL_TRACE_SHADER_PREP").ok().as_deref()))
+}
+
+#[inline]
+fn clipped_us(start: u64, end: u64, w_start: u64, w_end: u64) -> u64 {
+    if start == 0 || end == 0 || end <= start || w_end <= w_start {
+        return 0;
+    }
+    let lo = start.max(w_start);
+    let hi = end.min(w_end);
+    hi.saturating_sub(lo)
+}
+
+/// Wait-attributed microsecond breakdown across the 7 disjoint stages of a pipeline build.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct WaitPhaseAccum {
+    pub(super) count: u64,
+    pub(super) waited_us: u64,
+    pub(super) q_us: u64,
+    pub(super) tr_us: u64,
+    pub(super) pre_drv_us: u64,
+    pub(super) slot_us: u64,
+    pub(super) drv_us: u64,
+    pub(super) store_us: u64,
+    pub(super) wake_us: u64,
+    pub(super) other_us: u64,
+}
+
+impl WaitPhaseAccum {
+    pub(super) fn from_trace(waited_us: u64, trace: &WaitTimelineTrace) -> Self {
+        let tl = &trace.timeline;
+        let w0 = trace.wait_enter_us;
+        let w1 = trace.wake_us;
+        let stage = trace.end_stage;
+        let end_or_active = |start: u64, end: u64, active: bool| -> u64 {
+            if end != 0 {
+                end
+            } else if active && start != 0 {
+                w1
+            } else {
+                0
+            }
+        };
+        let q_end = end_or_active(tl.enqueue_us, tl.dequeue_us, stage == BuildStage::Queued);
+        let tr_end = end_or_active(tl.translate_start_us, tl.translate_end_us, stage == BuildStage::Translating);
+        let pre_start = if tl.translate_end_us != 0 {
+            tl.translate_end_us
+        } else {
+            tl.dequeue_us
+        };
+        let pre_end_raw = if tl.slot_enter_us != 0 {
+            tl.slot_enter_us
+        } else {
+            tl.driver_start_us
+        };
+        let pre_active = matches!(
+            stage,
+            BuildStage::PreDriver
+                | BuildStage::RootLookup
+                | BuildStage::RootSignature
+                | BuildStage::LibraryLookup
+                | BuildStage::BlobLookup
+                | BuildStage::MemoryProbe
+        );
+        let pre_end = end_or_active(pre_start, pre_end_raw, pre_active);
+        let slot_end = end_or_active(tl.slot_enter_us, tl.slot_exit_us, stage == BuildStage::DriverSlotWait);
+        let drv_end = end_or_active(tl.driver_start_us, tl.driver_end_us, stage == BuildStage::DriverCompiling);
+        let store_end = end_or_active(tl.driver_end_us, tl.complete_us, stage == BuildStage::StoringBlob);
+        let wake_start = if tl.complete_us != 0 {
+            tl.complete_us.max(w0)
+        } else {
+            0
+        };
+
+        let mut q = clipped_us(tl.enqueue_us, q_end, w0, w1);
+        let mut tr = clipped_us(tl.translate_start_us, tr_end, w0, w1);
+        let mut pre_drv = clipped_us(pre_start, pre_end, w0, w1);
+        let mut slot = clipped_us(tl.slot_enter_us, slot_end, w0, w1);
+        let mut drv = clipped_us(tl.driver_start_us, drv_end, w0, w1);
+        let mut store = clipped_us(tl.driver_end_us, store_end, w0, w1);
+        let mut wake = clipped_us(wake_start, w1, w0, w1);
+
+        // Clamp against `waited_us` so `sum + other == waited_us` holds even if wall-clock ticks drift.
+        let mut rem = waited_us;
+        for v in [&mut q, &mut tr, &mut pre_drv, &mut slot, &mut drv, &mut store, &mut wake] {
+            if *v > rem {
+                *v = rem;
+            }
+            rem -= *v;
+        }
+        Self {
+            count: 1,
+            waited_us,
+            q_us: q,
+            tr_us: tr,
+            pre_drv_us: pre_drv,
+            slot_us: slot,
+            drv_us: drv,
+            store_us: store,
+            wake_us: wake,
+            other_us: rem,
+        }
+    }
+
+    pub(super) fn add(&mut self, rhs: Self) {
+        self.count = self.count.saturating_add(rhs.count);
+        self.waited_us = self.waited_us.saturating_add(rhs.waited_us);
+        self.q_us = self.q_us.saturating_add(rhs.q_us);
+        self.tr_us = self.tr_us.saturating_add(rhs.tr_us);
+        self.pre_drv_us = self.pre_drv_us.saturating_add(rhs.pre_drv_us);
+        self.slot_us = self.slot_us.saturating_add(rhs.slot_us);
+        self.drv_us = self.drv_us.saturating_add(rhs.drv_us);
+        self.store_us = self.store_us.saturating_add(rhs.store_us);
+        self.wake_us = self.wake_us.saturating_add(rhs.wake_us);
+        self.other_us = self.other_us.saturating_add(rhs.other_us);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Sub100msWaitSummary {
+    pub(super) all: WaitPhaseAccum,
+    pub(super) graphics: WaitPhaseAccum,
+    pub(super) compute: WaitPhaseAccum,
+    pub(super) first_bind_cold: WaitPhaseAccum,
+}
+
+static SUB100_WAITS: Mutex<Sub100msWaitSummary> = Mutex::new(Sub100msWaitSummary {
+    all: WaitPhaseAccum {
+        count: 0, waited_us: 0, q_us: 0, tr_us: 0, pre_drv_us: 0,
+        slot_us: 0, drv_us: 0, store_us: 0, wake_us: 0, other_us: 0,
+    },
+    graphics: WaitPhaseAccum {
+        count: 0, waited_us: 0, q_us: 0, tr_us: 0, pre_drv_us: 0,
+        slot_us: 0, drv_us: 0, store_us: 0, wake_us: 0, other_us: 0,
+    },
+    compute: WaitPhaseAccum {
+        count: 0, waited_us: 0, q_us: 0, tr_us: 0, pre_drv_us: 0,
+        slot_us: 0, drv_us: 0, store_us: 0, wake_us: 0, other_us: 0,
+    },
+    first_bind_cold: WaitPhaseAccum {
+        count: 0, waited_us: 0, q_us: 0, tr_us: 0, pre_drv_us: 0,
+        slot_us: 0, drv_us: 0, store_us: 0, wake_us: 0, other_us: 0,
+    },
+});
+
+pub(super) fn record_sub100ms_wait(
+    kind: &'static str,
+    cause: &'static str,
+    generation: u64,
+    waited_us: u64,
+    trace: &WaitTimelineTrace,
+) {
+    let sample = WaitPhaseAccum::from_trace(waited_us, trace);
+    let mut g = SUB100_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    record_sub100ms_wait_into(&mut g, kind, cause, generation, sample, trace.start_stage);
+}
+
+fn record_sub100ms_wait_into(
+    s: &mut Sub100msWaitSummary,
+    kind: &str,
+    cause: &str,
+    generation: u64,
+    sample: WaitPhaseAccum,
+    start_stage: BuildStage,
+) {
+    s.all.add(sample);
+    if kind == "graphics" {
+        s.graphics.add(sample);
+    } else if kind == "compute" {
+        s.compute.add(sample);
+    }
+    if cause == "cold" && generation == 0 && start_stage != BuildStage::Done {
+        s.first_bind_cold.add(sample);
+    }
+}
+
+pub(super) fn sub100ms_wait_summary_snapshot() -> Sub100msWaitSummary {
+    *SUB100_WAITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn format_sub100ms_wait_breakdown_line(s: &Sub100msWaitSummary) -> String {
+    let fmt_acc = |a: &WaitPhaseAccum| -> String {
+        format!(
+            "{} ({} ms) [q={} tr={} pre-drv={} slot={} drv={} store={} wake={} other={} ms]",
+            a.count,
+            a.waited_us / 1000,
+            a.q_us / 1000,
+            a.tr_us / 1000,
+            a.pre_drv_us / 1000,
+            a.slot_us / 1000,
+            a.drv_us / 1000,
+            a.store_us / 1000,
+            a.wake_us / 1000,
+            a.other_us / 1000,
+        )
+    };
+    format!(
+        "D3D12.X: sub-100ms pipeline waits breakdown: all={}; first-bind-cold={}; gfx={}({} ms) cs={}({} ms)",
+        fmt_acc(&s.all),
+        fmt_acc(&s.first_bind_cold),
+        s.graphics.count,
+        s.graphics.waited_us / 1000,
+        s.compute.count,
+        s.compute.waited_us / 1000,
+    )
+}
 
 #[cfg(test)]
 mod tests {
@@ -1735,5 +1963,93 @@ mod tests {
         assert_eq!(b.len(), 1);
         assert_eq!(b.spared.len(), 1);
         assert_eq!(b.spared[0].record, 7);
+    }
+
+    #[test]
+    fn parse_shader_prep_trace_defaults_off_and_accepts_truthy() {
+        for off in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("  0  ")] {
+            assert!(!parse_shader_prep_trace(off), "expected false for {off:?}");
+        }
+        for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("ON")] {
+            assert!(parse_shader_prep_trace(on), "expected true for {on:?}");
+        }
+    }
+
+    #[test]
+    fn sub100ms_phase_breakdown_clips_mid_build_waits_and_computes_pre_drv() {
+        let full_tl = TimelineSnapshot {
+            enqueue_us: 1000,
+            dequeue_us: 2000,
+            translate_start_us: 2000,
+            translate_end_us: 5000,
+            slot_enter_us: 7000,
+            slot_exit_us: 9000,
+            driver_start_us: 9000,
+            driver_end_us: 12000,
+            complete_us: 14000,
+            live_stage: BuildStage::Done as u8,
+            ..Default::default()
+        };
+        // Full wait spanning before enqueue to after complete.
+        let t_full = WaitTimelineTrace {
+            start_stage: BuildStage::Queued,
+            end_stage: BuildStage::Done,
+            wait_enter_us: 500,
+            wake_us: 15000,
+            timeline: full_tl,
+        };
+        let a = WaitPhaseAccum::from_trace(14500, &t_full);
+        assert_eq!((a.q_us, a.tr_us, a.pre_drv_us, a.slot_us, a.drv_us, a.store_us, a.wake_us, a.other_us),
+            (1000, 3000, 2000, 2000, 3000, 2000, 1000, 500));
+        assert_eq!(a.q_us + a.tr_us + a.pre_drv_us + a.slot_us + a.drv_us + a.store_us + a.wake_us + a.other_us, a.waited_us);
+
+        // Wait entering mid-driver compile must clip out earlier stages.
+        let t_mid = WaitTimelineTrace {
+            start_stage: BuildStage::DriverCompiling,
+            end_stage: BuildStage::Done,
+            wait_enter_us: 10500,
+            wake_us: 15000,
+            timeline: full_tl,
+        };
+        let b = WaitPhaseAccum::from_trace(4500, &t_mid);
+        assert_eq!((b.q_us, b.tr_us, b.pre_drv_us, b.slot_us, b.drv_us, b.store_us, b.wake_us, b.other_us),
+            (0, 0, 0, 0, 1500, 2000, 1000, 0));
+
+        // Timed-out active stage with end_us == 0 attributes time up to wake_us.
+        let t_timeout = WaitTimelineTrace {
+            start_stage: BuildStage::DriverCompiling,
+            end_stage: BuildStage::DriverCompiling,
+            wait_enter_us: 10000,
+            wake_us: 15000,
+            timeline: TimelineSnapshot {
+                driver_start_us: 9000,
+                driver_end_us: 0,
+                live_stage: BuildStage::DriverCompiling as u8,
+                ..Default::default()
+            },
+        };
+        let c = WaitPhaseAccum::from_trace(5000, &t_timeout);
+        assert_eq!((c.drv_us, c.other_us), (5000, 0));
+    }
+
+    #[test]
+    fn sub100ms_breakdown_splits_graphics_compute_and_first_bind_cold() {
+        let mut s = Sub100msWaitSummary::default();
+        let cold_gfx = WaitPhaseAccum { count: 1, waited_us: 10_000, drv_us: 10_000, ..Default::default() };
+        let restore_cs = WaitPhaseAccum { count: 1, waited_us: 5_000, tr_us: 5_000, ..Default::default() };
+        let regen_cs = WaitPhaseAccum { count: 1, waited_us: 4_000, drv_us: 4_000, ..Default::default() };
+        record_sub100ms_wait_into(&mut s, "graphics", "cold", 0, cold_gfx, BuildStage::Queued);
+        record_sub100ms_wait_into(&mut s, "compute", "restoration", 0, restore_cs, BuildStage::Queued);
+        record_sub100ms_wait_into(&mut s, "compute", "cold", 2, regen_cs, BuildStage::Queued);
+        assert_eq!(s.all.count, 3);
+        assert_eq!(s.graphics.count, 1);
+        assert_eq!(s.compute.count, 2);
+        assert_eq!(s.first_bind_cold.count, 1);
+        assert_eq!(s.first_bind_cold.waited_us, 10_000);
+        let line = format_sub100ms_wait_breakdown_line(&s);
+        assert!(line.contains("all=3 (19 ms)"));
+        assert!(line.contains("first-bind-cold=1 (10 ms)"));
+        assert!(line.contains("pre-drv="));
+        assert!(line.contains("gfx=1(10 ms) cs=2(9 ms)"));
     }
 }

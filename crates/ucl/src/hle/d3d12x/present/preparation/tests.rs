@@ -81,3 +81,40 @@ fn eta_tracker_resets_elapsed_when_phase_changes() {
     // 2 seconds into Phase 2: 20 done of 100 -> 10/s -> 8s remaining (not skewed by Phase 1's 20s).
     assert_eq!(tracker.sample(20, 100, (false, true), s(22), false).as_deref(), Some("~8s remaining"));
 }
+
+#[test]
+fn progress_log_and_count_line_default_unchanged_and_split_opt_in() {
+    assert_eq!(
+        format_progress_log(12, 100, 1, true, false, 5, None),
+        "Shader preparation: 12 of 100 graphics pipelines processed by 1 workers after 5 s"
+    );
+    assert_eq!(
+        format_progress_log(12, 100, 1, true, false, 5, Some((3, 9, 88))),
+        "Shader preparation: 12 of 100 graphics pipelines processed by 1 workers after 5 s (compiled=3, cached=9, waiting=88)"
+    );
+    assert_eq!(
+        format_count_line(12, 100, 1, true, false, None),
+        "12 / 100 graphics pipelines processed by 1 worker processes"
+    );
+    assert_eq!(
+        format_count_line(12, 100, 1, true, false, Some((3, 9, 88))),
+        "12 / 100 graphics pipelines processed by 1 worker processes  ·  Compiled 3 · Cached 9 · Waiting 88"
+    );
+    assert_eq!(
+        format_count_line(0, 0, 0, false, false, Some((0, 0, 0))),
+        "Reading shader records…"
+    );
+}
+
+#[test]
+fn launch_preparation_phase_counts_reset_and_report_split() {
+    let p = LaunchPreparation::default();
+    p.compiled.store(7, Ordering::Relaxed);
+    p.cached.store(11, Ordering::Relaxed);
+    p.waiting.store(20, Ordering::Relaxed);
+    assert_eq!(p.phase_counts(), (7, 11, 20));
+    p.begin_corpus(50);
+    assert_eq!(p.phase_counts(), (0, 0, 50));
+    p.reset_phase_counts();
+    assert_eq!(p.phase_counts(), (0, 0, 0));
+}

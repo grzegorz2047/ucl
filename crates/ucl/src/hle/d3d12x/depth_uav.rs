@@ -564,6 +564,28 @@ pub(super) fn twin_state(res: usize) -> Option<D3D12_RESOURCE_STATES> {
     TWIN_RES.get(res).map(|_| D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
 }
 
+/// True if `res` is a lazy 0-byte reserved depth/stencil UAV twin (`t.unbacked == true`).
+/// Fast-paths out lock-free when no twins exist or `res` is already a backed twin.
+pub(super) fn is_unbacked_twin(res: usize) -> bool {
+    if !any() || res == 0 || TWIN_RES.contains(res) {
+        return false;
+    }
+    let g = KEY_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ks) = g.as_ref() else { return false };
+    for cell in ks.cells.values() {
+        let inner = cell.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner
+            .twins
+            .iter()
+            .flatten()
+            .any(|t| t.unbacked && t.res.as_raw() as usize == res)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Whether a buffer is kept: the gate of ResourceBarrier (`plan_barriers`).
 pub(super) fn any_kept() -> bool {
     REGISTERED.load(Ordering::Relaxed) != 0
@@ -1595,7 +1617,9 @@ fn plan_with(
         // on the way in
         let stencil_subs: Vec<u32> = if sub == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES { (0..n).collect() } else { (sub >= n && sub < 2 * n).then(|| sub - n).into_iter().collect() };
         let names_stencil = !stencil_subs.is_empty();
-        let stencil = (direct && names_stencil && matches!(key.format, 19 | 44)).then(|| stencil_twin_if_made(&o)).flatten().map(|(twin, through)| StencilCopy {
+        let stencil_entered = &o.cell.stencil_entered;
+        let stencil_wanted = !leaving || stencil_entered.load(Ordering::Relaxed);
+        let stencil = (direct && names_stencil && stencil_wanted && matches!(key.format, 19 | 44)).then(|| stencil_twin_if_made(&o)).flatten().map(|(twin, through)| StencilCopy {
             depth: res,
             subs: stencil_subs,
             first: n,
@@ -1607,11 +1631,9 @@ fn plan_with(
         });
         // (a twin whose last way in was not copied – on a compute list, or made since – holds
         // something else than the plane: not copied back, as for the depth plane)
-        let stencil_entered = &o.cell.stencil_entered;
         if entering && names_stencil {
             stencil_entered.store(stencil.is_some(), Ordering::Relaxed);
         }
-        let stencil = stencil.filter(|_| !leaving || stencil_entered.load(Ordering::Relaxed));
         if let Some(s) = stencil {
             let c = STENCIL_COPIES[leaving as usize].fetch_add(1, Ordering::Relaxed) + 1;
             if c <= 2 || c.is_power_of_two() {
@@ -1627,10 +1649,12 @@ fn plan_with(
             before = PARK;
             // (a twin whose last way in was not copied holds something else than the plane: not
             // copied back – what the shaders wrote into it is lost, as without a twin)
-            let t = (direct && !subs.is_empty() && twin_if_made(&o).is_some())
+            // (asked before the twin gets its memory: a title that moves its whole shadow cache out
+            // of its first UNORDERED_ACCESS state backed 300 twins, 200 MB, for no copy)
+            let t = (direct && !subs.is_empty() && entered.load(Ordering::Relaxed) && twin_if_made(&o).is_some())
                 .then(|| unsafe { ensure_twin_backed(&o, 0) })
                 .flatten();
-            if let Some((t, k, through)) = t.filter(|_| entered.load(Ordering::Relaxed)) {
+            if let Some((t, k, through)) = t {
                 if let Some(copy) = make_plane_copy(&o, res, sub, subs.clone(), t, through) {
                     before = if copy.d24.is_some() { DEPTH_WRITE } else { COPY_DEST };
                     let c = TO_PLANE.fetch_add(1, Ordering::Relaxed) + 1;

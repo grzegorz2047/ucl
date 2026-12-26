@@ -71,9 +71,9 @@ mod slot_resources;
 use slot_resources::*;
 pub use slot_resources::{
     CopySources, GONE, PublishTicket, capture_copy_sources, capture_publish_ticket,
-    capture_publish_ticket_for_slot, resource_gone,
+    capture_publish_ticket_for_slot, resource_gone, resource_gone_ended,
 };
-pub(super) use slot_resources::is_named;
+pub(super) use slot_resources::{is_named, live_name_count, name_at};
 #[cfg(test)]
 pub(super) use slot_resources::{
     in_flight_captures_for_test, note_test_shared_view, test_shared_view_name,
@@ -87,17 +87,20 @@ pub use publishing::{
     republish_copied_srv,
 };
 pub(super) use publishing::republish_leased_srv;
+pub(in crate::hle::d3d12x) use publishing::gone_copy_count;
 #[cfg(test)]
 pub(super) use publishing::{clear_test_copy_heaps, install_test_copy_heaps};
 
 mod inspect;
 pub use inspect::{
+    crash_report,
     census, copy_words, copy_words_captured, named_by_index, note_resource, resource_at, words_at,
     write,
 };
 pub(super) use inspect::{
     HeapPeekResult, HeapTablePeek, MAX_TABLE_SCAN_SLOTS, exact_view_slot_words,
     peek_at_console_addr, peek_heap_identities, table_buffer_ranges, view_slot_words,
+    view_write_gen,
 };
 #[cfg(test)]
 pub(super) use inspect::{MAX_TABLE_BUFFER_READ_BYTES, vsharp_buffer_range};

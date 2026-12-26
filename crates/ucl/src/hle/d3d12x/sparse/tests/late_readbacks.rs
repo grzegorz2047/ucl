@@ -398,7 +398,7 @@ fn relink_refuses_direct_view_while_older_tracked_write_is_in_flight() {
             return crate::gpu::recomp::runner::skip_test("no async readback queue");
         }
         let _ctrl = v.attach_fake_gpu();
-        v.commit(0, 8);
+        v.commit(0, 9);
         let q1 = v.title.clone();
         let q2: ID3D12CommandQueue = v.dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("q2");
         let q2_raw = q2.as_raw() as usize;
@@ -561,7 +561,21 @@ fn relink_refuses_direct_view_while_older_tracked_write_is_in_flight() {
         assert!(pv.live.contains_key(&w3), "new-epoch remap with no older tracked write must show directly");
         assert_eq!(pv.counts.shown_over_older_gone, 1);
 
-        super::super::super::title_textures::forget_known_in(v.c, 8 * TILE);
+        // (5) The same with `UCL_VIEW_WAIT_OLDER=1`: the tile gets memory of its own instead.
+        let (w4, c8) = (v.w + 4 * TILE, v.c + 8 * TILE);
+        std::ptr::write_bytes(c8 as *mut u8, 0x73, TILE);
+        v.s.page_views.as_mut().unwrap().wait_older = true;
+        let _ = v.insert_live_view(w4, c6);
+        v.s.unlink_kept(w4);
+        assert_eq!(v.s.flush_views(), 1);
+        v.s.link_mirror(w4, c8);
+        let _ = v.s.before_execute_on(&q2, &[c8], PAGE);
+        let pv = v.s.page_views.as_ref().unwrap();
+        assert!(!pv.live.contains_key(&w4), "no view while the older one may be in use");
+        assert_eq!(pv.counts.shown_over_older_gone, 1);
+        assert!(v.s.mapped.contains_key(&w4) || pv.again.contains(&w4), "the tile is not forgotten");
+
+        super::super::super::title_textures::forget_known_in(v.c, 9 * TILE);
         super::super::super::queue_submit::release(q2_raw, || 0);
     }
 }

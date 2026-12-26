@@ -169,6 +169,7 @@ pub(super) unsafe fn refresh_once(
         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
             let t_wait = sample.is_some().then(std::time::Instant::now);
             wait_for_own_uploads(q);
+            let _ = super::super::small_tex::wait_zero_copies(q);
             if let (Some(sample), Some(t_wait)) = (sample, t_wait) {
                 super::super::sparse::note_look_own_uploads_wait(sample, t_wait.elapsed());
             }
@@ -190,7 +191,10 @@ unsafe fn refresh_parts(
     reclaim_completed_to_free();
     let Some(u) = crate::gpu::uma::get() else { return (super::super::sparse::PreparationOutcome::Ready, None) };
     let sparse = u.has_sparse();
-    if !sparse && CPU_TEXTURES_LEN.load(Ordering::Relaxed) == 0 {
+    if !sparse
+        && CPU_TEXTURES_LEN.load(Ordering::Relaxed) == 0
+        && SHADOWED_REVIVED.load(Ordering::Acquire) == 0
+    {
         return (super::super::sparse::PreparationOutcome::Ready, None);
     }
     let t_recheck = std::time::Instant::now();
@@ -402,8 +406,11 @@ unsafe fn refresh_parts(
             (outcome, guard)
         });
         if outcome != super::super::sparse::PreparationOutcome::Ready {
-            super::super::real::REFRESH_ORDER_COUNTERS.record_stop();
-            super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, true);
+            // (`NoMemory` is no stop: the submit begins again)
+            if outcome != super::super::sparse::PreparationOutcome::NoMemory {
+                super::super::real::REFRESH_ORDER_COUNTERS.record_stop();
+                super::super::real::REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_us() / 1000 + 1, true);
+            }
             // Retain collected dirty pages so a subsequent retry never drops CPU writes whose
             // OS write-watch bits were reset during this look.
             DIRTY_BUF.with(|dcell| {
@@ -499,7 +506,8 @@ unsafe fn refresh_parts(
     if let (Some(sample), Some(t_sr)) = (sample.as_deref_mut(), t_stream_recheck) {
         super::super::sparse::note_look_recheck_ranges(sample, t_sr.elapsed());
     }
-    let has_pending = PENDING.load(Ordering::Acquire) != 0;
+    let has_pending =
+        PENDING.load(Ordering::Acquire) != 0 || SHADOWED_REVIVED.load(Ordering::Acquire) != 0;
     if !has_pending {
         let dirty_domains = if dirty_len > 0 {
             let tex_spans = cached_texture_spans();
@@ -642,6 +650,57 @@ unsafe fn refresh_parts(
                 names.shrink_to(4096);
             }
         });
+        if !t.revived_shadowed_res.is_empty() {
+            let revived_shadowed = std::mem::take(&mut t.revived_shadowed_res);
+            SHADOWED_REVIVED.store(0, Ordering::Release);
+            for res in revived_shadowed {
+                let Some((va, end, placed, eligible)) = t.shadowed.get(&res).map(|e| {
+                    (
+                        e.va,
+                        e.va.saturating_add(e.tex.size() as usize),
+                        e.placed,
+                        e.cpu_backed && !e.gpu_written && !e.unmapped && e.revived_while_shadowed,
+                    )
+                }) else {
+                    continue;
+                };
+                if !eligible || t.shares_tiles_with_active(res, va, end, placed) {
+                    if let Some(e) = t.shadowed.get_mut(&res) {
+                        e.revived_while_shadowed = false;
+                    }
+                    continue;
+                }
+                let Some(e) = t.shadowed.get_mut(&res) else { continue };
+                e.pending = false;
+                let p = res as *mut c_void;
+                let pages = if e.paged {
+                    super::super::texture_cost::within(super::super::texture_cost::Part::Pages, || {
+                        page_map(e.va, e.tex.size() as usize, true)
+                    })
+                } else {
+                    None
+                };
+                if let Some(r) = ID3D12Resource::from_raw_borrowed(&p) {
+                    todo.push(Due {
+                        res: r.clone(),
+                        device: e.device,
+                        src: e.src,
+                        tex: Arc::clone(&e.tex),
+                        states: e.states.clone(),
+                        known: Arc::clone(&e.known),
+                        whole: true,
+                        again: texture_upload::Change::None,
+                        target: e.target,
+                        pages,
+                        generation: e.generation,
+                        fallback_upload_diag: None,
+                    });
+                    if measure_selection {
+                        retained += 1;
+                    }
+                }
+            }
+        }
         if !later.is_empty() {
             AGAIN.lock().unwrap().extend(later);
         }

@@ -788,6 +788,7 @@ fn zero_alloc_io_matches_legacy_console_list_helpers() {
         heaps: [true, true],
         inline_ms: 24,
         remap_tables: None,
+        uav_tables: None,
     };
     let args: Vec<u8> = (0..36u8).map(|b| b.wrapping_mul(7).wrapping_add(3)).collect();
     let table_at = 0x0004_1234_5600usize;
@@ -854,6 +855,7 @@ fn cached_table_and_want_reuse_and_invalidation_invariants() {
         heaps: [false; 2],
         inline_ms: 16,
         remap_tables: None,
+        uav_tables: None,
     });
 
     let span = (0x8_0000_0000u64, 0x1_0000_0000u64);
@@ -992,6 +994,7 @@ fn gfx_want_cache_per_slot_dirty_mask_rechecks_only_changed_slots() {
         heaps: [false; 2],
         inline_ms: 16,
         remap_tables: None,
+        uav_tables: None,
     });
 
     let span = (0x8_0000_0000u64, 0x1_0000_0000u64);

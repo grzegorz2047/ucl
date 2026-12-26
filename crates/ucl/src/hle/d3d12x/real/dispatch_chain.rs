@@ -457,7 +457,107 @@ unsafe fn indirect_stats_buf(dev: &ID3D12Device) -> Option<Arc<IndirectStatsBuf>
     }
 }
 
+/// Whether a split program's indirect dispatches record only the rounds its earlier ones needed
+/// (`UCL_SPLIT_INDIRECT_ADAPT=1`, default off). The grid is known only on the GPU, so every dispatch
+/// records the most rounds, each with a barrier for each piece: in a retail title's world 17,000 of
+/// 18,700 barriers of a frame, for grids that were all empty.
+fn adapt_rounds_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| indirect_stats_on(std::env::var("UCL_SPLIT_INDIRECT_ADAPT").ok().as_deref()))
+}
+
+/// The GPU's dispatches of a program seen before fewer rounds are recorded.
+const ADAPT_AFTER_CALLS: u32 = 16;
+
+/// Rounds to record for a program whose dispatches so far gave `seen`. One until a grid needs more;
+/// from then on `rounds` for good. A dispatch recorded with one round before the CPU saw the first
+/// larger grid runs nothing (counted in `overflow_no_whole`): a frame or two, once a program.
+/// `known`: earlier runs saw enough of its dispatches and none needed more (`RoundsLearned`).
+fn adapted_rounds(rounds: u32, seen: &IndirectStats, known: bool) -> u32 {
+    if (known || seen.calls >= ADAPT_AFTER_CALLS) && seen.max_needed <= 1 && seen.overflow_dropped == 0 {
+        rounds.min(1)
+    } else {
+        rounds
+    }
+}
+
+/// `(device, program)` → what the GPU counted for its dispatches.
+static ADAPT_STATS: LazyLock<Mutex<HashMap<(usize, u64), Arc<IndirectStatsBuf>>>> = LazyLock::new(Mutex::default);
+static ADAPT_ONE_ROUND: AtomicU64 = AtomicU64::new(0);
+
+/// What the runs learned of the programs' grids, on disk by the console shader's record. Without it
+/// every run begins with the most rounds for all: a world that appears whole has ~130 programs at
+/// once, its frames then take 26 s and `ADAPT_AFTER_CALLS` of them many minutes.
+struct RoundsLearned {
+    /// at the start: one round is enough
+    one: HashSet<u64>,
+    one_now: Journal,
+    /// a grid needed more, in any run
+    more_now: Journal,
+}
+
+/// The programs to begin with one round: those that ever needed more are not among them.
+fn known_one_round(one: &str, more: &str) -> HashSet<u64> {
+    let more = parse_used(more);
+    parse_used(one).into_iter().filter(|r| !more.contains(r)).collect()
+}
+
+fn rounds_learned() -> &'static RoundsLearned {
+    static LEARNED: OnceLock<RoundsLearned> = OnceLock::new();
+    LEARNED.get_or_init(|| {
+        if cfg!(test) {
+            return RoundsLearned { one: HashSet::new(), one_now: Journal::memory(HashSet::new()), more_now: Journal::memory(HashSet::new()) };
+        }
+        let at = |name: &str| crate::gpu::recomp::dxc::cache_dir().join(name);
+        let (one_at, more_at) = (at("split-one-round.txt"), at("split-more-rounds.txt"));
+        let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
+        let (one_text, more_text) = (read(&one_at), read(&more_at));
+        let one = known_one_round(&one_text, &more_text);
+        crate::xlog_info!("compute split indirect adapted: {} programs begin with one round, as earlier runs saw", one.len());
+        RoundsLearned { one, one_now: Journal::file(one_at, parse_used(&one_text)), more_now: Journal::file(more_at, parse_used(&more_text)) }
+    })
+}
+
+/// The counts of program `record` alone. None: no memory for them, the dispatch is as without.
+unsafe fn adapt_stats_buf(dev: &ID3D12Device, record: u64) -> Option<Arc<IndirectStatsBuf>> {
+    let key = (dev.as_raw() as usize, record);
+    if let Some(b) = ADAPT_STATS.lock().unwrap().get(&key) {
+        return Some(b.clone());
+    }
+    let made = Arc::new(super::super::title_textures::own_work(|| make_indirect_stats_buf(dev)).ok()?);
+    Some(ADAPT_STATS.lock().unwrap().entry(key).or_insert(made).clone())
+}
+
+fn log_adapted_rounds() {
+    let (mut calls, mut zero, mut lost, mut more, mut programs) = (0u64, 0u64, 0u64, Vec::new(), 0usize);
+    for ((_, record), b) in ADAPT_STATS.lock().unwrap().iter() {
+        let s = IndirectStats::decode(&b.snapshot());
+        programs += 1;
+        calls += u64::from(s.calls);
+        zero += u64::from(s.zero_grid);
+        lost += u64::from(s.overflow_dropped);
+        if s.max_needed > 1 || s.overflow_dropped != 0 {
+            rounds_learned().more_now.note(*record);
+        } else if s.calls >= ADAPT_AFTER_CALLS {
+            rounds_learned().one_now.note(*record);
+        }
+        if s.max_needed > 1 {
+            more.push(format!("{record:016x}:{}", s.max_needed));
+        }
+    }
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    if calls != LAST.swap(calls, Ordering::Relaxed) {
+        crate::xlog_info!(
+            "compute split indirect adapted: {} dispatches recorded with one round; {programs} programs, GPU calls={calls} zero_grid={zero} overflow_no_whole={lost}; more than one round needed by {} [{}]",
+            ADAPT_ONE_ROUND.load(Ordering::Relaxed), more.len(), more.iter().take(8).cloned().collect::<Vec<_>>().join(" "),
+        );
+    }
+}
+
 fn log_indirect_stats() {
+    if adapt_rounds_enabled() {
+        log_adapted_rounds();
+    }
     if !indirect_stats_enabled() {
         return;
     }
@@ -2509,6 +2609,22 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
             );
         }
     }
+    let stats_buf = if adapt_rounds_enabled() {
+        adapt_stats_buf(&chain.builder.device, chain.builder.record)
+    } else {
+        indirect_stats_enabled().then(|| indirect_stats_buf(&chain.builder.device)).flatten()
+    };
+    let rounds = match &stats_buf {
+        Some(b) if adapt_rounds_enabled() && !has_whole => {
+            let known = rounds_learned().one.contains(&chain.builder.record);
+            let fewer = adapted_rounds(rounds, &IndirectStats::decode(&b.snapshot()), known);
+            if fewer < rounds {
+                ADAPT_ONE_ROUND.fetch_add(1, Ordering::Relaxed);
+            }
+            fewer
+        }
+        _ => rounds,
+    };
     let command_bytes = pso::chain_commands_bytes(rounds, r1_whole_tail);
     let commands = commands_for(
         &chain.builder.device, list.as_raw() as usize, allocator, command_bytes,
@@ -2516,9 +2632,6 @@ pub(in crate::hle::d3d12x) unsafe fn execute_indirect_with(
     let first = ID3D12PipelineState::from_raw_borrowed(&(pso as *mut c_void)).ok_or("first compute piece")?.clone();
     let pieces = (1usize + tail.len()) as u32;
     let cs_hash = chain.builder.record;
-    let stats_buf = indirect_stats_enabled()
-        .then(|| indirect_stats_buf(&chain.builder.device))
-        .flatten();
     let stats_arg = stats_buf.as_ref().map(|b| (b.gpu_va, has_whole));
     // Strictly before `stamp_compute_ei` / `mark_split_pipeline` so `gpu_profile::begin`
     // stays outside DRED's `SplitPipeline`..`Restore` breadcrumb window.
@@ -2711,6 +2824,22 @@ mod tests_hotpath {
         .unwrap_err();
         assert_eq!(error, "CreateCommandSignature");
         assert_eq!(std::rc::Rc::strong_count(&pso), 1);
+    }
+
+    #[test]
+    fn one_round_only_while_no_grid_needed_more() {
+        let seen = |calls, max_needed, overflow_dropped| IndirectStats { calls, max_needed, overflow_dropped, ..Default::default() };
+        assert_eq!(adapted_rounds(16, &seen(ADAPT_AFTER_CALLS - 1, 0, 0), false), 16, "too few seen");
+        assert_eq!(adapted_rounds(16, &seen(ADAPT_AFTER_CALLS, 0, 0), false), 1);
+        assert_eq!(adapted_rounds(16, &seen(5000, 1, 0), false), 1);
+        assert_eq!(adapted_rounds(16, &seen(5000, 2, 0), false), 16);
+        assert_eq!(adapted_rounds(16, &seen(5000, 1, 1), false), 16);
+        assert_eq!(adapted_rounds(1, &seen(5000, 0, 0), false), 1);
+        assert_eq!(adapted_rounds(16, &seen(0, 0, 0), true), 1, "known from an earlier run");
+        assert_eq!(adapted_rounds(16, &seen(1, 2, 0), true), 16, "and wrong this time");
+        assert_eq!(adapted_rounds(16, &seen(1, 1, 1), true), 16);
+        let known = known_one_round("00000000000000a1\n00000000000000a2\nnot a record\n", "00000000000000a2\n00000000000000a3\n");
+        assert_eq!(known, HashSet::from([0xa1]), "what needed more in any run begins with all");
     }
 
     #[test]

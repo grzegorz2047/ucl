@@ -87,13 +87,14 @@ fn submitted_gpu_writes_keep_generation_queue_epoch_and_subresource() {
         written_call: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let generation = {
         let mut t = TEXTURES.lock().unwrap();
         t.insert(res, entry(&tex));
         t.by_res[&res].generation
     };
-    let first = GpuWrite { res, generation, subresource: 2, level_pages_only: false };
+    let first = GpuWrite { res, generation, subresource: 2, level_pages_only: false, overwrites_whole: false };
     let q1 = WriterQueueId { raw: 0x1000, generation: 7 };
     publish_gpu_writes(q1, &[first]);
     let first_epoch = {
@@ -108,7 +109,7 @@ fn submitted_gpu_writes_keep_generation_queue_epoch_and_subresource() {
     };
 
     let q2 = WriterQueueId { raw: 0x2000, generation: 9 };
-    publish_gpu_writes(q2, &[GpuWrite { res, generation, subresource: 4, level_pages_only: false }]);
+    publish_gpu_writes(q2, &[GpuWrite { res, generation, subresource: 4, level_pages_only: false, overwrites_whole: false }]);
     {
         let t = TEXTURES.lock().unwrap();
         let e = &t.by_res[&res];
@@ -129,7 +130,7 @@ fn submitted_gpu_writes_keep_generation_queue_epoch_and_subresource() {
     let stale = download_writes(res, &TEXTURES.lock().unwrap().by_res[&res], q1);
     let key = (res, generation, q1.generation, 2, first_epoch);
     SCHEDULED_DOWNLOADS.lock().unwrap().insert(key);
-    publish_gpu_writes(q2, &[GpuWrite { res, generation, subresource: 2, level_pages_only: false }]);
+    publish_gpu_writes(q2, &[GpuWrite { res, generation, subresource: 2, level_pages_only: false, overwrites_whole: false }]);
     assert!(!download_current(&TEXTURES.lock().unwrap().by_res[&res], generation, 0x7E57_1000_0000, &stale));
     unschedule_writes(res, generation, &stale);
     assert!(!SCHEDULED_DOWNLOADS.lock().unwrap().contains(&key));
@@ -223,6 +224,7 @@ fn a_finished_download_is_let_go_by_the_late_release_thread() {
             target: title.as_ptr() as usize,
             format: 28,
             writes: Vec::new(),
+            since: 0,
             ticket: PendingDownload {
                 tex,
                 objects: Some(DownloadObjects {
@@ -345,7 +347,7 @@ fn transitions_apply_when_their_list_is_submitted() {
     assert_eq!(subresource_count(&tex), 6);
     // fake resource / list keys, never dereferenced: GPU-written, so no refresh uploads it
     let (res, other) = (0x7E57_0000_1000usize, 0x7E57_0000_2000usize);
-    TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, in_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false });
+    TEXTURES.lock().unwrap().insert(res, Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va: 0x7E57_0000_0000, src: 0x7E57_0000_0000, in_gpu_view: false, in_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: true, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None });
     TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
     let states = || TEXTURES.lock().unwrap().by_res.get(&res).unwrap().states.clone();
     let e1 = capture_transitions(&[(res, ALL, SRV), (other, ALL, D3D12_RESOURCE_STATE_RENDER_TARGET), (res, 4, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -397,6 +399,7 @@ fn shadow_clears_gpu_writers_blocks_shadowed_writes_and_counts_on_unshadow() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
 
     let q1 = WriterQueueId { raw: 0x5100, generation: 1 };
@@ -469,7 +472,7 @@ fn shadow_clears_gpu_writers_blocks_shadowed_writes_and_counts_on_unshadow() {
     assert_eq!(after1.unshadowed_with_writers_bytes, before1.unshadowed_with_writers_bytes + tex_size);
     // A `level_pages_only` write captured while shadowed must NEVER populate `gpu_writers` even
     // if the texture is already unshadowed by the time the command list submits.
-    publish_gpu_writes(q1, &[GpuWrite { res: old1, generation: old1_gen, subresource: 0, level_pages_only: true }]);
+    publish_gpu_writes(q1, &[GpuWrite { res: old1, generation: old1_gen, subresource: 0, level_pages_only: true, overwrites_whole: false }]);
     assert!(
         TEXTURES.lock().unwrap().by_res[&old1].gpu_writers.is_empty(),
         "level_pages_only write captured while shadowed must never record a GpuWriter"

@@ -32,6 +32,58 @@ impl Screen {
     }
 }
 
+fn format_progress_log(
+    done: usize,
+    total: usize,
+    workers: usize,
+    graphics: bool,
+    corpus: bool,
+    elapsed_s: u64,
+    split: Option<(usize, usize, usize)>,
+) -> String {
+    let unit = if corpus { "pipeline recipes" } else if graphics { "graphics pipelines" } else { "records" };
+    let action = if corpus {
+        "confirmed by the graphics driver".into()
+    } else if graphics {
+        format!("processed by {workers} workers")
+    } else if workers != 0 {
+        format!("checked for pipelines by {workers} workers")
+    } else {
+        "processed".into()
+    };
+    match split {
+        Some((c, h, w)) => format!(
+            "Shader preparation: {done} of {total} {unit} {action} after {elapsed_s} s (compiled={c}, cached={h}, waiting={w})"
+        ),
+        None => format!("Shader preparation: {done} of {total} {unit} {action} after {elapsed_s} s"),
+    }
+}
+
+fn format_count_line(
+    done: usize,
+    total: usize,
+    workers: usize,
+    graphics: bool,
+    corpus: bool,
+    split: Option<(usize, usize, usize)>,
+) -> String {
+    let base = if corpus {
+        format!("{done} / {total} pipeline recipes confirmed by the driver")
+    } else if total == 0 {
+        "Reading shader records…".into()
+    } else if graphics {
+        format!("{done} / {total} graphics pipelines processed by {workers} worker processes")
+    } else if workers != 0 {
+        format!("{done} / {total} records checked by {workers} worker processes")
+    } else {
+        format!("{done} / {total} records processed")
+    };
+    match split {
+        Some((c, h, w)) if total > 0 => format!("{base}  ·  Compiled {c} · Cached {h} · Waiting {w}"),
+        _ => base,
+    }
+}
+
 pub(super) fn active() -> bool { ACTIVE.load(Ordering::Acquire) }
 
 pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
@@ -87,13 +139,19 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
                 let workers = progress.workers.load(Ordering::Relaxed);
                 let graphics = progress.graphics.load(Ordering::Relaxed);
                 let corpus = progress.corpus.load(Ordering::Acquire);
+                let split = crate::hle::d3d12x::pso_async::shader_prep_trace_enabled()
+                    .then(|| progress.phase_counts());
                 crate::xlog_info!(
-                    "Shader preparation: {} of {} {} {} after {} s",
-                    progress.done.load(Ordering::Relaxed),
-                    progress.total.load(Ordering::Relaxed),
-                    if corpus { "pipeline recipes" } else if graphics { "graphics pipelines" } else { "records" },
-                    if corpus { "confirmed by the graphics driver".into() } else if graphics { format!("processed by {workers} workers") } else if workers != 0 { format!("checked for pipelines by {workers} workers") } else { "processed".into() },
-                    began.elapsed().as_secs()
+                    "{}",
+                    format_progress_log(
+                        progress.done.load(Ordering::Relaxed),
+                        progress.total.load(Ordering::Relaxed),
+                        workers,
+                        graphics,
+                        corpus,
+                        began.elapsed().as_secs(),
+                        split,
+                    )
                 );
             }
             if let Some(parent) = &parent {
@@ -239,11 +297,9 @@ unsafe fn paint(hwnd: HWND, s: &mut Screen) {
         let bar = row(62,72);
         fill(dc, bar, 0x4b4038);
         fill(dc, RECT {right: x+(width as i64 * pct as i64/100) as i32, ..bar}, 0xbdb458);
-        let count = if corpus { format!("{done} / {total} pipeline recipes confirmed by the driver") }
-            else if total == 0 { "Reading shader records…".into() }
-            else if graphics { format!("{done} / {total} graphics pipelines processed by {workers} worker processes") }
-            else if workers != 0 { format!("{done} / {total} records checked by {workers} worker processes") }
-            else { format!("{done} / {total} records processed") };
+        let split = crate::hle::d3d12x::pso_async::shader_prep_trace_enabled()
+            .then(|| s.progress.phase_counts());
+        let count = format_count_line(done, total, workers, graphics, corpus, split);
         text(dc, row(87,112), &count, scale(17), 400, 0xe1dcd7, DT_LEFT);
         let elapsed = elapsed_dur.as_secs();
         let eta = s.eta.sample(done, total, (corpus, graphics), elapsed_dur, s.ready);

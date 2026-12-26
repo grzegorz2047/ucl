@@ -2243,3 +2243,37 @@ fn worker_and_os_trim_local_only_wait_budgets_raise_queues_idle_to_45ms_without_
     assert_eq!(oom.total_cap, None);
     assert_eq!(oom.queues_idle, Duration::from_millis(150));
 }
+
+/// Useless full OOM passes keep a bounded share of the time, and one that helps ends the rest.
+#[test]
+fn oom_reclaims_rest_after_passes_that_did_not_help() {
+    use std::time::Duration;
+    let t0 = std::time::Instant::now();
+    let pass = Duration::from_millis(250);
+    let mut r = OomRest::new();
+    let (mut now, mut spent) = (t0, Duration::ZERO);
+    while now - t0 < Duration::from_secs(120) {
+        if r.may_run(now) {
+            now += pass;
+            spent += pass;
+            r.done(now, pass, false);
+        } else {
+            now += Duration::from_millis(5);
+        }
+    }
+    assert!(spent < Duration::from_secs(6), "{spent:?} of 120 s");
+    assert!(r.skipped() > 0);
+
+    // the rest never passes its cap, however long a pass took
+    let mut r = OomRest::new();
+    r.done(t0, Duration::from_secs(60), false);
+    assert!(!r.may_run(t0 + OomRest::MAX - Duration::from_millis(1)));
+    assert!(r.may_run(t0 + OomRest::MAX));
+
+    // memory came back: the next failure runs its pass at once, and rests from the start again
+    r.done(t0 + OomRest::MAX, pass, true);
+    assert!(r.may_run(t0 + OomRest::MAX));
+    r.done(t0, Duration::from_millis(1), false);
+    assert!(!r.may_run(t0 + OomRest::MIN - Duration::from_millis(1)));
+    assert!(r.may_run(t0 + OomRest::MIN));
+}

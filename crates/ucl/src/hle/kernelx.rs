@@ -30,6 +30,7 @@ pub(crate) mod process;
 pub use process::CreateProcessW;
 mod placeholders;
 mod title_pages;
+mod coming_back;
 pub mod memory_changes;
 pub(crate) mod window_use;
 pub mod lazy;
@@ -83,7 +84,8 @@ use page_map::*;
 pub use page_map::{
     MapTitlePhysicalPages, XMemMapPhysicalPages, XMemMapPhysicalPagesScatter,
 };
-pub(crate) use page_map::commit_cpu_copy;
+pub(crate) use page_map::{bring_back, commit_cpu_copy};
+pub(crate) use title_pages::times_given_up;
 #[cfg(test)]
 pub(crate) use page_map::{test_mapped_va_for_page, test_scatter_with_hook, test_take_deferred_sparse_flush_stats};
 

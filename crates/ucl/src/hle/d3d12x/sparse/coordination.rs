@@ -1657,6 +1657,9 @@ pub(in crate::hle::d3d12x) enum PreparationOutcome {
     Ready,
     RetryRequired,
     ExecutedUntracked,
+    /// a tile that the GPU writes a value into has no memory: nothing was done, and the submit may
+    /// begin again once it has (`wait_for_due`), with no lock or guard held in between
+    NoMemory,
 }
 
 impl From<SubmitResult> for PreparationOutcome {

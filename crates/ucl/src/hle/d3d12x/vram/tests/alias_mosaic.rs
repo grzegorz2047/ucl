@@ -85,6 +85,7 @@ fn private_cpu_levels_isolated_from_shared_pages_and_tail_rebind() {
         texels: None,
         recycle: None,
         touch_mask: 0,
+        upload_skipped_while_unmapped: false,
     };
     assert!(target.is_private_cpu_levels());
     let meta = TargetAliasMeta {

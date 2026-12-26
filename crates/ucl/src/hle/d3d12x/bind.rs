@@ -523,6 +523,91 @@ impl RootSlotKinds {
     }
 }
 
+/// Pure parser for `UCL_RECORD_TABLE_TARGETS`: opt-in, default OFF.
+fn parse_record_table_targets(env: Option<&str>) -> bool {
+    matches!(
+        env.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    )
+}
+
+/// Opt-in switch for recording descriptor-table targets into `list_x::target_uses`
+/// (`UCL_RECORD_TABLE_TARGETS=1|on|true` enables it; default OFF).
+fn record_table_targets_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        parse_record_table_targets(std::env::var("UCL_RECORD_TABLE_TARGETS").ok().as_deref())
+    })
+}
+
+static TABLE_TARGET_HITS: AtomicU64 = AtomicU64::new(0);
+static TABLE_TARGET_MISSES: AtomicU64 = AtomicU64::new(0);
+static TABLE_TARGET_SCAN_NS: AtomicU64 = AtomicU64::new(0);
+static TABLE_TARGET_RECORDED: AtomicU64 = AtomicU64::new(0);
+
+/// Cumulative `(hits, misses, scan_ns, recorded)` counters for descriptor-table target recording.
+pub fn table_target_stats_snapshot() -> (u64, u64, u64, u64) {
+    (
+        TABLE_TARGET_HITS.load(Ordering::Relaxed),
+        TABLE_TARGET_MISSES.load(Ordering::Relaxed),
+        TABLE_TARGET_SCAN_NS.load(Ordering::Relaxed),
+        TABLE_TARGET_RECORDED.load(Ordering::Relaxed),
+    )
+}
+
+/// Per-recording cache key for descriptor-table target recording.
+/// Invalidated on Reset, ClearState, and every recording split (never carried in `PreparedSplit`);
+/// avoids re-reading descriptor-heap memory on steady-state draws/dispatches.
+#[derive(Clone, Copy, Default)]
+struct TableTargetCache {
+    valid: bool,
+    layout_ptr: usize,
+    offsets_hash: u64,
+    view_gen: u64,
+}
+
+impl TableTargetCache {
+    #[inline]
+    fn matches(&self, layout_ptr: usize, offsets_hash: u64, view_gen: u64) -> bool {
+        self.valid
+            && self.layout_ptr == layout_ptr
+            && self.offsets_hash == offsets_hash
+            && self.view_gen == view_gen
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.valid = false;
+        self.layout_ptr = 0;
+        self.offsets_hash = 0;
+        self.view_gen = 0;
+    }
+}
+
+#[inline]
+fn table_offsets_key(layout: Option<&Layout>, args: &[u8]) -> (usize, u64) {
+    let Some(layout) = layout else { return (0, 0) };
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mut tables = 0u32;
+    for p in &layout.params {
+        if let Param::Table { at } = *p {
+            let at = at as usize;
+            if let Some(b) = args.get(at..at + 4) {
+                let off = u32::from_le_bytes(b.try_into().unwrap());
+                if off != 0 {
+                    h ^= (at as u64) << 32 | off as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                    tables += 1;
+                }
+            }
+        }
+    }
+    if tables == 0 {
+        return (0, 0);
+    }
+    (layout as *const Layout as usize, h)
+}
+
 #[derive(Default)]
 struct State {
     // Per physical recording. No resource address survives Reset or a recording split.
@@ -576,6 +661,9 @@ struct State {
     /// cached `want_root_views` generation/path marks for compute and graphics root descriptors
     cached_want: Option<CachedWant>,
     cached_want_gfx: GfxWantCache,
+    /// per-recording invalidation cache keys (compute and graphics: layout pointer + table offsets hash + view write gen)
+    table_targets_compute: TableTargetCache,
+    table_targets_gfx: TableTargetCache,
     /// cached active PC root signature pointer and static UMA window VAs (`views[2..6]`) on the
     /// native PC command list, tracked separately for compute and graphics
     pc_root_compute: CachedPcRootState,
@@ -684,6 +772,7 @@ fn native_backing(list: *mut c_void, allocator: usize) -> usize {
 /// pipeline and root signature state reset per D3D12 `CreateCommandList` / `Reset` semantics.
 pub(super) fn reset(list: *mut c_void, allocator: usize, initial_pso: usize) {
     super::tiny_uav_probe::list_reset(list as usize);
+    super::hdr_target_scan::list_reset(list as usize);
     let resolution = super::pso_async::begin_pipeline_resolution(initial_pso);
     install_reset(list, allocator, initial_pso, resolution);
 }
@@ -704,6 +793,8 @@ fn install_reset(
         s.indirect_inputs.clear();
         s.sparse_reads.clear();
         s.recent_table_reads.fill(0);
+        s.table_targets_compute.clear();
+        s.table_targets_gfx.clear();
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -720,6 +811,8 @@ fn install_reset(
         s.layout_table_slots_gfx = None;
         s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
+        s.table_targets_compute.clear();
+        s.table_targets_gfx.clear();
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
         s.heaps = [0; 2];
@@ -1019,6 +1112,8 @@ fn install_clear_state(
         s.layout_table_slots_gfx = None;
         s.slot_kinds_gfx.clear();
         s.args_gfx.clear();
+        s.table_targets_compute.clear();
+        s.table_targets_gfx.clear();
         s.rs_gfx = 0;
         s.pc_gfx_ops.clear();
         s.heaps = [0; 2];
@@ -1134,6 +1229,8 @@ pub(super) fn prepare_split(from: *mut c_void, to: *mut c_void, allocator: usize
         s.indirect_inputs.clear();
         s.sparse_reads.clear();
         s.recent_table_reads.fill(0);
+        s.table_targets_compute.clear();
+        s.table_targets_gfx.clear();
         s.root_uavs = 0;
         s.arena = Default::default();
         s.invalidate_root_caches();
@@ -1233,6 +1330,8 @@ pub(super) fn install_prepared_split(prepared: PreparedSplit) {
         s.heaps = heaps;
         s.quad_sample_mask_inv = quad_sample_mask_inv;
         s.sparse_reads = sparse_reads;
+        s.table_targets_compute.clear();
+        s.table_targets_gfx.clear();
         s.recent_table_reads.fill(0);
         s.invalidate_root_caches();
         std::mem::replace(&mut s.resolution, resolution)
@@ -1581,10 +1680,24 @@ pub(super) fn reads_indirect(this: *mut c_void) -> bool {
     with_if_present(this, |s| s.reads_indirect).unwrap_or(false)
 }
 
-/// Remap superseded targets named by the declared views within the first
-/// 256 slots. Only called when placements::any_superseded() is true.
-unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&Layout>, args: &[u8]) {
+/// Single descriptor-table scan for both `target_uses` recording (on cache miss) and
+/// `placements::TableUses` remapping (when `any_superseded` is true).
+unsafe fn scan_table_targets_and_superseded(
+    this: *mut c_void,
+    u: &crate::gpu::uma::Uma,
+    gfx: bool,
+    layout: Option<&Layout>,
+    args: &[u8],
+    table_cache_miss: Option<u64>,
+    any_superseded: bool,
+) {
+    if table_cache_miss.is_none() && !any_superseded {
+        return;
+    }
     let Some(layout) = layout else { return };
+    let t0 = table_cache_miss.map(|_| std::time::Instant::now());
+    let mut targets: Vec<usize> = Vec::new();
+    let mut uses = super::placements::TableUses::default();
     layout.scan_remap_tables(
         args,
         |offset, table| {
@@ -1595,15 +1708,98 @@ unsafe fn note_superseded_in_tables(u: &crate::gpu::uma::Uma, layout: Option<&La
                 super::title_textures::read_committed_into(addr, table);
             }
         },
-        note_superseded_slots,
+        |table| {
+            visit_superseded_slots(table, |res| {
+                if any_superseded {
+                    uses.note(res);
+                }
+                if table_cache_miss.is_some() {
+                    let c = super::barrier_groups::cached_castable_barrier_info(res).canonical_or(res);
+                    if c != 0 {
+                        targets.push(c);
+                    }
+                }
+            });
+        },
+    );
+    drop(uses);
+    if let Some(view_gen) = table_cache_miss {
+        finish_table_target_scan(this, gfx, layout, args, view_gen, &mut targets, t0.unwrap().elapsed().as_nanos());
+    }
+}
+
+/// Phase-2 diagnostic hook for `UCL_UNBOUND_WRITE_CHECK=1`: record ONLY declared
+/// `D3D12_DESCRIPTOR_RANGE_TYPE_UAV` (`kind == 1`) texture slots with real slot index and PSO.
+unsafe fn note_table_uavs_for_diag(
+    this: *mut c_void,
+    u: &crate::gpu::uma::Uma,
+    layout: Option<&Layout>,
+    args: &[u8],
+    pso: usize,
+) {
+    let Some(layout) = layout else { return };
+    layout.scan_uav_tables(
+        args,
+        |offset, table| {
+            let addr = u.base() + offset;
+            if !(u.in_committed_window(addr, table.len())
+                && crate::hle::dstorage::read_own(addr, table.as_mut_ptr(), table.len()))
+            {
+                super::title_textures::read_committed_into(addr, table);
+            }
+        },
+        |slot_base, table| {
+            for (slot_idx, slot) in table.chunks_exact(32).enumerate() {
+                let index = u32::from_le_bytes(slot[..4].try_into().unwrap());
+                if slot[15] >> 4 < 8 || index == 0 {
+                    continue;
+                }
+                let res = super::console_heap::named_by_index(index);
+                if res != 0 && res != super::console_heap::GONE {
+                    super::unbound_write_check::note_table_uav(
+                        this,
+                        res,
+                        slot_base + slot_idx as u32,
+                        None,
+                        pso,
+                    );
+                }
+            }
+        },
     );
 }
 
-// Keep lookups interleaved with note_use: a real use can republish the snapshot.
-#[inline]
-fn note_superseded_slots(table: &[u8]) {
-    let mut uses = super::placements::TableUses::default();
-    visit_superseded_slots(table, |res| uses.note(res));
+fn finish_table_target_scan(
+    this: *mut c_void,
+    gfx: bool,
+    layout: &Layout,
+    args: &[u8],
+    view_gen: u64,
+    targets: &mut Vec<usize>,
+    elapsed_ns: u128,
+) {
+    let (layout_ptr, offsets_hash) = table_offsets_key(Some(layout), args);
+    if layout_ptr == 0 {
+        return;
+    }
+    if targets.len() > 1 {
+        targets.sort_unstable();
+        targets.dedup();
+    }
+    super::placements::retain_live(targets);
+    if !targets.is_empty() {
+        super::list_x::record_target_uses(this as usize, targets);
+    }
+    with_if_present(this, |s| {
+        let cache = if gfx { &mut s.table_targets_gfx } else { &mut s.table_targets_compute };
+        cache.valid = true;
+        cache.layout_ptr = layout_ptr;
+        cache.offsets_hash = offsets_hash;
+        cache.view_gen = view_gen;
+    });
+    TABLE_TARGET_MISSES.fetch_add(1, Ordering::Relaxed);
+    TABLE_TARGET_RECORDED.fetch_add(targets.len() as u64, Ordering::Relaxed);
+    TABLE_TARGET_SCAN_NS.fetch_add(elapsed_ns.min(u64::MAX as u128) as u64, Ordering::Relaxed);
 }
 
 #[inline]
@@ -1969,11 +2165,13 @@ pub(super) unsafe extern "system" fn set_graphics_root_uav(this: *mut c_void, i:
     note_address(va);
     super::sparse::note_gpu_write_range(va as usize, 1);
     let bytes = va.to_le_bytes();
-    with(this, |s| {
+    let pso = with(this, |s| {
         s.put_arg_bytes_with_kind(true, i, 0, &bytes, Some(RootViewKind::Uav));
         s.pc_gfx_ops.set_uav(i, va);
         record_root_sparse_read(&mut s.sparse_reads, va);
+        s.pso
     });
+    super::unbound_write_check::note_root_uav(this, va, true, pso);
 }
 
 enum TitleRootSkip {
@@ -2010,7 +2208,12 @@ fn resolve_pc_graphics_ops(ops: &mut PcGfxOps, list: usize, rs: usize) -> Result
             }
             continue;
         }
-        let pc_va = super::list_x::pc_va_of(console_va);
+        // (the title's own PC shaders look at no ready mask: a constant buffer is 64 KiB at most, the
+        // end of any other root view is not known)
+        let open = !in_views(console_va)
+            || (super::sparse::open_view_buffer(console_va as usize, if kind == "CBV" { 0x1_0000 } else { 1 })
+                && (kind == "CBV" || super::view_parts::open_ended(console_va as usize)));
+        let pc_va = if open { super::list_x::pc_va_of(console_va) } else { 0 };
         if pc_va == 0 {
             if check_va {
                 va_checks::note(site, Reason::Unbacked, || Detail {
@@ -2090,8 +2293,9 @@ fn same_root_view_tile_span(a: u64, b: u64) -> bool {
 mod root_view_demand;
 use root_view_demand::*;
 pub(super) use root_view_demand::{
-    check_root_views, in_span, root_uav_telemetry_snapshot, view_span,
-    want_root_views_with_kinds, want_view,
+    check_root_views, in_span, in_views, resolve_root_uav_extent, root_uav_extent,
+    root_uav_telemetry_snapshot, view_span, want_root_views_with_kinds, want_view,
+    RootUavExtent, RootUavExtentSource, ROOT_UAV_MAX_EXTENT_BYTES, ROOT_VIEW_BYTES,
 };
 #[cfg(test)]
 pub(super) use indirect_executes::classify_slicer_console_va;
@@ -2145,6 +2349,7 @@ mod indirect_executes;
 use indirect_executes::*;
 pub(super) use indirect_executes::{
     buf_ref_of, classify_indirect_address, execute_indirect, execute_indirect_retained,
+    left_out_for_parts,
     note_dispatch_chain_indirect, note_pc_execute_indirect,
 };
 pub(crate) use indirect_executes::log_slicer_va_summary;
@@ -2315,6 +2520,9 @@ pub(super) unsafe extern "system" fn draw_instanced(this: *mut c_void, vertices:
                 let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
                 super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, pso, layout.as_ref(), &args, view_heap);
             }
+            if super::hdr_target_scan::recording() {
+                super::hdr_target_scan::after_graphics_draw(this, list, bound_pso, pso);
+            }
         }
     }
 }
@@ -2384,6 +2592,9 @@ unsafe fn emit_prepared_indexed_draw_resolved(
     if super::tiny_uav_probe::follow_recording() {
         let (layout, args, view_heap) = with(this, |s| (s.layout_gfx.clone(), s.args_gfx.clone(), s.heaps[0]));
         super::tiny_uav_probe::after_graphics_draw(this, list, bound_pso, bound_pso, layout.as_ref(), &args, view_heap);
+    }
+    if super::hdr_target_scan::recording() {
+        super::hdr_target_scan::after_graphics_draw(this, list, bound_pso, resolved_pso);
     }
 }
 
@@ -2798,7 +3009,7 @@ fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
     let _detail = crate::stall::detail_span(crate::stall::StallKind::DetailBind);
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::BindState);
     note_address(va);
-    with(this, |s| {
+    let pso = with(this, |s| {
         let kind = if uav {
             Some(RootViewKind::Uav)
         } else if s.effective_root_kind(false, i) == RootViewKind::Uav {
@@ -2811,7 +3022,11 @@ fn put_compute_view(this: *mut c_void, i: u32, va: u64, uav: bool) {
         if let Some(bit) = 1u64.checked_shl(i) {
             s.root_uavs = (s.root_uavs & !bit) | if uav && va != 0 { bit } else { 0 };
         }
+        s.pso
     });
+    if uav {
+        super::unbound_write_check::note_root_uav(this, va, false, pso);
+    }
 }
 
 /// #45 SetComputeRootUnorderedAccessView (PC #41): the 64-bit GPU address
@@ -3021,5 +3236,92 @@ mod hotpath_tests {
         assert_eq!(s.cached_cs_pso, (0, 0, 0, None));
         assert_eq!(s.pc_bound_pso, 0);
         assert_eq!(s.pc_bound_derived_for_base, 0);
+    }
+
+    #[test]
+    fn split_clears_table_cache_so_continuation_draw_records_targets() {
+        let _guard = super::super::vram::VRAM_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let from = 0xDEAD_2001usize;
+        let to = 0xDEAD_2002usize;
+        let tracked = 0xDEAD_3001usize;
+        let sampled = 0xDEAD_3002usize;
+        unsafe {
+            super::super::list_x::on_create(from as *mut c_void, 0, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+            super::super::list_x::on_create(to as *mut c_void, 0, 0, D3D12_COMMAND_LIST_TYPE_DIRECT);
+        }
+        let layout = Arc::new(Layout {
+            params: vec![super::super::console_list::Param::Table { at: 0 }],
+            size: 4,
+            ..Default::default()
+        });
+        let args = 0x1000u32.to_le_bytes().to_vec();
+        let (lp, hh) = table_offsets_key(Some(&layout), &args);
+        let gen0 = super::super::console_heap::view_write_gen();
+        with(from as *mut c_void, |s| {
+            s.layout = Some(Arc::clone(&layout));
+            s.args = args.clone();
+            s.table_targets_compute = TableTargetCache {
+                valid: true,
+                layout_ptr: lp,
+                offsets_hash: hh,
+                view_gen: gen0,
+            };
+            s.table_targets_gfx = s.table_targets_compute;
+        });
+
+        // Real split MUST invalidate both table target caches on continuation segment `to`.
+        let prepared = prepare_split(from as *mut c_void, to as *mut c_void, 0);
+        install_prepared_split(prepared);
+        let (comp_valid, gfx_valid) = with(to as *mut c_void, |s| {
+            (
+                s.table_targets_compute.matches(lp, hh, gen0),
+                s.table_targets_gfx.matches(lp, hh, gen0),
+            )
+        });
+        assert!(!comp_valid, "compute table cache must be cleared on split");
+        assert!(!gfx_valid, "gfx table cache must be cleared on split");
+
+        // Place `tracked` in `placements::REGISTRY` so `retain_live` keeps it and drops `sampled`.
+        let prev_tracked = super::super::placements::register_for_test(tracked, 0x9200_0000);
+        let mut raw = vec![sampled, tracked, tracked];
+        finish_table_target_scan(to as *mut c_void, false, &layout, &args, gen0, &mut raw, 100);
+        let mut collected = Vec::new();
+        super::super::list_x::collect_target_uses_into(to, &mut collected);
+        assert_eq!(collected, vec![tracked], "continuation draw must record tracked target only");
+        assert!(with(to as *mut c_void, |s| s.table_targets_compute.matches(lp, hh, gen0)));
+
+        // Benchmark real key hashing + view_write_gen + cache lookup + miss recording.
+        let t0 = std::time::Instant::now();
+        let mut hits = 0u64;
+        for i in 0..6000usize {
+            let (k_lp, k_hh) = table_offsets_key(Some(&layout), &args);
+            let vg = super::super::console_heap::view_write_gen();
+            let hit = with(to as *mut c_void, |s| s.table_targets_compute.matches(k_lp, k_hh, vg));
+            if hit && i % 2 == 0 {
+                hits += 1;
+            }
+        }
+        let hit_ns = t0.elapsed().as_nanos();
+        println!("table_target_cache real hit bench (6000 lookups): hits={hits}, elapsed={hit_ns}ns ({:.1}ns/op)", hit_ns as f64 / 6000.0);
+
+        super::super::placements::unregister_for_test(tracked, prev_tracked);
+        super::super::list_x::on_release(from);
+        super::super::list_x::on_release(to);
+    }
+
+    #[test]
+    fn parse_record_table_targets_defaults_off_and_accepts_truthy_values() {
+        assert!(!parse_record_table_targets(None));
+        assert!(!parse_record_table_targets(Some("")));
+        assert!(!parse_record_table_targets(Some("0")));
+        assert!(!parse_record_table_targets(Some("off")));
+        assert!(!parse_record_table_targets(Some("false")));
+        assert!(!parse_record_table_targets(Some("no")));
+        assert!(parse_record_table_targets(Some("1")));
+        assert!(parse_record_table_targets(Some("on")));
+        assert!(parse_record_table_targets(Some("true")));
+        assert!(parse_record_table_targets(Some(" TRUE ")));
     }
 }

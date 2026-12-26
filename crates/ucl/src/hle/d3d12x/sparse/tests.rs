@@ -37,6 +37,8 @@ mod page_view_walk;
 #[cfg(feature = "t-d3d12x-sparse")]
 mod page_view_writes;
 #[cfg(feature = "t-d3d12x-sparse")]
+mod view_parts;
+#[cfg(feature = "t-d3d12x-sparse")]
 mod pool_compaction;
 #[cfg(feature = "t-d3d12x-sparse")]
 mod quarantine;
@@ -181,7 +183,7 @@ fn runs_of(s: &State) -> BTreeMap<usize, usize> {
 }
 
 /// A device of the test's own (a software one without a GPU).
-unsafe fn test_device() -> ID3D12Device {
+pub(super) unsafe fn test_device() -> ID3D12Device {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
     use windows::Win32::Graphics::Dxgi::*;
     let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
@@ -496,7 +498,7 @@ impl IsolatedAsyncState {
         let mut job = take_or_alloc_rb_job(&self.dev, &self.rb, len, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("readback job");
         std::ptr::write_bytes(job.ptr, byte, len);
         job.copies.clear();
-        job.copies.push((self.base, 0, len, self.gen));
+        job.copies.push((self.base, 0, len, self.gen, true));
         job.rb_v = rb_v;
         job.done_v = done_v;
         job.fences = Some((title_f, done_f));
@@ -577,6 +579,13 @@ unsafe fn write_global_res_u32(s: &mut State, res: &ID3D12Resource, offset: u64,
     s.queue.ExecuteCommandLists(&[Some(list.cast().expect("list"))]);
     s.signal();
     s.wait_for(s.value);
+}
+
+thread_local! {
+    /// `no_source` finds no address space.
+    pub(super) static NO_SOURCE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// `NO_TILES` until then.
+    pub(super) static NO_TILES_UNTIL: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
 struct NoTilesGuard;
@@ -738,14 +747,14 @@ impl Views {
             .map(&[req], &mut offs)
             .expect("fake map call");
         assert_eq!(offs.len(), 1);
-        assert!(offs[0] > 0, "expected view offset > 0, got {}", offs[0]);
+        assert!(offs[0].made(), "expected a view, got {:?}", offs[0]);
         let cur_epoch = self.s.mirror_link_epoch.get(&w).copied().unwrap_or(0);
         let pv = self.s.page_views.as_mut().unwrap();
         pv.again.remove(&w);
         pv.emptied.remove(&w);
-        pv.live.insert(w, View { c, at, offset: offs[0], epoch: cur_epoch });
+        pv.live.insert(w, View { c, at, shown: offs[0], refusals: 0, epoch: cur_epoch });
         self.s.views_are_apart();
-        (at, offs[0])
+        (at, offs[0].offset)
     }
 
     /// Copy `bytes` into `self.buf` at `off` on `queue` and wait for completion.

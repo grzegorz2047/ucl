@@ -4,26 +4,26 @@ use super::*;
 
 #[test]
 fn decision_function_covers_all_switches() {
-    assert!(should_enable_page_views(true, true, Some(1), true, false, false));
+    assert!(should_enable_page_views(true, true, Some(2), true, false, false));
     // Off via env switch.
-    assert!(!should_enable_page_views(false, true, Some(1), true, false, false));
+    assert!(!should_enable_page_views(false, true, Some(2), true, false, false));
     // Not running under Wine.
-    assert!(!should_enable_page_views(true, false, Some(1), true, false, false));
+    assert!(!should_enable_page_views(true, false, Some(2), true, false, false));
     // Missing or wrong Wine QUERY ABI version.
     assert!(!should_enable_page_views(true, true, None, true, false, false));
     assert!(!should_enable_page_views(true, true, Some(0), true, false, false));
-    assert!(!should_enable_page_views(true, true, Some(2), true, false, false));
+    assert!(!should_enable_page_views(true, true, Some(1), true, false, false));
     // Synchronous readback fallback (no `rbq`).
-    assert!(!should_enable_page_views(true, true, Some(1), false, false, false));
+    assert!(!should_enable_page_views(true, true, Some(2), false, false, false));
     // Incompatible diagnostic switches.
-    assert!(!should_enable_page_views(true, true, Some(1), true, true, false));
-    assert!(!should_enable_page_views(true, true, Some(1), true, false, true));
+    assert!(!should_enable_page_views(true, true, Some(2), true, true, false));
+    assert!(!should_enable_page_views(true, true, Some(2), true, false, true));
 }
 
 #[test]
 fn wine_maker_empty_batches_and_read_are_safe_on_host() {
     let mut maker = WineViewMaker::new();
-    let mut offsets = vec![123];
+    let mut offsets = vec![ViewRef { offset: 123, id: 1 }];
     assert_eq!(maker.map(&[], &mut offsets), Ok(()));
     assert!(offsets.is_empty());
 
@@ -66,14 +66,14 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
         )
         .unwrap();
     assert_eq!(offs.len(), 2);
-    assert!(offs[0] > 0 && offs[0] == offs[1]);
-    let off = offs[0];
-    assert_eq!(ctrl.count_of(off), 2);
+    let (off, second) = (offs[0], offs[1]);
+    assert!(off.made() && off.offset == second.offset && off.id != second.id);
+    assert_eq!(ctrl.count_of(off.offset), 2);
     assert_eq!(ctrl.map_calls(), 1);
     assert_eq!(ctrl.map_requests_total(), 2);
     assert_eq!(
         maker.query().unwrap(),
-        ViewInfo { version: 1, made: 8, dropped: 0, held_bytes: VIEW_TILE as u64, orphaned_bytes: 0 }
+        ViewInfo { version: 2, made: 8, held_bytes: VIEW_TILE as u64, ..Default::default() }
     );
 
     // Default `read` returns the CPU page's bytes; overrides take precedence.
@@ -90,17 +90,17 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
 
     // DROP with `guard_at = at1` while `at1` is still mapped -> refused, count stays 2.
     let n_ref = maker
-        .drop_views(&[DropReq { guard_at: at1, offset: off, bytes: VIEW_TILE }], &mut refused)
+        .drop_views(&[DropReq { guard_at: at1, view: off, bytes: VIEW_TILE }], &mut refused)
         .unwrap();
-    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off)), (1, &[true][..], 2));
+    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off.offset)), (1, &[true][..], 2));
 
     // After `at1` unmaps, DROP with `guard_at = at1` succeeds (count 2 -> 1).
     ctrl.note_unmapped(at1);
     assert!(!maker.read(at1, &mut buf));
     let n_ref = maker
-        .drop_views(&[DropReq { guard_at: at1, offset: off, bytes: VIEW_TILE }], &mut refused)
+        .drop_views(&[DropReq { guard_at: at1, view: off, bytes: VIEW_TILE }], &mut refused)
         .unwrap();
-    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off)), (0, &[false][..], 1));
+    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off.offset)), (0, &[false][..], 1));
 
     // Simulate CPU decommit while 1 view is still live -> offset becomes orphaned (`held_bytes`
     // and `orphaned_bytes` report 64 KiB in bytes, counting the page once).
@@ -108,11 +108,12 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
     assert_eq!(
         maker.query().unwrap(),
         ViewInfo {
-            version: 1,
+            version: 2,
             made: 8,
             dropped: 4,
             held_bytes: VIEW_TILE as u64,
             orphaned_bytes: VIEW_TILE as u64,
+            lost: 0,
         }
     );
 
@@ -121,16 +122,16 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
         .map(&[MapReq { cpu, at: at1, bytes: VIEW_TILE }], &mut offs)
         .unwrap();
     let off2 = offs[0];
-    assert!(off2 >= 0 && off2 != off);
-    assert_eq!(ctrl.count_of(off2), 1);
+    assert!(off2.made() && off2.offset != off.offset && off2.id != off.id);
+    assert_eq!(ctrl.count_of(off2.offset), 1);
 
-    // Unmap `at2` before dropping the last view of `off` with `guard_at = 0` -> drops `off` to
-    // 0 and clears `orphaned_bytes`.
+    // Unmap `at2` before dropping the last view of that memory -> its count is 0 and
+    // `orphaned_bytes` is clear.
     ctrl.note_unmapped(at2);
     let n_ref = maker
-        .drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut refused)
+        .drop_views(&[DropReq { guard_at: at2, view: second, bytes: VIEW_TILE }], &mut refused)
         .unwrap();
-    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off)), (0, &[false][..], 0));
+    assert_eq!((n_ref, refused.as_slice(), ctrl.count_of(off.offset)), (0, &[false][..], 0));
     assert_eq!(maker.query().unwrap().orphaned_bytes, 0);
 
     // "Each page counted once": map a second page at two tiles, decommit while BOTH views are
@@ -148,15 +149,15 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
             &mut offs,
         )
         .unwrap();
-    let off_pair = offs[0];
-    assert_eq!(offs[0], offs[1]);
+    let (off_pair, other) = (offs[0], offs[1]);
+    assert_eq!(off_pair.offset, other.offset);
     ctrl.decommit_cpu(cpu2);
     let info_both = maker.query().unwrap();
     assert_eq!(info_both.held_bytes, (2 * VIEW_TILE) as u64);
     assert_eq!(info_both.orphaned_bytes, VIEW_TILE as u64);
     ctrl.note_unmapped(at3);
     assert_eq!(
-        maker.drop_views(&[DropReq { guard_at: at3, offset: off_pair, bytes: VIEW_TILE }], &mut refused),
+        maker.drop_views(&[DropReq { guard_at: at3, view: off_pair, bytes: VIEW_TILE }], &mut refused),
         Ok(0)
     );
     let info_one = maker.query().unwrap();
@@ -164,44 +165,52 @@ fn fake_counts_views_guards_drops_orphans_and_caps_at_127() {
     assert_eq!(info_one.orphaned_bytes, VIEW_TILE as u64);
     ctrl.note_unmapped(at4);
     assert_eq!(
-        maker.drop_views(&[DropReq { guard_at: at4, offset: off_pair, bytes: VIEW_TILE }], &mut refused),
+        maker.drop_views(&[DropReq { guard_at: at4, view: other, bytes: VIEW_TILE }], &mut refused),
         Ok(0)
     );
     let info_done = maker.query().unwrap();
     assert_eq!(info_done.held_bytes, VIEW_TILE as u64);
     assert_eq!(info_done.orphaned_bytes, 0);
 
-    // Dropping an already-zero offset is refused cleanly (not a panic).
+    // A view that is dropped already is refused cleanly (not a panic).
     let n_ref = maker
-        .drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut refused)
+        .drop_views(&[DropReq { guard_at: at2, view: second, bytes: VIEW_TILE }], &mut refused)
         .unwrap();
     assert_eq!((n_ref, refused.as_slice()), (1, &[true][..]));
 
     // Refusal cap at `MAX_VIEWS_PER_PAGE` (127): `off2` already has 1 view, so 126 more
-    // succeed and the 128th returns `-1`.
+    // succeed and the 128th is refused.
     let batch: Vec<MapReq> = (0..MAX_VIEWS_PER_PAGE)
         .map(|i| MapReq { cpu, at: 0x2_0000_0000u64 + ((i + 1) * VIEW_TILE) as u64, bytes: VIEW_TILE })
         .collect();
     maker.map(&batch, &mut offs).unwrap();
-    assert_eq!(offs.iter().filter(|&&o| o == off2).count(), MAX_VIEWS_PER_PAGE - 1);
-    assert_eq!(offs[MAX_VIEWS_PER_PAGE - 1], -1);
-    assert_eq!(ctrl.count_of(off2), MAX_VIEWS_PER_PAGE);
+    assert_eq!(offs.iter().filter(|o| o.offset == off2.offset).count(), MAX_VIEWS_PER_PAGE - 1);
+    assert_eq!(offs[MAX_VIEWS_PER_PAGE - 1], ViewRef::REFUSED);
+    assert_eq!(ctrl.count_of(off2.offset), MAX_VIEWS_PER_PAGE);
 }
 
 #[test]
-#[should_panic(expected = "neither 0 nor an address")]
-fn fake_panics_on_bogus_guard_address() {
-    let page = vec![0u8; VIEW_TILE];
-    let (mut maker, _) = FakeViewMaker::new();
-    let mut offs = Vec::new();
-    let mut refused = Vec::new();
+fn fake_refuses_a_shown_tile_another_address_and_a_used_id() {
+    let page = vec![0x33u8; VIEW_TILE];
+    let at = 0x1_0000_0000u64;
+    let (mut maker, ctrl) = FakeViewMaker::new();
+    let (mut offs, mut refused) = (Vec::new(), Vec::new());
     maker
-        .map(&[MapReq { cpu: page.as_ptr() as usize, at: 0x1_0000_0000, bytes: VIEW_TILE }], &mut offs)
+        .map(&[MapReq { cpu: page.as_ptr() as usize, at, bytes: VIEW_TILE }], &mut offs)
         .unwrap();
-    let _ = maker.drop_views(
-        &[DropReq { guard_at: 0x9_9999_0000, offset: offs[0], bytes: VIEW_TILE }],
-        &mut refused,
-    );
+    let view = offs[0];
+    let mut drop_at = |guard_at, view| maker.drop_views(&[DropReq { guard_at, view, bytes: VIEW_TILE }], &mut refused);
+
+    assert_eq!(drop_at(at, view), Ok(1), "still shown");
+    ctrl.note_unmapped(at);
+    assert_eq!(drop_at(0, view), Ok(1), "no address");
+    assert_eq!(drop_at(0x9_9999_0000, view), Ok(1), "another address");
+    assert_eq!(drop_at(at, ViewRef { id: view.id + 1, ..view }), Ok(1), "unknown id");
+    assert_eq!(ctrl.count_of(view.offset), 1);
+    // A refused view keeps its id, and is dropped once.
+    assert_eq!(drop_at(at, view), Ok(0));
+    assert_eq!(drop_at(at, view), Ok(1), "used id");
+    assert_eq!(ctrl.count_of(view.offset), 0);
 }
 
 #[test]
@@ -239,14 +248,14 @@ fn fake_panics_on_unfinished_unmap_or_premature_drop_fence() {
         let mut offs = Vec::new();
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let off = offs[0];
-        assert!(off > 0);
+        assert!(off.made());
 
         // 2) DROP before the drop fence reaches 2 must panic.
         ctrl.note_unmapped(at);
-        ctrl.note_drop_fence(off, gate.clone(), 2);
+        ctrl.note_drop_fence(off.offset, gate.clone(), 2);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut refused = Vec::new();
-            let _ = maker.drop_views(&[DropReq { guard_at: at, offset: off, bytes: VIEW_TILE }], &mut refused);
+            let _ = maker.drop_views(&[DropReq { guard_at: at, view: off, bytes: VIEW_TILE }], &mut refused);
         }));
         assert!(res.is_err(), "expected panic on premature DROP before fence");
 
@@ -255,24 +264,24 @@ fn fake_panics_on_unfinished_unmap_or_premature_drop_fence() {
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let off2 = offs[0];
         ctrl.note_unmapped(at);
-        ctrl.note_drop_fence(off2, gate.clone(), 2);
+        ctrl.note_drop_fence(off2.offset, gate.clone(), 2);
         gate.Signal(2).expect("signal 2");
         let mut refused = Vec::new();
         assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: at, offset: off2, bytes: VIEW_TILE }], &mut refused),
+            maker.drop_views(&[DropReq { guard_at: at, view: off2, bytes: VIEW_TILE }], &mut refused),
             Ok(0)
         );
-        assert_eq!(ctrl.count_of(off2), 0);
+        assert_eq!(ctrl.count_of(off2.offset), 0);
 
         // 3) Device-lost sentinel (`u64::MAX`) never counts as reached -> DROP panics.
         let (mut maker, ctrl) = FakeViewMaker::new();
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let off3 = offs[0];
         ctrl.note_unmapped(at);
-        ctrl.note_drop_fence(off3, gate.clone(), u64::MAX);
+        ctrl.note_drop_fence(off3.offset, gate.clone(), u64::MAX);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut refused = Vec::new();
-            let _ = maker.drop_views(&[DropReq { guard_at: at, offset: off3, bytes: VIEW_TILE }], &mut refused);
+            let _ = maker.drop_views(&[DropReq { guard_at: at, view: off3, bytes: VIEW_TILE }], &mut refused);
         }));
         assert!(res.is_err(), "expected panic on DROP with u64::MAX fence");
     }
@@ -338,7 +347,7 @@ fn fake_gpu_backed_map_shows_cpu_bytes_on_reserved_buffer() {
             )
             .unwrap();
         let off = offs[0];
-        assert!(off > 0);
+        assert!(off.made());
 
         // Copy tile 1 of the reserved buffer to a readback buffer on a separate queue and check GPU bytes.
         let rb_queue: ID3D12CommandQueue = dev
@@ -411,57 +420,37 @@ fn fake_gpu_backed_map_shows_cpu_bytes_on_reserved_buffer() {
 
         let mut refused = Vec::new();
         assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: tile1_at, offset: off, bytes: VIEW_TILE }], &mut refused),
+            maker.drop_views(&[DropReq { guard_at: tile1_at, view: off, bytes: VIEW_TILE }], &mut refused),
             Ok(0)
         );
-        assert_eq!(ctrl.count_of(off), 0);
+        assert_eq!(ctrl.count_of(off.offset), 0);
         assert_eq!(ctrl.info().held_bytes, 0);
     }
 }
 
 #[test]
-#[should_panic(expected = "still mapped at")]
-fn fake_panics_on_guard_zero_drop_of_last_mapped_view() {
-    let page = vec![0x33u8; VIEW_TILE];
-    let (mut maker, _) = FakeViewMaker::new();
-    let mut offs = Vec::new();
-    let mut refused = Vec::new();
-    maker
-        .map(&[MapReq { cpu: page.as_ptr() as usize, at: 0x1_0000_0000, bytes: VIEW_TILE }], &mut offs)
-        .unwrap();
-    let _ = maker.drop_views(&[DropReq { guard_at: 0, offset: offs[0], bytes: VIEW_TILE }], &mut refused);
-}
-
-#[test]
-fn fake_accepts_guard_zero_under_younger_view() {
+fn fake_drops_an_older_view_under_a_younger_one_of_the_same_page() {
     let page = vec![0x44u8; VIEW_TILE];
     let cpu = page.as_ptr() as usize;
     let at = 0x1_0000_0000u64;
     let (mut maker, ctrl) = FakeViewMaker::new();
-    let mut offs = Vec::new();
-    let mut refused = Vec::new();
+    let (mut offs, mut refused) = (Vec::new(), Vec::new());
 
     maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-    let off = offs[0];
+    let older = offs[0];
     ctrl.note_unmapped(at);
     maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-    assert_eq!(offs[0], off);
-    assert_eq!(ctrl.count_of(off), 2);
+    let younger = offs[0];
+    assert_eq!((younger.offset, ctrl.count_of(older.offset)), (older.offset, 2));
 
-    // Older record dropped with guard 0 while younger record stays mapped at `at`.
-    assert_eq!(
-        maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut refused),
-        Ok(0)
-    );
-    assert_eq!((refused.as_slice(), ctrl.count_of(off)), (&[false][..], 1));
-
-    // Once the younger view unmaps, dropping it with guard `at` brings count to 0.
+    // The tile shows the page for the younger view: the older one can go, then nothing covers it.
+    let mut drop = |view| maker.drop_views(&[DropReq { guard_at: at, view, bytes: VIEW_TILE }], &mut refused);
+    assert_eq!(drop(older), Ok(0));
+    assert_eq!(drop(younger), Ok(1));
+    assert_eq!(ctrl.count_of(older.offset), 1);
     ctrl.note_unmapped(at);
-    assert_eq!(
-        maker.drop_views(&[DropReq { guard_at: at, offset: off, bytes: VIEW_TILE }], &mut refused),
-        Ok(0)
-    );
-    assert_eq!(ctrl.count_of(off), 0);
+    assert_eq!(drop(younger), Ok(0));
+    assert_eq!(ctrl.count_of(older.offset), 0);
 }
 
 #[test]
@@ -482,73 +471,54 @@ fn fake_drops_older_record_while_younger_one_waits() {
         let cpu = page.as_ptr() as usize;
         let at = 0x4_0000_0000u64;
 
-        // Part 1 + Part 2: batch 1 drops at gate=1 while batch 2 waits on gate=2; a second
-        // drop before gate=2 panics.
+        // Part 1: two views of the page at the tile, the younger one's unmap still queued: neither
+        // can be dropped before it has finished, then both can.
         let gate1: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate1");
-        let (mut maker, ctrl) = FakeViewMaker::new();
         let mut offs = Vec::new();
         let mut refused = Vec::new();
-        maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-        let off = offs[0];
-        ctrl.note_unmapped(at);
-        ctrl.note_drop_fences(off, vec![(gate1.clone(), 1)]);
-        maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-        assert_eq!(offs[0], off);
-        assert_eq!(ctrl.count_of(off), 2);
-        ctrl.note_unmap_queued(at, gate1.clone(), 2);
-        ctrl.note_drop_fences(off, vec![(gate1.clone(), 2)]);
+        for ask_early in [Some(0), Some(1), None] {
+            let (mut maker, ctrl) = FakeViewMaker::new();
+            maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
+            let older = offs[0];
+            ctrl.note_unmapped(at);
+            maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
+            let views = [older, offs[0]];
+            ctrl.note_unmap_queued(at, gate1.clone(), 1);
+            ctrl.note_drop_fences(older.offset, vec![(gate1.clone(), 1)]);
+            if let Some(i) = ask_early {
+                let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut ref2 = Vec::new();
+                    let _ = maker.drop_views(&[DropReq { guard_at: at, view: views[i], bytes: VIEW_TILE }], &mut ref2);
+                }));
+                assert!(early.is_err(), "expected panic on DROP of view {i} while an unmap is queued");
+                continue;
+            }
+            gate1.Signal(1).expect("signal 1");
+            for view in views {
+                assert_eq!(
+                    maker.drop_views(&[DropReq { guard_at: at, view, bytes: VIEW_TILE }], &mut refused),
+                    Ok(0)
+                );
+            }
+            assert_eq!(ctrl.count_of(older.offset), 0);
+        }
 
-        gate1.Signal(1).expect("signal 1");
-        assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut refused),
-            Ok(0)
-        );
-        assert_eq!(ctrl.count_of(off), 1);
-
-        let early = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut ref2 = Vec::new();
-            let _ = maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut ref2);
-        }));
-        assert!(early.is_err(), "expected panic on premature drop of younger batch 2");
-
-        // Part 3: after gate reaches 2, batch 2 drops cleanly with guard `at`.
-        let gate2: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate2");
-        let (mut maker, ctrl) = FakeViewMaker::new();
-        maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-        let off = offs[0];
-        ctrl.note_unmapped(at);
-        ctrl.note_drop_fences(off, vec![(gate2.clone(), 1)]);
-        maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-        ctrl.note_unmap_queued(at, gate2.clone(), 2);
-        ctrl.note_drop_fences(off, vec![(gate2.clone(), 2)]);
-        gate2.Signal(1).expect("signal 1");
-        assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut refused),
-            Ok(0)
-        );
-        gate2.Signal(2).expect("signal 2");
-        assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: at, offset: off, bytes: VIEW_TILE }], &mut refused),
-            Ok(0)
-        );
-        assert_eq!(ctrl.count_of(off), 0);
-
-        // Part 4: younger view still live at `at`, older view waiting on gate=1 (at 0) ->
-        // DROP with guard 0 panics (live + open == 2, rem == 1).
+        // Part 2: younger view still live at `at`, older view waiting on gate=1 (at 0) ->
+        // DROP of the older one panics (live + open == 2, rem == 1).
         let gate3: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate3");
         let (mut maker, ctrl) = FakeViewMaker::new();
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let off = offs[0];
         ctrl.note_unmapped(at);
-        ctrl.note_drop_fences(off, vec![(gate3.clone(), 1)]);
+        ctrl.note_drop_fences(off.offset, vec![(gate3.clone(), 1)]);
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let early_live = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ref3 = Vec::new();
-            let _ = maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut ref3);
+            let _ = maker.drop_views(&[DropReq { guard_at: at, view: off, bytes: VIEW_TILE }], &mut ref3);
         }));
         assert!(early_live.is_err(), "expected panic when younger view is still live and older fence is unreached");
 
-        // Part 5: unmap queued without drop fences still blocks guard-0 DROP until fence completes.
+        // Part 3: unmap queued without drop fences still blocks DROP until fence completes.
         let gate4: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("gate4");
         let (mut maker, ctrl) = FakeViewMaker::new();
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
@@ -556,30 +526,30 @@ fn fake_drops_older_record_while_younger_one_waits() {
         ctrl.note_unmap_queued(at, gate4.clone(), 1);
         let early_unmap = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut ref4 = Vec::new();
-            let _ = maker.drop_views(&[DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE }], &mut ref4);
+            let _ = maker.drop_views(&[DropReq { guard_at: at, view: off, bytes: VIEW_TILE }], &mut ref4);
         }));
-        assert!(early_unmap.is_err(), "expected panic on guard-0 DROP while unmap fence is unreached");
+        assert!(early_unmap.is_err(), "expected panic on DROP while unmap fence is unreached");
 
-        // Part 6: a guard-refused DROP must not consume a reached fence group.
+        // Part 4: a guard-refused DROP must not consume a reached fence group.
         let gate5: ID3D12Fence = dev.CreateFence(1, D3D12_FENCE_FLAG_NONE).expect("gate5");
         let (mut maker, ctrl) = FakeViewMaker::new();
         let at2 = at + VIEW_TILE as u64;
         maker.map(&[MapReq { cpu, at, bytes: VIEW_TILE }], &mut offs).unwrap();
         let off = offs[0];
-        ctrl.note_drop_fences(off, vec![(gate5.clone(), 1)]);
+        ctrl.note_drop_fences(off.offset, vec![(gate5.clone(), 1)]);
         assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: at, offset: off, bytes: VIEW_TILE }], &mut refused),
+            maker.drop_views(&[DropReq { guard_at: at, view: off, bytes: VIEW_TILE }], &mut refused),
             Ok(1)
         );
         maker.map(&[MapReq { cpu, at: at2, bytes: VIEW_TILE }], &mut offs).unwrap();
         ctrl.note_unmapped(at2);
-        ctrl.note_drop_fences(off, vec![(gate5.clone(), 2)]);
+        ctrl.note_drop_fences(off.offset, vec![(gate5.clone(), 2)]);
         ctrl.note_unmapped(at);
         assert_eq!(
-            maker.drop_views(&[DropReq { guard_at: at, offset: off, bytes: VIEW_TILE }], &mut refused),
+            maker.drop_views(&[DropReq { guard_at: at, view: off, bytes: VIEW_TILE }], &mut refused),
             Ok(0)
         );
-        assert_eq!(ctrl.count_of(off), 1);
+        assert_eq!(ctrl.count_of(off.offset), 1);
     }
 }
 
@@ -591,8 +561,9 @@ fn wine_maker_builds_the_calls_wine_expects() {
         count: usize,
         bytes: u32,
         ranges: Vec<(usize, usize)>,
-        entries_in: Vec<(u64, i64)>,
-        write_offsets: Vec<i64>,
+        entries_in: Vec<(u64, i64, u64)>,
+        /// Offset and id written for each entry; `None`: left alone.
+        write: Vec<Option<(i64, u64)>>,
         status: i32,
     }
     thread_local! {
@@ -617,10 +588,10 @@ fn wine_maker_builds_the_calls_wine_expects() {
                 .map(|x| (x.address, x.bytes))
                 .collect();
             let entries = std::slice::from_raw_parts_mut(info as *mut Entry, count);
-            r.entries_in = entries.iter().map(|e| (e.at, e.offset)).collect();
+            r.entries_in = entries.iter().map(|e| (e.at, e.offset, e.id)).collect();
             if r.status == 0 {
-                for (e, &out_off) in entries.iter_mut().zip(&r.write_offsets) {
-                    e.offset = out_off;
+                for (e, out) in entries.iter_mut().zip(&r.write) {
+                    (e.offset, e.id) = out.unwrap_or((e.offset, e.id));
                 }
             }
             r.status
@@ -631,43 +602,60 @@ fn wine_maker_builds_the_calls_wine_expects() {
     let mut offs = Vec::new();
     let mut refused = Vec::new();
 
-    // 1) MAP with two requests: first succeeds with offset 0x40000, second refused (-1).
+    // 1) MAP with two requests: first succeeds with offset 0x40000 and id 7, second refused.
     REC.with(|c| {
         let mut r = c.borrow_mut();
         r.status = 0;
-        r.write_offsets = vec![0x4_0000, -1];
+        r.write = vec![Some((0x4_0000, 7)), None];
     });
     let map_reqs = [
         MapReq { cpu: 0x1000_0000, at: 0x2_0000_0000, bytes: VIEW_TILE },
         MapReq { cpu: 0x1001_0000, at: 0x2_0001_0000, bytes: VIEW_TILE },
     ];
     assert_eq!(maker.map(&map_reqs, &mut offs), Ok(()));
-    assert_eq!(offs, vec![0x4_0000, -1]);
+    let made = ViewRef { offset: 0x4_0000, id: 7 };
+    assert_eq!(offs, vec![made, ViewRef::REFUSED]);
     REC.with(|c| {
         let r = c.borrow();
-        assert_eq!((r.class, r.count, r.bytes), (CLASS_MAP, 2, 32));
+        assert_eq!((r.class, r.count, r.bytes), (CLASS_MAP, 2, 48));
         assert_eq!(r.ranges, vec![(0x1000_0000, VIEW_TILE), (0x1001_0000, VIEW_TILE)]);
-        assert_eq!(r.entries_in, vec![(0x2_0000_0000, -1), (0x2_0001_0000, -1)]);
+        assert_eq!(r.entries_in, vec![(0x2_0000_0000, -1, 0), (0x2_0001_0000, -1, 0)]);
     });
 
-    // 2) DROP with two requests: first accepted (-1 out), second refused (keeps offset).
+    // 1b) MAP that is not to wait: Wine is told so in the offset, and one it was busy with is no refusal.
+    REC.with(|c| c.borrow_mut().write = vec![Some((-2, 0)), Some((-1, 0))]);
+    assert_eq!(maker.map_at_once(&map_reqs, &mut offs), Ok(()));
+    assert_eq!(offs, vec![ViewRef::BUSY, ViewRef::REFUSED]);
+    REC.with(|c| assert_eq!(c.borrow().entries_in, vec![(0x2_0000_0000, -2, 0), (0x2_0001_0000, -2, 0)]));
+
+    // 2) DROP with two requests: first accepted (-1 out), second refused (left alone).
     REC.with(|c| {
         let mut r = c.borrow_mut();
         r.status = 0;
-        r.write_offsets = vec![-1, 0x8_0000];
+        r.write = vec![Some((-1, 7)), None];
     });
     let drop_reqs = [
-        DropReq { guard_at: 0x2_0000_0000, offset: 0x4_0000, bytes: VIEW_TILE },
-        DropReq { guard_at: 0, offset: 0x8_0000, bytes: VIEW_TILE },
+        DropReq { guard_at: 0x2_0000_0000, view: made, bytes: VIEW_TILE },
+        DropReq { guard_at: 0x2_0001_0000, view: ViewRef { offset: 0x8_0000, id: 9 }, bytes: VIEW_TILE },
     ];
     assert_eq!(maker.drop_views(&drop_reqs, &mut refused), Ok(1));
     assert_eq!(refused, vec![false, true]);
     REC.with(|c| {
         let r = c.borrow();
-        assert_eq!((r.class, r.count, r.bytes), (CLASS_DROP, 2, 32));
-        assert_eq!(r.ranges, vec![(0x2_0000_0000, VIEW_TILE), (0, VIEW_TILE)]);
-        assert_eq!(r.entries_in, vec![(0, 0x4_0000), (0, 0x8_0000)]);
+        assert_eq!((r.class, r.count, r.bytes), (CLASS_DROP, 2, 48));
+        assert_eq!(r.ranges, vec![(0x2_0000_0000, VIEW_TILE), (0x2_0001_0000, VIEW_TILE)]);
+        assert_eq!(r.entries_in, vec![(0, 0x4_0000, 7), (0, 0x8_0000, 9)]);
     });
+
+    // 2b) The driver was busy: neither made nor refused for good. An offset without an id is no view.
+    REC.with(|c| {
+        let mut r = c.borrow_mut();
+        r.status = 0;
+        r.write = vec![Some((-2, 0)), Some((0x4_0000, 0))];
+    });
+    assert_eq!(maker.map(&map_reqs, &mut offs), Ok(()));
+    assert_eq!(offs, vec![ViewRef::BUSY, ViewRef::REFUSED]);
+    assert!(!ViewRef::BUSY.made());
 
     // 3) Error NTSTATUS returns Err(status) and leaves output vectors empty.
     let err_status = 0xC000_000Du32 as i32;
@@ -728,26 +716,16 @@ fn fake_records_maps_and_drops_with_guards() {
     assert_eq!(
         ctrl.take_maps(),
         vec![
-            (MapReq { cpu: c1, at, bytes: VIEW_TILE }, off1),
-            (MapReq { cpu: c2, at, bytes: VIEW_TILE }, off2),
+            (MapReq { cpu: c1, at, bytes: VIEW_TILE }, off1.offset),
+            (MapReq { cpu: c2, at, bytes: VIEW_TILE }, off2.offset),
         ]
     );
     assert!(ctrl.take_maps().is_empty());
 
-    let req = DropReq { guard_at: at, offset: off1, bytes: VIEW_TILE };
+    let req = DropReq { guard_at: at, view: off1, bytes: VIEW_TILE };
     assert_eq!(maker.drop_views(&[req], &mut refused), Ok(0));
     assert_eq!(ctrl.take_drops(), vec![(req, false)]);
-    assert_eq!(ctrl.count_of(off2), 1);
-
-    // Fresh fake with guard 0 produces the same counters, distinguishable only via `take_drops`.
-    let (mut maker2, ctrl2) = FakeViewMaker::new();
-    maker2.map(&[MapReq { cpu: c1, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-    let off1b = offs[0];
-    ctrl2.note_unmapped(at);
-    maker2.map(&[MapReq { cpu: c2, at, bytes: VIEW_TILE }], &mut offs).unwrap();
-    let req0 = DropReq { guard_at: 0, offset: off1b, bytes: VIEW_TILE };
-    assert_eq!(maker2.drop_views(&[req0], &mut refused), Ok(0));
-    assert_eq!(ctrl2.take_drops(), vec![(req0, false)]);
+    assert_eq!(ctrl.count_of(off2.offset), 1);
 }
 
 #[test]
@@ -889,7 +867,8 @@ fn fake_gpu_syncs_cpu_and_gpu_writes_and_keeps_second_map_intact() {
         //    old CPU bytes -> both tiles must read C.
         write_tile(0, 0xCC, &mut fv);
         maker.map(&[MapReq { cpu, at: at1, bytes: VIEW_TILE }], &mut offs).unwrap();
-        assert_eq!(offs[0], off);
+        let second = offs[0];
+        assert_eq!(second.offset, off.offset);
         assert!(read_tile(0, &mut fv).iter().all(|&b| b == 0xCC));
         assert!(read_tile(1, &mut fv).iter().all(|&b| b == 0xCC));
 
@@ -904,7 +883,8 @@ fn fake_gpu_syncs_cpu_and_gpu_writes_and_keeps_second_map_intact() {
         cpu_page.fill(0xDD);
         ctrl.cpu_to_gpu();
         maker.map(&[MapReq { cpu, at: at0, bytes: VIEW_TILE }], &mut offs).unwrap();
-        assert_eq!(offs[0], off);
+        let third = offs[0];
+        assert_eq!(third.offset, off.offset);
         assert!(read_tile(0, &mut fv).iter().all(|&b| b == 0xDD));
 
         // 5) Orphan the offset (`decommit_cpu`), write E on CPU, call `gpu_to_cpu()`: CPU page
@@ -919,9 +899,9 @@ fn fake_gpu_syncs_cpu_and_gpu_writes_and_keeps_second_map_intact() {
         assert_eq!(
             maker.drop_views(
                 &[
-                    DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE },
-                    DropReq { guard_at: 0, offset: off, bytes: VIEW_TILE },
-                    DropReq { guard_at: at0, offset: off, bytes: VIEW_TILE },
+                    DropReq { guard_at: at0, view: off, bytes: VIEW_TILE },
+                    DropReq { guard_at: at1, view: second, bytes: VIEW_TILE },
+                    DropReq { guard_at: at0, view: third, bytes: VIEW_TILE },
                 ],
                 &mut refused
             ),
@@ -1009,5 +989,72 @@ fn fake_gpu_wait_idle_times_out_when_queue_is_held() {
                 && msg.contains(&format!("{res_va:#x}")),
             "unexpected timeout panic message: {msg}"
         );
+    }
+}
+
+/// Class `0x5057_0003`: one entry over the buffer's exact range, and the ids Wine asks for with
+/// a view in such a buffer.
+#[test]
+fn wine_parts_abi() {
+    use crate::hle::d3d12x::view_parts::PartMaker;
+    #[derive(Default)]
+    struct Rec {
+        seen: Vec<(usize, usize, u32, i32, u64, u32, u32)>,
+        /// Result and id written; None: left alone.
+        write: Option<(i32, u64)>,
+        status: i32,
+        /// Answer to op 3: status, result, version.
+        version: (i32, i32, u64),
+    }
+    thread_local! {
+        static REC: std::cell::RefCell<Rec> = std::cell::RefCell::new(Rec::default());
+    }
+    unsafe extern "system" fn nt(process: isize, class: u32, count: usize, ranges: *const Range, info: *mut c_void, bytes: u32) -> i32 {
+        assert_eq!((process, class, count, bytes), (THIS_PROCESS, 0x5057_0003, 1, 24));
+        let e = &mut *(info as *mut PartsEntry);
+        if e.op == 3 {
+            let (status, result, version) = REC.with(|c| c.borrow().version);
+            (e.result, e.id) = (result, version);
+            return status;
+        }
+        REC.with(|c| {
+            let mut c = c.borrow_mut();
+            let (r, e) = (*ranges, &mut *(info as *mut PartsEntry));
+            c.seen.push((r.address, r.bytes, e.op, e.result, e.id, e.part, e.reserved));
+            if let Some((result, id)) = c.write {
+                (e.result, e.id) = (result, id);
+            }
+            c.status
+        })
+    }
+    let answer = |write, status| REC.with(|c| (c.borrow_mut().write, c.borrow_mut().status) = (write, status));
+    let seen = || REC.with(|c| std::mem::take(&mut c.borrow_mut().seen));
+    let m = WinePartMaker { call: nt };
+    answer(Some((0, 55)), 0);
+    // a Wine or a driver without it, or another version: all is as with parts off
+    let started = || crate::hle::d3d12x::view_parts::started(Box::new(WinePartMaker { call: nt }));
+    for (version, err) in [((5, i32::MIN, 0), 5), ((0, i32::MIN, 0), i32::MIN), ((0, 0, 0), i32::MIN), ((0, 0, 2), i32::MIN), ((0, -1, 1), -1)] {
+        REC.with(|c| c.borrow_mut().version = version);
+        assert_eq!(m.there(), Err(err));
+        assert!(started().is_none() && seen().is_empty());
+    }
+    REC.with(|c| c.borrow_mut().version = (0, 0, 1));
+    assert_eq!(m.there(), Ok(()));
+    assert!(started().is_some() && seen().is_empty(), "no buffer is asked for yet");
+    assert_eq!(m.id(0x1000, 0x2000), Ok(55));
+    assert_eq!(m.adopt(0x1000, 0x2000, 55), Ok(0));
+    assert_eq!(m.prepare(0x1000, 0x2000, 55, 6), Ok(0));
+    assert_eq!(seen(), [(0x1000, 0x2000, 0, i32::MIN, 0, 0, 0), (0x1000, 0x2000, 1, i32::MIN, 55, 0, 0), (0x1000, 0x2000, 2, i32::MIN, 55, 6, 0)]);
+    answer(Some((-4, 55)), 0);
+    assert_eq!((m.id(1, 1), m.adopt(1, 1, 55), m.prepare(1, 1, 55, 0)), (Err(-4), Ok(-4), Ok(-4)));
+    // no answer is not one that nothing was changed
+    answer(None, 0);
+    assert_eq!((m.id(1, 1), m.adopt(1, 1, 55), m.prepare(1, 1, 55, 0)), (Err(i32::MIN), Err(i32::MIN), Err(i32::MIN)));
+    answer(Some((0, 55)), 5);
+    assert_eq!((m.id(1, 1), m.adopt(1, 1, 55), m.prepare(1, 1, 55, 0)), (Err(5), Err(5), Err(5)));
+    // this Windows does not know the class
+    if !crate::util::under_wine() {
+        assert!(WinePartMaker::new().id(0x1_0000, 0x1_0000).is_err());
+        assert!(crate::hle::d3d12x::view_parts::started(Box::new(WinePartMaker::new())).is_none());
     }
 }

@@ -104,6 +104,9 @@ unsafe fn execute_indirect_snapshot(
     if max == 0 {
         return false;
     }
+    if left_out_for_parts(signature, false) {
+        return false;
+    }
     let stride = signature.record_stride();
     let arguments = indirect_range(args, args_off, u64::from(stride.max(4)));
     let counter = if count_buf == 0 { Some((0, None)) } else { indirect_range(count_buf, count_off, 4) };
@@ -112,6 +115,8 @@ unsafe fn execute_indirect_snapshot(
         return false;
     };
     let count_at = counter_at.map(|(at, _)| at);
+    super::super::sparse::note_buffer_use(this as usize, args);
+    super::super::sparse::note_buffer_use(this as usize, count_buf);
     let max = if let Some((_, n)) = commands_at.filter(|_| stride != 0) {
         let fits = commands_in(n, stride, max);
         if fits < max {
@@ -809,6 +814,19 @@ unsafe fn execute_indirect_snapshot(
                         view_heap,
                     );
                 }
+                if super::super::hdr_target_scan::recording() {
+                    let (layout, args_bytes, view_heap) = with(this, |s| (s.layout.clone(), s.args.clone(), s.heaps[0]));
+                    super::super::hdr_target_scan::after_compute_dispatch(
+                        this,
+                        list,
+                        pso,
+                        "indirect-split",
+                        [max, 0, 0],
+                        layout.as_ref(),
+                        &args_bytes,
+                        view_heap,
+                    );
+                }
                 ei_work(this, dispatches, super::super::targets::RAN);
                 count(DISPATCHES);
                 return true;
@@ -997,6 +1015,22 @@ unsafe fn execute_indirect_snapshot(
                     &args_bytes,
                     view_heap,
                 );
+            }
+            if compute && super::super::hdr_target_scan::recording() {
+                let mode_label = if has_whole { "indirect-whole" } else { "indirect-plain" };
+                let (layout, args_bytes, view_heap) = with(this, |s| (s.layout.clone(), s.args.clone(), s.heaps[0]));
+                super::super::hdr_target_scan::after_compute_dispatch(
+                    this,
+                    list,
+                    pso,
+                    mode_label,
+                    [max, 0, 0],
+                    layout.as_ref(),
+                    &args_bytes,
+                    view_heap,
+                );
+            } else if gfx && super::super::hdr_target_scan::recording() {
+                super::super::hdr_target_scan::after_graphics_draw(this, list, bound_pso, pso);
             }
             true
         }
@@ -1821,13 +1855,41 @@ pub(crate) fn log_slicer_va_summary(force: bool) {
     }
 }
 
+/// The GPU address of the 12 bytes of a dispatch's arguments at `at`. In a GPU view they have to
+/// lie in one window's buffer, all of them open (`in_one_window` makes the window's buffer and
+/// maps its parts, and comes first): the program that reads them has no bounds. None: the whole
+/// program runs on the title's own buffer, a resource of its own (`sparse::place_buffer`).
+pub(super) fn argument_va(at: usize, view: bool, in_one_window: impl Fn(usize, usize) -> bool, va_of: impl Fn(usize) -> Option<u64>) -> Option<u64> {
+    (!view || in_one_window(at, 12)).then(|| va_of(at)).flatten()
+}
+
+/// Whether an ExecuteIndirect is left out because its records may hold GPU addresses
+/// (`IndirectSignatureInfo::allowed`), and says so. `internal`: its commands are UCL's own.
+pub(in crate::hle::d3d12x) fn left_out_for_parts(signature: IndirectSignatureInfo, internal: bool) -> bool {
+    if signature.allowed(super::super::view_parts::global().is_some(), internal) {
+        return false;
+    }
+    count_indirect_skip(signature.dispatches());
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_warn!("view parts: ExecuteIndirect with addresses in its records skipped ({n} so far, argument types {:#x})", signature.arg_types());
+    }
+    true
+}
+
 unsafe fn indirect_address(list: usize, pso: usize, resource: usize, title_offset: u64, pc_offset: u64) -> Option<u64> {
     use super::super::va_checks::{self, Cover, Detail, Reason, Site};
     let diag_on = super::super::real::dispatch_chain::indirect_stats_enabled();
     match super::super::real::console_buffer(resource) {
         Some((base, size)) if title_offset.checked_add(12).is_some_and(|end| end <= size as u64) => {
             let at = base + title_offset as usize;
-            let va = super::super::real::uma_va_of(at);
+            let va = argument_va(
+                at,
+                crate::gpu::uma::get().is_some_and(|u| u.is_view(at)),
+                |p, n| super::super::real::uma_window_buffer_gpu(p, n).is_some(),
+                super::super::real::uma_va_of,
+            );
             if diag_on {
                 note_slicer_va_pair(SlicerVaPairDiag {
                     source: if va.is_some() { SlicerVaSource::ConsoleUma } else { SlicerVaSource::ConsoleUmaNone },

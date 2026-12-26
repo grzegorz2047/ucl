@@ -93,6 +93,7 @@ fn gpu_view_pages_record_the_physical_page_mapped_into_them() {
         // one address a page, view pages 1 to 6
         let mut at = Vec::new();
         assert_eq!(resolve(g + PAGE + 0x10, 5 * PAGE, &mut at), Some([2, 0, 2, 2]));
+        assert_eq!(crate::hle::kernelx::mirrors::unmapped_pages(g + PAGE + 0x10, 5 * PAGE), (2, 6));
         assert_eq!(at, vec![(cv + PAGE) | 1, 0, pool + PAGE, pool + 2 * PAGE, (cv + 5 * PAGE) | 1, 0]);
         assert_eq!(resolve(g + 20 * PAGE, PAGE, &mut at), None, "no page named");
         assert!(at.is_empty());

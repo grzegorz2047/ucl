@@ -754,7 +754,7 @@ fn translate_entry_with(
 fn mem_windows(s: &mut Shader, mem_windows: u32, coherent: bool) -> (Vec<RawUav>, Option<bool>) {
     let heap = mem_windows & crate::gpu::recomp::HEAP_WINDOWS != 0;
     let max = if heap { crate::gpu::uma::MAX_HEAP_WINDOWS as u32 } else { crate::gpu::uma::MAX_WINDOWS as u32 };
-    let n = (mem_windows & !(crate::gpu::recomp::HEAP_WINDOWS | crate::gpu::recomp::HEAP_FLAT)).clamp(1, max);
+    let n = (mem_windows & !crate::gpu::recomp::WINDOW_FLAGS).clamp(1, max);
     if heap && n > 1 {
         let z = s.m.i32c(0);
         return (vec![RawUav { handle: z, binding: None }; n as usize], Some(coherent));
@@ -1353,11 +1353,12 @@ fn translate_on_this_thread(
     } else if let Some(st) = group_runs {
         // a folded dispatch's groups past the console's count leave at once (the whole group:
         // no barrier waits on them), and the lanes past a thread limit (`compute_gate`) unless
-        // the program has a group barrier or `Partner::Present` (`GROUP_SYNC` exchanges)
+        // the program has a group barrier, `Partner::Present` (`GROUP_SYNC` exchanges) or turns
+        // lanes on itself (`turns_lanes_on`: it reads the registers of all of them)
         let gate = lw.block(Some(1));
         lw.edge(prologue, gate);
         lw.s.m.set_block(gate);
-        let leave = !has_s_barrier && lw.partner != Partner::Present;
+        let leave = !has_s_barrier && lw.partner != Partner::Present && !crate::gpu::recomp::lanes_on::turns_lanes_on(&cfg.insts);
         let runs = compute_gate(&mut lw, &st, leave);
         if leave && lw.partner == Partner::Spin {
             spin_exit_guard = Some(runs);
@@ -2368,6 +2369,8 @@ impl Lw {
             cur_img_srsrc_nonuniform: true,
             cur_img_ssamp_nonuniform: true,
             heap_flat: reads_heap_flat(entry, heap_mem.is_some(), o.mem_windows),
+            part_guard: heap_mem.is_some() && o.mem_windows & crate::gpu::recomp::PART_GUARD != 0,
+            part_mask: None,
             res,
             fmt_table: None,
             norm_lo_table: None,
@@ -3793,6 +3796,201 @@ fn gpu_compact_slots_use_the_dispatch_prologues_exec_mask() {
         }
         assert_eq!(&got[..initial.len()], &expected, "DispatchX thread limit {limit}");
     }
+}
+
+#[cfg(test)]
+fn encode_wwm_sum_and_prefix_kernel(wave64: bool) -> Vec<u8> {
+    use crate::gpu::rdna2::encode;
+
+    let mut code = Vec::new();
+    let mut emit = |name: &str, enc: &str, fields: &[(&str, u64)], lit: Option<u32>| {
+        code.extend(encode(name, enc, fields, lit).unwrap());
+    };
+    let dpp8 = |emit: &mut dyn FnMut(&str, &str, &[(&str, u64)], Option<u32>), dst: u64, vsrc: u64, sels: [u64; 8]| {
+        emit(
+            "V_ADD_NC_U32",
+            "VOP2_VOP_DPP8",
+            &[
+                ("VDST", dst),
+                ("SRC0", 0xE9),
+                ("VSRC0", vsrc),
+                ("VSRC1", vsrc),
+                ("LANE_SEL_0", sels[0]),
+                ("LANE_SEL_1", sels[1]),
+                ("LANE_SEL_2", sels[2]),
+                ("LANE_SEL_3", sels[3]),
+                ("LANE_SEL_4", sels[4]),
+                ("LANE_SEL_5", sels[5]),
+                ("LANE_SEL_6", sels[6]),
+                ("LANE_SEL_7", sels[7]),
+            ],
+            None,
+        );
+    };
+    let dpp16 = |emit: &mut dyn FnMut(&str, &str, &[(&str, u64)], Option<u32>), dst: u64, vsrc: u64, ctrl: u64, bc: u64| {
+        emit(
+            "V_ADD_NC_U32",
+            "VOP2_VOP_DPP16",
+            &[
+                ("VDST", dst),
+                ("SRC0", 0xFA),
+                ("VSRC0", vsrc),
+                ("VSRC1", vsrc),
+                ("DPP_CTRL", ctrl),
+                ("ROW_MASK", 0xF),
+                ("BANK_MASK", 0xF),
+                ("BOUND_CTRL", bc),
+            ],
+            None,
+        );
+    };
+    let emit_total = |emit: &mut dyn FnMut(&str, &str, &[(&str, u64)], Option<u32>), dst_sgpr: u64, inactive_src: u64| {
+        let (save, restore) = if wave64 { ("S_OR_SAVEEXEC_B64", "S_MOV_B64") } else { ("S_OR_SAVEEXEC_B32", "S_MOV_B32") };
+        emit(save, "ENC_SOP1", &[("SDST", 12), ("SSRC0", 193)], None);
+        emit("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", inactive_src), ("SRC1", 266), ("SRC2", 12)], None);
+        dpp8(emit, 1, 1, [1, 0, 3, 2, 5, 4, 7, 6]);
+        dpp8(emit, 1, 1, [2, 2, 0, 0, 6, 6, 4, 4]);
+        dpp8(emit, 1, 1, [4, 4, 4, 4, 0, 0, 0, 0]);
+        dpp16(emit, 1, 1, 0x140, 1); // row_mirror
+        emit("V_PERMLANEX16_B32", "ENC_VOP3", &[("VDST", 2), ("SRC0", 257), ("SRC1", 128), ("SRC2", 128)], None);
+        emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 258), ("VSRC1", 1)], None);
+        if wave64 {
+            emit("V_READLANE_B32", "ENC_VOP3", &[("VDST", 14), ("SRC0", 257), ("SRC1", 160)], None); // lane 32
+            emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 1), ("SRC0", 14), ("VSRC1", 1)], None);
+        }
+        emit("V_READLANE_B32", "ENC_VOP3", &[("VDST", dst_sgpr), ("SRC0", 257), ("SRC1", 128)], None); // lane 0
+        emit(restore, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 12)], None);
+    };
+
+    // Active lanes: v10 = (tid & 7) + 1; s26 = active lane count.
+    emit("V_AND_B32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 135), ("VSRC1", 0)], None);
+    emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 10), ("SRC0", 129), ("VSRC1", 10)], None);
+    let bcnt = if wave64 { "S_BCNT1_I32_B64" } else { "S_BCNT1_I32_B32" };
+    emit(bcnt, "ENC_SOP1", &[("SDST", 26), ("SSRC0", 126)], None);
+
+    // Whole-wave total with neutral 0 -> s27.
+    emit_total(&mut emit, 27, 128);
+
+    // Exclusive prefix with neutral 0 -> v4.
+    let (save, restore) = if wave64 { ("S_OR_SAVEEXEC_B64", "S_MOV_B64") } else { ("S_OR_SAVEEXEC_B32", "S_MOV_B32") };
+    emit(save, "ENC_SOP1", &[("SDST", 12), ("SSRC0", 193)], None);
+    emit("V_CNDMASK_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 128), ("SRC1", 266), ("SRC2", 12)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 257)], None);
+    for (ctrl, bc) in [(0x111, 1), (0x112, 0), (0x114, 0), (0x118, 0)] {
+        dpp16(&mut emit, 2, 2, ctrl, bc); // row_shr:1, 2, 4, 8
+    }
+    emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 255)], Some(0xffff_0000));
+    if wave64 {
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 255)], Some(0xffff_0000));
+    }
+    // (OP_SEL as compilers write it: bit 0 reads lane 15 though it is out of EXEC)
+    emit("V_PERMLANEX16_B32", "ENC_VOP3", &[("VDST", 3), ("SRC0", 258), ("SRC1", 193), ("SRC2", 193), ("OP_SEL", 9)], None);
+    emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 259), ("VSRC1", 2)], None);
+    if wave64 {
+        emit("V_READLANE_B32", "ENC_VOP3", &[("VDST", 14), ("SRC0", 258), ("SRC1", 159)], None); // lane 31
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 128)], None);
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 193)], None);
+        emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 2), ("SRC0", 14), ("VSRC1", 2)], None);
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None);
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 127), ("SSRC0", 193)], None);
+    } else {
+        emit("S_MOV_B32", "ENC_SOP1", &[("SDST", 126), ("SSRC0", 193)], None);
+    }
+    emit("V_SUB_NC_U32", "ENC_VOP2", &[("VDST", 4), ("SRC0", 258), ("VSRC1", 1)], None);
+    emit(restore, "ENC_SOP1", &[("SDST", 126), ("SSRC0", 12)], None);
+
+    // Whole-wave biased total with inactive sentinel 1 -> s28 (catches early-return even if exited lanes read 0).
+    emit_total(&mut emit, 28, 129);
+
+    // Active-lane stores: [active_count, total, prefix, biased_total] at tid * 16.
+    emit("V_LSHLREV_B32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 132), ("VSRC1", 0)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 7), ("SRC0", 128)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 20), ("SRC0", 26)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 21), ("SRC0", 27)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 22), ("SRC0", 4 + 256)], None);
+    emit("V_MOV_B32", "ENC_VOP1", &[("VDST", 23), ("SRC0", 28)], None);
+    for (i, data) in [20u64, 21, 22, 23].into_iter().enumerate() {
+        if i > 0 {
+            emit("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 6), ("SRC0", 132), ("VSRC1", 6)], None);
+        }
+        emit("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 6), ("DATA", data), ("SADDR", 0x7D)], None);
+    }
+    emit("S_ENDPGM", "ENC_SOPP", &[], None);
+    code
+}
+
+#[cfg(test)]
+fn assert_compute_gate_keeps_lanes(dxil: &[u8], what: &str) {
+    super::validate::validate(dxil).unwrap_or_else(|e| panic!("{what}: validate failed: {e}"));
+    let Ok(dis) = super::validate::disassemble(dxil) else {
+        return;
+    };
+    let Some(cond) = dis.lines().find_map(|l| l.trim().strip_prefix("br i1 ")).and_then(|r| r.split(',').next()) else {
+        panic!("{what}: expected entry br i1\n{dis}");
+    };
+    let Some(def) = dis.lines().find(|l| l.trim().starts_with(&format!("{cond} = "))) else {
+        panic!("{what}: missing def for {cond}\n{dis}");
+    };
+    assert!(!def.contains("= and i1 "), "{what}: lanes past thread limit must stay out of EXEC instead of leaving: {def}\n{dis}");
+}
+
+#[cfg(test)]
+fn run_wwm_sum_and_prefix_test(wave64: bool, limits: &[u32]) {
+    use crate::gpu::recomp::{runner, IO_THREAD_LIMIT};
+
+    let lanes: u32 = if wave64 { 64 } else { 32 };
+    let what = if wave64 { "wave64" } else { "wave32" };
+    let code = encode_wwm_sum_and_prefix_kernel(wave64);
+    let cs = CsInterface { threads: [lanes, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
+
+    // Always-on native IR check (verifies `leave = false` even on hosts without native wave64).
+    let native_opts = KernelOptions { wave64, split: false, mem_windows: 1, sampler_base: 0 };
+    let native = translate_entry(&code, native_opts, Entry::Compute(cs.clone()), Some(true), None).unwrap();
+    assert_compute_gate_keeps_lanes(&native.dxil, &format!("{what} native"));
+
+    let supported = if wave64 { runner::wave64_programs_supported() } else { runner::wave32_supported() };
+    if supported != Ok(true) {
+        return runner::skip_test(&format!("no {what}"));
+    }
+    let split = wave64 && runner::split_wave64();
+    let kernel = if split {
+        translate_entry(&code, KernelOptions { wave64: true, split: true, mem_windows: 1, sampler_base: 0 }, Entry::Compute(cs), Some(true), None).unwrap()
+    } else {
+        native
+    };
+    const SENTINEL: u32 = 0xA5A5_5A5A;
+    let initial = vec![SENTINEL; lanes as usize * 4];
+    for &limit in limits {
+        let active = if limit == 0 { lanes } else { limit };
+        let mut io = [0u32; 128];
+        io[IO_THREAD_LIMIT[0]] = limit;
+        let got = runner::dispatch(&kernel.dxil, [1, 1, 1], &io, &initial).unwrap();
+        let expected_total: u32 = (0..active).map(|t| (t & 7) + 1).sum();
+        let expected_biased: u32 = expected_total + (lanes - active);
+        let mut expected = initial.clone();
+        let mut running = 0u32;
+        for t in 0..active {
+            let base = t as usize * 4;
+            expected[base] = active;
+            expected[base + 1] = expected_total;
+            expected[base + 2] = running;
+            expected[base + 3] = expected_biased;
+            running += (t & 7) + 1;
+        }
+        assert_eq!(&got[..initial.len()], &expected[..], "{what} split={split} limit={limit} active={active}");
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_wave64_whole_wave_total_and_prefix_with_thread_limits() {
+    run_wwm_sum_and_prefix_test(true, &[7, 14, 40, 64, 0]);
+}
+
+#[cfg(test)]
+#[test]
+fn gpu_wave32_whole_wave_total_and_prefix_with_thread_limits() {
+    run_wwm_sum_and_prefix_test(false, &[7, 14, 32, 0]);
 }
 
 #[cfg(test)]

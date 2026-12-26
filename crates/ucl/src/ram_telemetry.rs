@@ -509,9 +509,8 @@ fn snapshot_subcounts() -> Subcounts {
         }
         if let (Some(l), Some(n)) = (snap.local, snap.non_local) {
             let (uma_nl, uma_l) = crate::hle::d3d12x::real::uma_dxgi_bytes_for(device);
-            let uma_shared = uma_nl.saturating_add(uma_l);
             sc.d3d12_heaps_net_commit_bytes =
-                Some(l.usage.saturating_add(n.usage).saturating_sub(uma_shared));
+                Some(crate::hle::d3d12x::memory_report::heap_charge(Some(l), Some(n), uma_nl, uma_l));
         }
         sc.d3d12_tracked_heaps = Some(D3d12TrackedHeaps::from_memory_report_parts(&snap.parts));
     }

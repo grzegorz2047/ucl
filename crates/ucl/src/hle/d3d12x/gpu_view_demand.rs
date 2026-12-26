@@ -146,6 +146,10 @@ pub(super) fn want_with_gen(path: Path, va: u64, len: u64, generation: (u64, u64
     let _t = crate::hle::api_cost::time_if(super::write_watch_stats::deep(), crate::hle::api_cost::Call::ViewWant);
     CALLS[path as usize].fetch_add(1, Ordering::Relaxed);
     let len = reach(path, va, len);
+    // (what the CPU has not committed there gets no tile, but the GPU may still read it. Whether
+    // it all could be mapped is for whoever hands out an address to ask: a descriptor of the
+    // title's names the memory to shaders, which look at the ready mask)
+    super::sparse::open_view_range(va as usize, len as usize);
     if !asked_lately(va, len, generation) {
         let queued = super::sparse::map_mirror(va as usize, len as usize) as u64;
         if queued != 0 {

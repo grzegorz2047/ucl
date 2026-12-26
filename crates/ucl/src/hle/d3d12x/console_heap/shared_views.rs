@@ -203,6 +203,11 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
     // `fill_nulls` nor `write_null_views` (both covering `MEM_HEAP_BASE..cap`) ever overwrites
     // `MEM_NULL_LOAD`/`MEM_NULL_STORE` with Texture2D null descriptors.
     null_window_views(dev, cpu, inc);
+    if crate::gpu::recomp::pso::part_guard() && !part_mask_view(dev, cpu, inc) {
+        // without its mask every guarded access would read zero: the switch form has no guard
+        crate::xlog_warn!("memory windows: no buffer for the ready mask, so not from the shared descriptor heap");
+        WINDOW_VIEWS_FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     crate::xlog_info!(
         "console descriptor heaps: one shader-visible PC heap of {cap} view descriptors for all of them ({})",
         if nulls.is_some() {
@@ -226,8 +231,9 @@ pub unsafe fn shared_heap(dev: &ID3D12Device) -> bool {
             inc,
             heap,
             cap,
-            // the memory windows and their two out-of-range null UAVs come first
-            next: crate::gpu::recomp::MEM_NULL_STORE + 1,
+            // the memory windows, their two out-of-range null UAVs and the ready mask come first
+            // (a console slot takes two: its SRV at an even index, its UAV after it)
+            next: (crate::gpu::recomp::PART_MASK + 1).next_multiple_of(2),
             free: Vec::new(),
             retired: VecDeque::new(),
             nulls,
@@ -312,6 +318,73 @@ unsafe fn null_window_views(dev: &ID3D12Device, cpu: u64, inc: u32) {
             at,
         );
     }
+}
+
+/// The view windows' ready mask at `PART_MASK` (`pso::part_guard`), a small upload buffer kept for
+/// the process. Every part is ready, unless the windows are mapped in parts (`view_parts`).
+unsafe fn part_mask_view(dev: &ID3D12Device, cpu: u64, inc: u32) -> bool {
+    let raw = dev.as_raw();
+    let adopted = super::super::real::is_adopted(raw);
+    let props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 256,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        ..Default::default()
+    };
+    // an adopted device's own functions: UCL's hooks would place the buffer in the title's memory
+    let buf = if adopted {
+        type Create = unsafe extern "system" fn(
+            *mut std::ffi::c_void,
+            *const D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_FLAGS,
+            *const D3D12_RESOURCE_DESC,
+            D3D12_RESOURCE_STATES,
+            *const D3D12_CLEAR_VALUE,
+            *const windows::core::GUID,
+            *mut *mut std::ffi::c_void,
+        ) -> windows::core::HRESULT;
+        let create: Create = std::mem::transmute(super::super::real::orig_fn(raw, 27));
+        let mut p = std::ptr::null_mut();
+        let hr = create(raw, &props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, std::ptr::null(), &ID3D12Resource::IID, &mut p);
+        (hr.is_ok() && !p.is_null()).then(|| ID3D12Resource::from_raw(p))
+    } else {
+        let mut r: Option<ID3D12Resource> = None;
+        let _ = dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut r);
+        r
+    };
+    let Some(buf) = buf else { return false };
+    let mut p = std::ptr::null_mut();
+    if buf.Map(0, None, Some(&mut p)).is_err() || p.is_null() {
+        return false;
+    }
+    p.cast::<[u32; 4]>().write([u32::MAX; 4]);
+    if let Some(parts) = super::super::view_parts::global() {
+        // (stays mapped: a part's bit is set when the part is)
+        let views = std::array::from_fn(|i| {
+            crate::gpu::uma::get().is_some_and(|u| u.is_view_window(crate::gpu::recomp::GUARDED_FIRST as usize + i))
+        });
+        parts.attach_mask(p.cast(), views);
+    } else {
+        buf.Unmap(0, None);
+    }
+    let srv = crate::gpu::recomp::runner::part_mask_srv();
+    let at = cpu + crate::gpu::recomp::PART_MASK as u64 * inc as u64;
+    if adopted {
+        let create_srv: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) =
+            std::mem::transmute(super::super::real::orig_fn(raw, 18));
+        create_srv(raw, buf.as_raw(), &srv, at);
+    } else {
+        dev.CreateShaderResourceView(&buf, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at as usize });
+    }
+    crate::xlog_info!("memory windows: accesses into the view windows look at a ready mask (UCL_PART_GUARD)");
+    // the heap refers to it for the life of the process
+    std::mem::forget(buf);
+    true
 }
 
 static WINDOW_VIEWS_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

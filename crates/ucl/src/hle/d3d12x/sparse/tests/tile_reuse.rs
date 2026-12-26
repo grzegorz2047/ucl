@@ -330,7 +330,7 @@ fn copies_back_done_land_before_the_tiles_change() {
         // a copy back of the whole tile, done on the GPU
         let mut job = v.s.rb_job(TILE, D3D12_COMMAND_LIST_TYPE_DIRECT).expect("readback job");
         std::ptr::write_bytes(job.ptr, 0xAB, TILE);
-        job.copies.push((w, 0, TILE, v.s.mapped[&w].gen));
+        job.copies.push((w, 0, TILE, v.s.mapped[&w].gen, true));
         let fence = || v.dev.CreateFence::<ID3D12Fence>(0, D3D12_FENCE_FLAG_NONE).expect("fence");
         job.fences = Some((fence(), fence()));
         {

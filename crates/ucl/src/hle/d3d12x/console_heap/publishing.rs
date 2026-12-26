@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Count of SRV descriptors copied/republished while `GONE` (still black; `rev#4226` #5).
+static GONE_COPIES: AtomicU64 = AtomicU64::new(0);
+
+/// Total SRV descriptors copied/republished while `GONE`.
+pub(in crate::hle::d3d12x) fn gone_copy_count() -> u64 {
+    GONE_COPIES.load(Relaxed)
+}
+
 /// The view (or sampler) just made in slot `s` (its SRV, or with `uav` its UAV) of the PC
 /// resource `res` (0: a null view; samplers: 0) goes to the shared heap.
 pub unsafe fn publish(s: &Slot, uav: bool, res: usize) {
@@ -125,6 +133,9 @@ pub unsafe fn publish_with_ticket(s: &Slot, uav: bool, mut ticket: PublishTicket
         let retired = ticket.res == GONE
             || (ticket.registered && ticket.res != 0 && w.retire_gen(ticket.res) != ticket.retire_gen);
         let (prev, next) = if retired {
+            if !uav {
+                GONE_COPIES.fetch_add(1, Relaxed);
+            }
             null_heap_keep = null_heap();
             fill_or_write_nulls(&dev, cpu, inc, idx, idx + 1, null_heap_keep.as_ref().map(|&(_, at)| at));
             names().note(idx, GONE)
@@ -168,6 +179,7 @@ pub unsafe fn republish_copied_srv(s: &Slot, placeholder: usize, sources: &CopyS
             return;
         }
         let (prev, next) = if retired {
+            GONE_COPIES.fetch_add(1, Relaxed);
             null_heap_keep = null_heap();
             fill_or_write_nulls(&dev, cpu, inc, idx, idx + 1, null_heap_keep.as_ref().map(|&(_, at)| at));
             m.note(idx, GONE)
@@ -182,16 +194,20 @@ pub unsafe fn republish_copied_srv(s: &Slot, placeholder: usize, sources: &CopyS
 
 /// Copy one already-leased SRV from its source CPU heap (`lease.pc_srv`) into the shared
 /// shader-visible heap (`lease.shared_srv`), preserving `NAMES[lease.index]` for `resource`.
+/// Returns `true` when the slot had been nulled as `GONE` before this write.
 /// Caller must already hold queue quiescence and the descriptor-write gate so no GPU shader
 /// reads a torn descriptor and no concurrent descriptor hook races this copy.
-pub(in crate::hle::d3d12x) unsafe fn republish_leased_srv(lease: &ViewSlotLease, resource: usize) {
+pub(in crate::hle::d3d12x) unsafe fn republish_leased_srv(lease: &ViewSlotLease, resource: usize) -> bool {
     if lease.shared_srv == 0 {
-        return;
+        return false;
     }
     let _w = SLOT_WRITES.lock().unwrap();
+    let m = names();
+    let was_gone = m.name(lease.index) == GONE;
     copy_views(&lease._device, 1, lease.shared_srv, lease.pc_srv);
-    let (prev, next) = names().note(lease.index, resource);
+    let (prev, next) = m.note(lease.index, resource);
     notify_view_at_name_change(prev, next);
+    was_gone
 }
 
 /// The PC resources the SRV and the UAV of view slot `s` name in the shared heap (0: not known,
@@ -440,6 +456,10 @@ unsafe fn publish_range_slots(
                     let sub_start = at + start as u32;
                     let sub_end = at + off as u32;
                     if is_gone {
+                        let gone_srvs = (sub_start..sub_end).filter(|i| i % 2 == 0).count() as u64;
+                        if gone_srvs > 0 {
+                            GONE_COPIES.fetch_add(gone_srvs, Relaxed);
+                        }
                         fill_or_write_nulls(&dev, cpu, inc, sub_start, sub_end, nulls_at);
                     } else {
                         copy_views(

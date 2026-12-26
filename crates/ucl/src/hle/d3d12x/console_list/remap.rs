@@ -85,6 +85,70 @@ impl Table {
         Some(Self { at, first: first as u16, end: end as u16, runs: runs.into_boxed_slice() })
     }
 
+    fn from_uav_ranges(at: u32, rts: &[u8], version: u32, pay: usize) -> Option<Self> {
+        let stride = match version {
+            1 => 20,
+            2 => 24,
+            _ => return None,
+        };
+        let word = |i: usize| Some(u32::from_le_bytes(rts.get(i..i.checked_add(4)?)?.try_into().ok()?));
+        let n = word(pay)? as usize;
+        let off = word(pay.checked_add(4)?)? as usize;
+        if !(1..=64).contains(&n) || off < 24 || off % 4 != 0 || pay < 24 || pay % 4 != 0 {
+            return None;
+        }
+        let params = word(8)? as usize;
+        let last = params.checked_add((word(4)? as usize).checked_mul(12)?)?;
+        if pay < last || off < pay.checked_add(8)? {
+            return None;
+        }
+        let bytes = rts.get(off..off.checked_add(n * stride)?)?;
+        let mut used = [false; LIMIT];
+        let mut cursor = 0usize;
+        for range in bytes.chunks_exact(stride) {
+            let kind = u32::from_le_bytes(range[..4].try_into().ok()?);
+            if kind > 3 {
+                return None;
+            }
+            let count = u32::from_le_bytes(range[4..8].try_into().ok()?);
+            let offset = u32::from_le_bytes(range[stride - 4..].try_into().ok()?);
+            let start = if offset == u32::MAX { cursor } else { offset as usize };
+            if count == 0 {
+                return None;
+            }
+            if count == u32::MAX {
+                if kind == 1 && start < LIMIT {
+                    used[start..LIMIT].fill(true);
+                }
+                cursor = start.saturating_add(1);
+                continue;
+            }
+            let end = start.checked_add(count as usize)?;
+            if kind == 1 && start < LIMIT {
+                used[start..end.min(LIMIT)].fill(true);
+            }
+            cursor = end;
+        }
+        let first = used.iter().position(|&x| x)?;
+        let end = used.iter().rposition(|&x| x)? + 1;
+        let mut runs = Vec::new();
+        if used[first..end].contains(&false) {
+            let mut k = first;
+            while k < end {
+                if !used[k] {
+                    k += 1;
+                    continue;
+                }
+                let start = k;
+                while k < end && used[k] {
+                    k += 1;
+                }
+                runs.push(((start - first) as u16, (k - first) as u16));
+            }
+        }
+        Some(Self { at, first: first as u16, end: end as u16, runs: runs.into_boxed_slice() })
+    }
+
     pub(super) fn plan(at: u32, kind: u32, rts: &[u8], version: u32, pay: usize) -> Option<Self> {
         let table = if kind == 0 {
             Self::from_ranges(at, rts, version, pay).unwrap_or_else(|| Self::full(at))
@@ -94,8 +158,21 @@ impl Table {
         (table.end != 0).then_some(table)
     }
 
+    pub(super) fn plan_uav(at: u32, kind: u32, rts: &[u8], version: u32, pay: usize) -> Option<Self> {
+        if kind == 0 {
+            Self::from_uav_ranges(at, rts, version, pay)
+        } else {
+            None
+        }
+    }
+
     #[inline]
     fn scan(&self, args: &[u8], scratch: &mut [u8], read: &mut impl FnMut(usize, &mut [u8]), visit: &mut impl FnMut(&[u8])) {
+        self.scan_with_base(args, scratch, read, &mut |_, slice| visit(slice));
+    }
+
+    #[inline]
+    fn scan_with_base(&self, args: &[u8], scratch: &mut [u8], read: &mut impl FnMut(usize, &mut [u8]), visit: &mut impl FnMut(u32, &[u8])) {
         let at = self.at as usize;
         let Some(word) = args.get(at..at + 4) else { return };
         let offset = u32::from_le_bytes(word.try_into().unwrap()) as usize;
@@ -105,10 +182,10 @@ impl Table {
         let data = &mut scratch[..(self.end - self.first) as usize * SLOT];
         read(offset + self.first as usize * SLOT, data);
         if self.runs.is_empty() {
-            visit(data);
+            visit(self.first as u32, data);
         } else {
             for &(a, b) in &self.runs {
-                visit(&data[a as usize * SLOT..b as usize * SLOT]);
+                visit((self.first + a) as u32, &data[a as usize * SLOT..b as usize * SLOT]);
             }
         }
     }
@@ -132,6 +209,23 @@ impl Layout {
             }
         } else {
             self.scan_full_tables(args, read, visit);
+        }
+    }
+
+    #[inline]
+    pub(in crate::hle::d3d12x) fn scan_uav_tables(
+        &self,
+        args: &[u8],
+        mut read: impl FnMut(usize, &mut [u8]),
+        mut visit: impl FnMut(u32, &[u8]),
+    ) {
+        let Some(tables) = &self.uav_tables else { return };
+        if tables.is_empty() {
+            return;
+        }
+        let mut scratch = [0u8; LIMIT * SLOT];
+        for table in tables {
+            table.scan_with_base(args, &mut scratch, &mut read, &mut visit);
         }
     }
 

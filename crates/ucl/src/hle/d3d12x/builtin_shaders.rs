@@ -351,6 +351,202 @@ pub fn present_blit_point_ps() -> Result<Vec<u8>, String> {
     present_blit_ps_with_sampler(1)
 }
 
+/// Pure-Rust SM 6.6 compute unpack pass for `depth_uav/d24_convert.rs` (plane 0 -> twin):
+/// - `b0`: `[width, height, plane_pitch, twin_pitch]`, `[plane_off, twin_off, mode, _]`
+/// - `u0`: `RWByteAddressBuffer` staging buffer holding plane at `plane_off` and twin at `twin_off`
+/// - `mode == 0`: `D24ToR16` (2 horizontal 16-bit texels packed per thread)
+/// - `mode != 0`: `D24ToR32` (`float(d) / 16777215.0` stored as raw u32)
+/// `[numthreads(8, 8, 1)]`.
+pub fn d24_unpack_cs() -> Result<Vec<u8>, String> {
+    use crate::gpu::dxil::ops::FUnary;
+
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let cb = s.cbv(0, 0, 28);
+    let buf = s.raw_uav(0, 0);
+
+    let i32_ty = s.m.i32();
+    let f32_ty = s.m.f32();
+    let c0 = s.m.i32c(0);
+    let c1 = s.m.i32c(1);
+    let c2 = s.m.i32c(2);
+    let c16 = s.m.i32c(16);
+    let mask_d24 = s.m.i32c(0x00FF_FFFF);
+    let mask_u16 = s.m.i32c(0xFFFF);
+    let d24_max = s.m.f32c(16_777_215.0f32.to_bits());
+    let d16_max = s.m.f32c(65_535.0f32.to_bits());
+
+    let row0 = s.cbuffer_load_legacy(cb, c0, i32_ty);
+    let row1 = s.cbuffer_load_legacy(cb, c1, i32_ty);
+    let width = row0[0];
+    let height = row0[1];
+    let plane_pitch = row0[2];
+    let twin_pitch = row0[3];
+    let plane_off = row1[0];
+    let twin_off = row1[1];
+    let mode = row1[2];
+
+    let tx = s.thread_id(0);
+    let ty = s.thread_id(1);
+    let y_ok = s.m.cmp(Pred::ULt, ty, height);
+
+    let body_bb = s.m.new_block();
+    let r16_bb = s.m.new_block();
+    let r16_do_bb = s.m.new_block();
+    let r32_bb = s.m.new_block();
+    let r32_do_bb = s.m.new_block();
+    let done_bb = s.m.new_block();
+    s.m.cond_br(y_ok, body_bb, done_bb);
+
+    s.m.set_block(body_bb);
+    let is_r16 = s.m.cmp(Pred::Eq, mode, c0);
+    let p_row_off = s.m.bin(BinOp::Mul, ty, plane_pitch);
+    let p_row = s.m.bin(BinOp::Add, plane_off, p_row_off);
+    let t_row_off = s.m.bin(BinOp::Mul, ty, twin_pitch);
+    let t_row = s.m.bin(BinOp::Add, twin_off, t_row_off);
+    s.m.cond_br(is_r16, r16_bb, r32_bb);
+
+    // mode == 0: D24ToR16 (pack two adjacent horizontal texels into one u32 store)
+    s.m.set_block(r16_bb);
+    let x2 = s.m.bin(BinOp::Shl, tx, c1);
+    let x2_ok = s.m.cmp(Pred::ULt, x2, width);
+    s.m.cond_br(x2_ok, r16_do_bb, done_bb);
+
+    s.m.set_block(r16_do_bb);
+    let off0_rel = s.m.bin(BinOp::Shl, x2, c2);
+    let off0 = s.m.bin(BinOp::Add, p_row, off0_rel);
+    let raw0 = s.raw_load(buf, off0, 1)[0];
+    let d0 = s.m.bin(BinOp::And, raw0, mask_d24);
+    let f0 = s.m.cast(CastOp::UIToFP, d0, f32_ty);
+    let n0 = s.m.fbin(BinOp::SDiv, f0, d24_max, 0);
+    let s0 = s.m.fbin(BinOp::Mul, n0, d16_max, 0);
+    let r0 = s.funary(FUnary::RoundNe, s0);
+    let u0 = s.m.cast(CastOp::FPToUI, r0, i32_ty);
+    let u0m = s.m.bin(BinOp::And, u0, mask_u16);
+
+    let x2p1 = s.m.bin(BinOp::Add, x2, c1);
+    let has_x1 = s.m.cmp(Pred::ULt, x2p1, width);
+    let x1_safe = s.m.select(has_x1, x2p1, x2);
+    let off1_rel = s.m.bin(BinOp::Shl, x1_safe, c2);
+    let off1 = s.m.bin(BinOp::Add, p_row, off1_rel);
+    let raw1 = s.raw_load(buf, off1, 1)[0];
+    let d1 = s.m.bin(BinOp::And, raw1, mask_d24);
+    let f1 = s.m.cast(CastOp::UIToFP, d1, f32_ty);
+    let n1 = s.m.fbin(BinOp::SDiv, f1, d24_max, 0);
+    let s1 = s.m.fbin(BinOp::Mul, n1, d16_max, 0);
+    let r1 = s.funary(FUnary::RoundNe, s1);
+    let u1_raw = s.m.cast(CastOp::FPToUI, r1, i32_ty);
+    let u1_masked = s.m.bin(BinOp::And, u1_raw, mask_u16);
+    let u1 = s.m.select(has_x1, u1_masked, c0);
+    let u1_hi = s.m.bin(BinOp::Shl, u1, c16);
+    let packed = s.m.bin(BinOp::Or, u0m, u1_hi);
+    let tx4 = s.m.bin(BinOp::Shl, tx, c2);
+    let dst_off_r16 = s.m.bin(BinOp::Add, t_row, tx4);
+    s.raw_store(buf, dst_off_r16, &[packed]);
+    s.m.br(done_bb);
+
+    // mode != 0: D24ToR32
+    s.m.set_block(r32_bb);
+    let x_ok = s.m.cmp(Pred::ULt, tx, width);
+    s.m.cond_br(x_ok, r32_do_bb, done_bb);
+
+    s.m.set_block(r32_do_bb);
+    let off_rel = s.m.bin(BinOp::Shl, tx, c2);
+    let src_off = s.m.bin(BinOp::Add, p_row, off_rel);
+    let raw = s.raw_load(buf, src_off, 1)[0];
+    let d = s.m.bin(BinOp::And, raw, mask_d24);
+    let f = s.m.cast(CastOp::UIToFP, d, f32_ty);
+    let n = s.m.fbin(BinOp::SDiv, f, d24_max, 0);
+    let bits = s.m.bitcast(n, i32_ty);
+    let dst_off_r32 = s.m.bin(BinOp::Add, t_row, off_rel);
+    s.raw_store(buf, dst_off_r32, &[bits]);
+    s.m.br(done_bb);
+
+    s.m.set_block(done_bb);
+    s.try_finish([8, 8, 1], None)
+}
+
+/// Pure-Rust SM 6.6 fullscreen triangle vertex shader for `depth_uav/d24_convert.rs`:
+/// `SV_VertexID` -> `SV_Position` (`(vid==2)?3:-1, (vid==1)?3:-1, 0, 1`).
+pub fn d24_write_vs() -> Result<Vec<u8>, String> {
+    let mut s = Shader::new(Stage::Vertex, (6, 6));
+    let mut io = GraphicsIo::new(Stage::Vertex);
+    let vid = io.input(SigElement::new("SV_VertexID", 0, SemKind::VertexId, CompType::U32, 1));
+    let opos = io.output(SigElement::new("SV_Position", 0, SemKind::Position, CompType::F32, 4));
+
+    let id = io.load_input(&mut s, vid, 0, 0);
+    let c1 = s.m.i32c(1);
+    let c2 = s.m.i32c(2);
+    let is_1 = s.m.cmp(Pred::Eq, id, c1);
+    let is_2 = s.m.cmp(Pred::Eq, id, c2);
+    let fm1 = s.m.f32c((-1.0f32).to_bits());
+    let f0 = s.m.f32c(0.0f32.to_bits());
+    let f1 = s.m.f32c(1.0f32.to_bits());
+    let f3 = s.m.f32c(3.0f32.to_bits());
+    let px = s.m.select(is_2, f3, fm1);
+    let py = s.m.select(is_1, f3, fm1);
+
+    for (c, &val) in [px, py, f0, f1].iter().enumerate() {
+        io.store_output(&mut s, opos, 0, c as u8, val);
+    }
+    s.try_finish_graphics(io, StageInfo::Vertex)
+}
+
+/// Pure-Rust SM 6.6 depth-only pixel shader for `depth_uav/d24_convert.rs` (twin -> plane 0):
+/// - `b0`: `[twin_pitch, r16_mode]`
+/// - `t0`: `ByteAddressBuffer` twin source
+/// - Outputs `SV_Depth` using the exact `float(u16v) * asfloat(0x37800080u)` factor when `r16_mode != 0`.
+pub fn d24_write_ps() -> Result<Vec<u8>, String> {
+    let mut s = Shader::new(Stage::Pixel, (6, 6));
+    let mut io = GraphicsIo::new(Stage::Pixel);
+    let cb = s.cbv(0, 0, 8);
+    let src = s.srv_raw(0, 0);
+    let pos = io.input(SigElement::new("SV_Position", 0, SemKind::Position, CompType::F32, 4));
+    let odepth = io.output(SigElement::new("SV_Depth", 0, SemKind::Depth, CompType::F32, 1));
+
+    let i32_ty = s.m.i32();
+    let f32_ty = s.m.f32();
+    let c0 = s.m.i32c(0);
+    let c1 = s.m.i32c(1);
+    let c2 = s.m.i32c(2);
+    let c16 = s.m.i32c(16);
+    let mask_u16 = s.m.i32c(0xFFFF);
+    let scale_d16 = s.m.f32c(0x3780_0080);
+
+    let row0 = s.cbuffer_load_legacy(cb, c0, i32_ty);
+    let twin_pitch = row0[0];
+    let r16_mode = row0[1];
+    let is_r16 = s.m.cmp(Pred::Ne, r16_mode, c0);
+
+    let fx = io.load_input(&mut s, pos, 0, 0);
+    let fy = io.load_input(&mut s, pos, 0, 1);
+    let x = s.m.cast(CastOp::FPToUI, fx, i32_ty);
+    let y = s.m.cast(CastOp::FPToUI, fy, i32_ty);
+
+    let row_off = s.m.bin(BinOp::Mul, y, twin_pitch);
+    let x_half = s.m.bin(BinOp::LShr, x, c1);
+    let x_half_off = s.m.bin(BinOp::Shl, x_half, c2);
+    let off_r16 = s.m.bin(BinOp::Add, row_off, x_half_off);
+    let x_off = s.m.bin(BinOp::Shl, x, c2);
+    let off_r32 = s.m.bin(BinOp::Add, row_off, x_off);
+    let off = s.m.select(is_r16, off_r16, off_r32);
+
+    let word = s.raw_load(src, off, 1)[0];
+    let x_lsb = s.m.bin(BinOp::And, x, c1);
+    let odd = s.m.cmp(Pred::Ne, x_lsb, c0);
+    let lo = s.m.bin(BinOp::And, word, mask_u16);
+    let hi = s.m.bin(BinOp::LShr, word, c16);
+    let u16v = s.m.select(odd, hi, lo);
+    let f16v = s.m.cast(CastOp::UIToFP, u16v, f32_ty);
+    let scaled16 = s.m.fbin(BinOp::Mul, f16v, scale_d16, 0);
+    let d16 = s.funary(crate::gpu::dxil::ops::FUnary::Saturate, scaled16);
+    let word_f32 = s.m.bitcast(word, f32_ty);
+    let d32 = s.funary(crate::gpu::dxil::ops::FUnary::Saturate, word_f32);
+    let depth = s.m.select(is_r16, d16, d32);
+
+    io.store_output(&mut s, odepth, 0, 0, depth);
+    s.try_finish_graphics(io, StageInfo::Pixel { early_depth_stencil: false })
+}
+
 /// 64-byte chunk scatter compute shader for `scatter_upload.rs`:
 /// `b0` (`uint chunks`), `t0` (`places`), `t1` (`bytes`), `u0` (`window`), `[numthreads(64, 1, 1)]`.
 pub fn scatter_cs() -> Result<Vec<u8>, String> {
@@ -592,6 +788,400 @@ fn build_indirect_guard_cs(cfg: IndirectGuardConfig) -> Shader {
 /// `[numthreads(1, 1, 1)]`.
 pub fn indirect_guard_cs(cfg: IndirectGuardConfig) -> Result<Vec<u8>, String> {
     build_indirect_guard_cs(cfg).try_finish([1, 1, 1], None)
+}
+
+/// Zeroes a slice of the 16-byte-per-tile HDR scan stats UAV (`hdr_target_scan.rs`):
+/// - `b0` (8 root constants, `d6 = out_base_offset`, `d7 = total_16b_slots`)
+/// - `u0` (`stats` `RWByteAddressBuffer`, 4 u32 per 16 B slot: 4 header slots for per-channel
+///   R/G/B/A counts followed by `tile_count` per-64 KiB-tile slots)
+/// `[numthreads(64, 1, 1)]`.
+pub fn hdr_tile_zero_cs() -> Result<Vec<u8>, String> {
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let cb = s.cbv(0, 0, 32);
+    let stats = s.raw_uav(0, 0);
+
+    let i32_ty = s.m.i32();
+    let c0 = s.m.i32c(0);
+    let c1 = s.m.i32c(1);
+    let c4 = s.m.i32c(4);
+    let row1 = s.cbuffer_load_legacy(cb, c1, i32_ty);
+    let out_base_offset = row1[2];
+    let tile_count = row1[3];
+
+    let tid = s.thread_id(0);
+    let in_bounds = s.m.cmp(Pred::ULt, tid, tile_count);
+    let write_bb = s.m.new_block();
+    let done_bb = s.m.new_block();
+    s.m.cond_br(in_bounds, write_bb, done_bb);
+
+    s.m.set_block(write_bb);
+    let tile_byte = s.m.bin(BinOp::Shl, tid, c4);
+    let off = s.m.bin(BinOp::Add, out_base_offset, tile_byte);
+    s.raw_store(stats, off, &[c0, c0, c0, c0]);
+    s.m.br(done_bb);
+
+    s.m.set_block(done_bb);
+    s.try_finish([64, 1, 1], None)
+}
+
+/// Pure-Rust SM 6.6 per-64 KiB-tile HDR NaN/Inf/extreme scanner (`hdr_target_scan.rs`).
+///
+/// Root layout (no descriptor heaps):
+/// - `b0` (8 root constants, 32 bytes):
+///   - row 0: `d0 = row_pitch`, `d1 = width`, `d2 = height`, `d3 = tile_w | (tile_h << 16)`
+///   - row 1: `d4 = tiles_x | (fmt_kind << 16)`, `d5 = extreme_threshold_packed`,
+///            `d6 = out_base_offset`, `d7 = tile_count`
+/// - `t0`: `ByteAddressBuffer` copy of subresource 0 (placed footprint)
+/// - `u0`: `RWByteAddressBuffer` layout starting at `out_base_offset`:
+///         - `+0..+64`: per-channel stats (`4` channels × `[zero, nan, inf, ext]`, `u32` each)
+///         - `+64..`: per-64 KiB-tile stats (`16 B` per tile:
+///           `[nan_count, inf_count, ext_count, max_abs_finite_bits]`)
+///
+/// `fmt_kind`:
+/// - `0`: `R16G16B16A16_FLOAT` (8 Bpp, 4x f16)
+/// - `1`: `R11G11B10_FLOAT` (4 Bpp, `thresh_f11 | (thresh_f10 << 16)`, B shifted `<< 1` for `max_abs`)
+/// - `2`: `R16G16_FLOAT` (4 Bpp, 2x f16)
+/// - `3`: `R32_FLOAT` (4 Bpp, 1x f32, `d5 = thresh_f32_bits`)
+///
+/// Uses a 20-dword `groupshared` accumulator so global UAV atomics fire at most once per
+/// 8x8 threadgroup (and 0 times for nan/inf/ext on clean groups). All valid tile sizes
+/// (`128x64`, `128x128`) are multiples of 8, so every thread in a group maps to the same tile.
+/// `[numthreads(8, 8, 1)]`.
+pub fn hdr_tile_scan_cs() -> Result<Vec<u8>, String> {
+    use crate::gpu::dxil::module::RmwOp;
+    use crate::gpu::dxil::ops::barrier;
+
+    let mut s = Shader::new(Stage::Compute, (6, 6));
+    let cb = s.cbv(0, 0, 32);
+    let src = s.srv_raw(0, 0);
+    let stats = s.raw_uav(0, 0);
+
+    let i32_ty = s.m.i32();
+    // 0..4: tile [nan_px, inf_px, ext_px, max_abs_finite]
+    // 4..20: channel [R,G,B,A] × [zero, nan, inf, ext]
+    let gs = s.groupshared("hdr_tile_gs", i32_ty, 20);
+
+    let c0 = s.m.i32c(0);
+    let c1 = s.m.i32c(1);
+    let c2 = s.m.i32c(2);
+    let c3 = s.m.i32c(3);
+    let c4 = s.m.i32c(4);
+    let c8 = s.m.i32c(8);
+    let c11 = s.m.i32c(11);
+    let c12 = s.m.i32c(12);
+    let c16 = s.m.i32c(16);
+    let c22 = s.m.i32c(22);
+    let c64 = s.m.i32c(64);
+    let mask_f10 = s.m.i32c(0x3FF);
+    let mask_f11 = s.m.i32c(0x7FF);
+    let mask_u16 = s.m.i32c(0xFFFF);
+    let mask_f16_abs = s.m.i32c(0x7FFF);
+    let mask_f32_abs = s.m.i32c(0x7FFF_FFFF);
+    let f16_inf = s.m.i32c(0x7C00);
+    let f11_inf = s.m.i32c(0x7C0);
+    let f10_inf = s.m.i32c(0x3E0);
+    let f32_inf = s.m.i32c(0x7F80_0000);
+
+    let row0 = s.cbuffer_load_legacy(cb, c0, i32_ty);
+    let row1 = s.cbuffer_load_legacy(cb, c1, i32_ty);
+    let (row_pitch, width, height, tile_wh) = (row0[0], row0[1], row0[2], row0[3]);
+    let (tiles_x_fmt, thresh_packed, out_base_offset, tile_count) =
+        (row1[0], row1[1], row1[2], row1[3]);
+
+    let tile_w = s.m.bin(BinOp::And, tile_wh, mask_u16);
+    let tile_h = s.m.bin(BinOp::LShr, tile_wh, c16);
+    let tiles_x = s.m.bin(BinOp::And, tiles_x_fmt, mask_u16);
+    let fmt_kind = s.m.bin(BinOp::LShr, tiles_x_fmt, c16);
+
+    let flat = s.flattened_thread_id_in_group();
+    let is_leader = s.m.cmp(Pred::Eq, flat, c0);
+
+    // Zero all 20 group-shared counters on lane 0.
+    let init_bb = s.m.new_block();
+    let after_init_bb = s.m.new_block();
+    s.m.cond_br(is_leader, init_bb, after_init_bb);
+
+    s.m.set_block(init_bb);
+    for k in 0..20u32 {
+        let idx = s.m.i32c(k);
+        s.gs_store(gs, idx, c0);
+    }
+    s.m.br(after_init_bb);
+
+    s.m.set_block(after_init_bb);
+    s.barrier(barrier::GROUP_SYNC);
+
+    let x = s.thread_id(0);
+    let y = s.thread_id(1);
+    let x_ok = s.m.cmp(Pred::ULt, x, width);
+    let y_ok = s.m.cmp(Pred::ULt, y, height);
+    let px_in = s.m.bin(BinOp::And, x_ok, y_ok);
+
+    let work_bb = s.m.new_block();
+    let post_work_bb = s.m.new_block();
+    s.m.cond_br(px_in, work_bb, post_work_bb);
+
+    s.m.set_block(work_bb);
+    let row_off = s.m.bin(BinOp::Mul, y, row_pitch);
+
+    let add_gs_if = |s: &mut Shader, cond: crate::gpu::dxil::module::Value, slot: u32| {
+        let yes_bb = s.m.new_block();
+        let next_bb = s.m.new_block();
+        s.m.cond_br(cond, yes_bb, next_bb);
+        s.m.set_block(yes_bb);
+        let idx = s.m.i32c(slot);
+        s.gs_atomic(RmwOp::Add, gs, idx, c1);
+        s.m.br(next_bb);
+        s.m.set_block(next_bb);
+    };
+
+    let classify_lane_ch = |s: &mut Shader,
+                            ch: u32,
+                            abs_v: crate::gpu::dxil::module::Value,
+                            inf_bits: crate::gpu::dxil::module::Value,
+                            thresh: crate::gpu::dxil::module::Value,
+                            scale_shl: Option<crate::gpu::dxil::module::Value>| {
+        let is_zero = s.m.cmp(Pred::Eq, abs_v, c0);
+        let is_nan = s.m.cmp(Pred::UGt, abs_v, inf_bits);
+        let is_inf = s.m.cmp(Pred::Eq, abs_v, inf_bits);
+        let is_fin = s.m.cmp(Pred::ULt, abs_v, inf_bits);
+        let above = s.m.cmp(Pred::UGt, abs_v, thresh);
+        let is_ext = s.m.bin(BinOp::And, is_fin, above);
+        let base = 4 + ch * 4;
+        add_gs_if(s, is_zero, base);
+        add_gs_if(s, is_nan, base + 1);
+        add_gs_if(s, is_inf, base + 2);
+        add_gs_if(s, is_ext, base + 3);
+        let fin_v = s.m.select(is_fin, abs_v, c0);
+        let fin_scaled = match scale_shl {
+            Some(sh) => s.m.bin(BinOp::Shl, fin_v, sh),
+            None => fin_v,
+        };
+        (is_nan, is_inf, is_ext, fin_scaled)
+    };
+    let umax_i32 = |s: &mut Shader, a: crate::gpu::dxil::module::Value, b: crate::gpu::dxil::module::Value| {
+        let gt = s.m.cmp(Pred::UGt, a, b);
+        s.m.select(gt, a, b)
+    };
+
+    let is_fmt0 = s.m.cmp(Pred::Eq, fmt_kind, c0);
+    let fmt0_bb = s.m.new_block();
+    let check_fmt1_bb = s.m.new_block();
+    let reduce_bb = s.m.new_block();
+    s.m.cond_br(is_fmt0, fmt0_bb, check_fmt1_bb);
+
+    // fmt_kind == 0: RGBA16F (8 Bpp, 4x f16).
+    s.m.set_block(fmt0_bb);
+    let x_off0 = s.m.bin(BinOp::Shl, x, c3);
+    let byte_off0 = s.m.bin(BinOp::Add, row_off, x_off0);
+    let words0 = s.raw_load(src, byte_off0, 0x3);
+    let h0_0 = s.m.bin(BinOp::And, words0[0], mask_f16_abs);
+    let h0_1_raw = s.m.bin(BinOp::LShr, words0[0], c16);
+    let h0_1 = s.m.bin(BinOp::And, h0_1_raw, mask_f16_abs);
+    let h0_2 = s.m.bin(BinOp::And, words0[1], mask_f16_abs);
+    let h0_3_raw = s.m.bin(BinOp::LShr, words0[1], c16);
+    let h0_3 = s.m.bin(BinOp::And, h0_3_raw, mask_f16_abs);
+    let (n0a, i0a, e0a, m0a) = classify_lane_ch(&mut s, 0, h0_0, f16_inf, thresh_packed, None);
+    let (n0b, i0b, e0b, m0b) = classify_lane_ch(&mut s, 1, h0_1, f16_inf, thresh_packed, None);
+    let (n0c, i0c, e0c, m0c) = classify_lane_ch(&mut s, 2, h0_2, f16_inf, thresh_packed, None);
+    let (n0d, i0d, e0d, m0d) = classify_lane_ch(&mut s, 3, h0_3, f16_inf, thresh_packed, None);
+    let n0_ab = s.m.bin(BinOp::Or, n0a, n0b);
+    let n0_cd = s.m.bin(BinOp::Or, n0c, n0d);
+    let n0 = s.m.bin(BinOp::Or, n0_ab, n0_cd);
+    let i0_ab = s.m.bin(BinOp::Or, i0a, i0b);
+    let i0_cd = s.m.bin(BinOp::Or, i0c, i0d);
+    let i0 = s.m.bin(BinOp::Or, i0_ab, i0_cd);
+    let e0_ab = s.m.bin(BinOp::Or, e0a, e0b);
+    let e0_cd = s.m.bin(BinOp::Or, e0c, e0d);
+    let e0 = s.m.bin(BinOp::Or, e0_ab, e0_cd);
+    let m0_ab = umax_i32(&mut s, m0a, m0b);
+    let m0_cd = umax_i32(&mut s, m0c, m0d);
+    let m0 = umax_i32(&mut s, m0_ab, m0_cd);
+    let fmt0_end = s.m.current_block();
+    s.m.br(reduce_bb);
+
+    // Check fmt_kind == 1: R11G11B10F.
+    s.m.set_block(check_fmt1_bb);
+    let x_off4 = s.m.bin(BinOp::Shl, x, c2);
+    let byte_off4 = s.m.bin(BinOp::Add, row_off, x_off4);
+    let w4 = s.raw_load(src, byte_off4, 0x1)[0];
+    let is_fmt1 = s.m.cmp(Pred::Eq, fmt_kind, c1);
+    let fmt1_bb = s.m.new_block();
+    let check_fmt2_bb = s.m.new_block();
+    s.m.cond_br(is_fmt1, fmt1_bb, check_fmt2_bb);
+
+    // fmt_kind == 1: R11G11B10F (4 Bpp, unsigned 11/11/10 floats).
+    s.m.set_block(fmt1_bb);
+    let th11 = s.m.bin(BinOp::And, thresh_packed, mask_u16);
+    let th10 = s.m.bin(BinOp::LShr, thresh_packed, c16);
+    let r11 = s.m.bin(BinOp::And, w4, mask_f11);
+    let g11_raw = s.m.bin(BinOp::LShr, w4, c11);
+    let g11 = s.m.bin(BinOp::And, g11_raw, mask_f11);
+    let b10_raw = s.m.bin(BinOp::LShr, w4, c22);
+    let b10 = s.m.bin(BinOp::And, b10_raw, mask_f10);
+    let (n1a, i1a, e1a, m1a) = classify_lane_ch(&mut s, 0, r11, f11_inf, th11, None);
+    let (n1b, i1b, e1b, m1b) = classify_lane_ch(&mut s, 1, g11, f11_inf, th11, None);
+    let (n1c, i1c, e1c, m1c) = classify_lane_ch(&mut s, 2, b10, f10_inf, th10, Some(c1));
+    let n1_ab = s.m.bin(BinOp::Or, n1a, n1b);
+    let n1 = s.m.bin(BinOp::Or, n1_ab, n1c);
+    let i1_ab = s.m.bin(BinOp::Or, i1a, i1b);
+    let i1 = s.m.bin(BinOp::Or, i1_ab, i1c);
+    let e1_ab = s.m.bin(BinOp::Or, e1a, e1b);
+    let e1 = s.m.bin(BinOp::Or, e1_ab, e1c);
+    let m1_ab = umax_i32(&mut s, m1a, m1b);
+    let m1 = umax_i32(&mut s, m1_ab, m1c);
+    let fmt1_end = s.m.current_block();
+    s.m.br(reduce_bb);
+
+    // Check fmt_kind == 2: R16G16F.
+    s.m.set_block(check_fmt2_bb);
+    let is_fmt2 = s.m.cmp(Pred::Eq, fmt_kind, c2);
+    let fmt2_bb = s.m.new_block();
+    let fmt3_bb = s.m.new_block();
+    s.m.cond_br(is_fmt2, fmt2_bb, fmt3_bb);
+
+    // fmt_kind == 2: R16G16F (4 Bpp, 2x f16).
+    s.m.set_block(fmt2_bb);
+    let h2_0 = s.m.bin(BinOp::And, w4, mask_f16_abs);
+    let h2_1_raw = s.m.bin(BinOp::LShr, w4, c16);
+    let h2_1 = s.m.bin(BinOp::And, h2_1_raw, mask_f16_abs);
+    let (n2a, i2a, e2a, m2a) = classify_lane_ch(&mut s, 0, h2_0, f16_inf, thresh_packed, None);
+    let (n2b, i2b, e2b, m2b) = classify_lane_ch(&mut s, 1, h2_1, f16_inf, thresh_packed, None);
+    let n2 = s.m.bin(BinOp::Or, n2a, n2b);
+    let i2 = s.m.bin(BinOp::Or, i2a, i2b);
+    let e2 = s.m.bin(BinOp::Or, e2a, e2b);
+    let m2 = umax_i32(&mut s, m2a, m2b);
+    let fmt2_end = s.m.current_block();
+    s.m.br(reduce_bb);
+
+    // fmt_kind == 3: R32F (4 Bpp, 1x f32).
+    s.m.set_block(fmt3_bb);
+    let u32_abs = s.m.bin(BinOp::And, w4, mask_f32_abs);
+    let (n3, i3, e3, m3) = classify_lane_ch(&mut s, 0, u32_abs, f32_inf, thresh_packed, None);
+    let fmt3_end = s.m.current_block();
+    s.m.br(reduce_bb);
+
+    // Merge and accumulate per-pixel tile flags into group-shared memory.
+    s.m.set_block(reduce_bb);
+    let i1_ty = s.m.i1();
+    let p_nan = s.m.phi(i1_ty);
+    let p_inf = s.m.phi(i1_ty);
+    let p_ext = s.m.phi(i1_ty);
+    let p_max = s.m.phi(i32_ty);
+    for (bb, nv, iv, ev, mv) in [
+        (fmt0_end, n0, i0, e0, m0),
+        (fmt1_end, n1, i1, e1, m1),
+        (fmt2_end, n2, i2, e2, m2),
+        (fmt3_end, n3, i3, e3, m3),
+    ] {
+        s.m.add_incoming(p_nan, nv, bb);
+        s.m.add_incoming(p_inf, iv, bb);
+        s.m.add_incoming(p_ext, ev, bb);
+        s.m.add_incoming(p_max, mv, bb);
+    }
+
+    add_gs_if(&mut s, p_nan, 0);
+    add_gs_if(&mut s, p_inf, 1);
+    add_gs_if(&mut s, p_ext, 2);
+
+    let has_max = s.m.cmp(Pred::Ne, p_max, c0);
+    let add_max_bb = s.m.new_block();
+    s.m.cond_br(has_max, add_max_bb, post_work_bb);
+    s.m.set_block(add_max_bb);
+    s.gs_atomic(RmwOp::UMax, gs, c3, p_max);
+    s.m.br(post_work_bb);
+
+    // Wait for all threads in the 8x8 group, then flush once from lane 0 to global stats UAV.
+    s.m.set_block(post_work_bb);
+    s.barrier(barrier::GROUP_SYNC);
+
+    let gx = s.group_id(0);
+    let gy = s.group_id(1);
+    let base_x = s.m.bin(BinOp::Mul, gx, c8);
+    let base_y = s.m.bin(BinOp::Mul, gy, c8);
+    let g_x_ok = s.m.cmp(Pred::ULt, base_x, width);
+    let g_y_ok = s.m.cmp(Pred::ULt, base_y, height);
+    let g_ok = s.m.bin(BinOp::And, g_x_ok, g_y_ok);
+    let do_flush = s.m.bin(BinOp::And, is_leader, g_ok);
+
+    let flush_bb = s.m.new_block();
+    let exit_bb = s.m.new_block();
+    s.m.cond_br(do_flush, flush_bb, exit_bb);
+
+    s.m.set_block(flush_bb);
+    let tx = s.m.bin(BinOp::UDiv, base_x, tile_w);
+    let ty = s.m.bin(BinOp::UDiv, base_y, tile_h);
+    let ty_mul = s.m.bin(BinOp::Mul, ty, tiles_x);
+    let tile_idx = s.m.bin(BinOp::Add, ty_mul, tx);
+    let tile_ok = s.m.cmp(Pred::ULt, tile_idx, tile_count);
+    let store_bb = s.m.new_block();
+    s.m.cond_br(tile_ok, store_bb, exit_bb);
+
+    s.m.set_block(store_bb);
+    // Flush per-channel R/G/B/A counters into header `+0..+64`.
+    for k in 0..16u32 {
+        let gs_idx = s.m.i32c(4 + k);
+        let val = s.gs_load(gs, gs_idx);
+        let nz = s.m.cmp(Pred::Ne, val, c0);
+        let f_bb = s.m.new_block();
+        let next_bb = s.m.new_block();
+        s.m.cond_br(nz, f_bb, next_bb);
+        s.m.set_block(f_bb);
+        let byte_delta = s.m.i32c(k * 4);
+        let off = s.m.bin(BinOp::Add, out_base_offset, byte_delta);
+        s.raw_atomic(stats, AtomicOp::Add, off, val);
+        s.m.br(next_bb);
+        s.m.set_block(next_bb);
+    }
+
+    // Flush per-tile stats into `+64 + tile_idx * 16`.
+    let tile_base_off = s.m.bin(BinOp::Add, out_base_offset, c64);
+    let tile_byte = s.m.bin(BinOp::Shl, tile_idx, c4);
+    let tile_off = s.m.bin(BinOp::Add, tile_base_off, tile_byte);
+
+    let g_nan = s.gs_load(gs, c0);
+    let nz_nan = s.m.cmp(Pred::Ne, g_nan, c0);
+    let f_nan_bb = s.m.new_block();
+    let f_inf_chk = s.m.new_block();
+    s.m.cond_br(nz_nan, f_nan_bb, f_inf_chk);
+    s.m.set_block(f_nan_bb);
+    s.raw_atomic(stats, AtomicOp::Add, tile_off, g_nan);
+    s.m.br(f_inf_chk);
+
+    s.m.set_block(f_inf_chk);
+    let g_inf = s.gs_load(gs, c1);
+    let nz_inf = s.m.cmp(Pred::Ne, g_inf, c0);
+    let f_inf_bb = s.m.new_block();
+    let f_ext_chk = s.m.new_block();
+    s.m.cond_br(nz_inf, f_inf_bb, f_ext_chk);
+    s.m.set_block(f_inf_bb);
+    let off_inf = s.m.bin(BinOp::Add, tile_off, c4);
+    s.raw_atomic(stats, AtomicOp::Add, off_inf, g_inf);
+    s.m.br(f_ext_chk);
+
+    s.m.set_block(f_ext_chk);
+    let g_ext = s.gs_load(gs, c2);
+    let nz_ext = s.m.cmp(Pred::Ne, g_ext, c0);
+    let f_ext_bb = s.m.new_block();
+    let f_max_chk = s.m.new_block();
+    s.m.cond_br(nz_ext, f_ext_bb, f_max_chk);
+    s.m.set_block(f_ext_bb);
+    let off_ext = s.m.bin(BinOp::Add, tile_off, c8);
+    s.raw_atomic(stats, AtomicOp::Add, off_ext, g_ext);
+    s.m.br(f_max_chk);
+
+    s.m.set_block(f_max_chk);
+    let g_max = s.gs_load(gs, c3);
+    let nz_max = s.m.cmp(Pred::Ne, g_max, c0);
+    let f_max_bb = s.m.new_block();
+    s.m.cond_br(nz_max, f_max_bb, exit_bb);
+    s.m.set_block(f_max_bb);
+    let off_max = s.m.bin(BinOp::Add, tile_off, c12);
+    s.raw_atomic(stats, AtomicOp::UMax, off_max, g_max);
+    s.m.br(exit_bb);
+
+    s.m.set_block(exit_bb);
+    s.try_finish([8, 8, 1], None)
 }
 
 #[cfg(test)]
@@ -937,13 +1527,57 @@ mod tests {
     }
 
     #[test]
+    fn hdr_tile_shaders_have_valid_containers() {
+        let zero = hdr_tile_zero_cs().expect("hdr_tile_zero_cs");
+        assert_valid_container(&zero, Stage::Compute, "hdr_tile_zero_cs");
+        let z_psv = dxbc_part(&zero, b"PSV0").unwrap();
+        assert_eq!(psv_resources(z_psv), vec![
+            (PsvResType::Cbv as u32, 0, 0),
+            (PsvResType::UavRaw as u32, 0, 0),
+        ]);
+
+        let scan = hdr_tile_scan_cs().expect("hdr_tile_scan_cs");
+        assert_valid_container(&scan, Stage::Compute, "hdr_tile_scan_cs");
+        let s_psv = dxbc_part(&scan, b"PSV0").unwrap();
+        assert_eq!(psv_resources(s_psv), vec![
+            (PsvResType::Cbv as u32, 0, 0),
+            (PsvResType::SrvRaw as u32, 0, 0),
+            (PsvResType::UavRaw as u32, 0, 0),
+        ]);
+    }
+
+    #[test]
+    fn d24_convert_shaders_have_valid_containers_and_metadata() {
+        let cs = d24_unpack_cs().expect("d24_unpack_cs");
+        assert_valid_container(&cs, Stage::Compute, "d24_unpack_cs");
+        let cs_psv = dxbc_part(&cs, b"PSV0").unwrap();
+        assert_eq!(psv_resources(cs_psv), vec![
+            (PsvResType::Cbv as u32, 0, 0),
+            (PsvResType::UavRaw as u32, 0, 0),
+        ]);
+
+        let vs = d24_write_vs().expect("d24_write_vs");
+        assert_valid_container(&vs, Stage::Vertex, "d24_write_vs");
+        let vs_psv = dxbc_part(&vs, b"PSV0").unwrap();
+        assert_eq!(psv_resources(vs_psv), vec![]);
+
+        let ps = d24_write_ps().expect("d24_write_ps");
+        assert_valid_container(&ps, Stage::Pixel, "d24_write_ps");
+        let ps_psv = dxbc_part(&ps, b"PSV0").unwrap();
+        assert_eq!(psv_resources(ps_psv), vec![
+            (PsvResType::Cbv as u32, 0, 0),
+            (PsvResType::SrvRaw as u32, 0, 0),
+        ]);
+    }
+
+    #[test]
     fn builtin_shaders_pass_validator_when_dxc_present() {
         if crate::gpu::recomp::dxc::location().is_err()
             || !crate::gpu::dxil::validate::validator_supported()
         {
             return;
         }
-        let cases: [(&str, Vec<u8>); 11] = [
+        let cases: [(&str, Vec<u8>); 16] = [
             ("dummy_cs", dummy_cs().unwrap()),
             ("dummy_vs", dummy_vs().unwrap()),
             ("dummy_ps", dummy_ps().unwrap()),
@@ -955,6 +1589,11 @@ mod tests {
             ("present_blit_point_ps", present_blit_point_ps().unwrap()),
             ("scatter_cs", scatter_cs().unwrap()),
             ("indirect_guard_cs", indirect_guard_cs(default_guard_cfg()).unwrap()),
+            ("hdr_tile_zero_cs", hdr_tile_zero_cs().unwrap()),
+            ("hdr_tile_scan_cs", hdr_tile_scan_cs().unwrap()),
+            ("d24_unpack_cs", d24_unpack_cs().unwrap()),
+            ("d24_write_vs", d24_write_vs().unwrap()),
+            ("d24_write_ps", d24_write_ps().unwrap()),
         ];
         for (name, blob) in cases {
             if let Err(e) = crate::gpu::dxil::validate::validate(&blob) {

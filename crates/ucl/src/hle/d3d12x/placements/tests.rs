@@ -964,3 +964,68 @@ fn fast_reject_table_flushes_during_unwind() {
     assert!(status.is_err());
     assert!(note_use_stats_snapshot().0 >= before + 46);
 }
+
+#[test]
+fn two_overlapping_placements_used_in_same_submit_do_not_flip_flop() {
+    let mut r = Registry::default();
+    let va = 0x9000_0000usize;
+    let older = 0x1111_0001usize;
+    let newer = 0x1111_0002usize;
+
+    r.place(
+        older,
+        va,
+        (va, va + 2 * MIB),
+        Backing::Pages(0x5EED_9001),
+        Kind::Target,
+        Desc::default(),
+        Instant::now(),
+        false,
+        true,
+    );
+    let placed_newer = r.place(
+        newer,
+        va + MIB,
+        (va + MIB, va + 3 * MIB),
+        Backing::Pages(0x5EED_9001),
+        Kind::Target,
+        Desc::default(),
+        Instant::now(),
+        false,
+        true,
+    );
+    assert!(placed_newer.victims.contains(&older));
+    assert!(r.superseded(older));
+    assert!(r.live[&newer].mapped);
+
+    // Same-submit recheck uses older then newer: remapping older leaves newer mapped.
+    let under_a = r.use_again_checked(older, u64::MAX).expect("older remaps");
+    assert_eq!(under_a, vec![newer]);
+    assert!(r.live[&older].mapped);
+    assert!(r.live[&newer].mapped);
+    assert!(!r.superseded(older));
+    assert!(!r.superseded(newer));
+
+    // Re-checking newer and older again does not re-unmap or flip-flop either placement.
+    assert!(r.use_again_checked(newer, u64::MAX).is_none());
+    assert!(r.use_again_checked(older, u64::MAX).is_none());
+    assert!(r.live[&older].mapped);
+    assert!(r.live[&newer].mapped);
+}
+
+#[test]
+fn retain_live_keeps_only_tracked_placements() {
+    let _guard = crate::hle::d3d12x::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tracked = 0x5555_0001usize;
+    let sampled_only = 0x5555_0002usize;
+    let existed = register_for_test(tracked, 0x9100_0000);
+    let mut keys = vec![sampled_only, tracked];
+    retain_live(&mut keys);
+    assert_eq!(keys, vec![tracked]);
+    unregister_for_test(tracked, existed);
+    let mut keys2 = vec![tracked, sampled_only];
+    retain_live(&mut keys2);
+    assert!(!keys2.contains(&sampled_only));
+}

@@ -251,6 +251,12 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
     let every = if std::env::var_os("UCL_PRECOMPILE_PARENT").is_some() { 1 } else { 200 };
     let next = AtomicUsize::new(0);
     let (done, compiled, cached, failed, skipped) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let tr_ok = AtomicUsize::new(0);
+    let base_tr_hits = recomp::dxc::cache_stats().hits;
+    if let Some(p) = startup {
+        p.reset_phase_counts();
+        p.waiting.store(n, Ordering::Relaxed);
+    }
     let (pipeline_failed, fatal_io_errors) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let fatal_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -306,7 +312,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
         "precompiling {n} shaders into {} ({} compile threads; {} memory windows{}{})",
         recomp::dxc::cache_dir().display(),
         recomp::dxc::compile_threads(),
-        windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT),
+        windows & !recomp::WINDOW_FLAGS,
         if windows & recomp::HEAP_WINDOWS != 0 { " from the descriptor heap" } else { "" },
         if split { ", split wave64 for a GPU with 32-lane waves" } else { "" }
     );
@@ -334,7 +340,16 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                 let i = order[pos];
                 let record_done = || {
                     let d = done.fetch_add(1, Ordering::Relaxed) + 1;
-                    if let Some(p) = startup { p.done.fetch_add(1, Ordering::Relaxed); }
+                    if let Some(p) = startup {
+                        p.done.fetch_add(1, Ordering::Relaxed);
+                        let ok = tr_ok.load(Ordering::Relaxed);
+                        let hit_delta = (recomp::dxc::cache_stats().hits.saturating_sub(base_tr_hits) as usize).min(ok);
+                        let proof_cached = cached.load(Ordering::Relaxed);
+                        let total_compiled = compiled.load(Ordering::Relaxed);
+                        p.cached.store(proof_cached.saturating_add(hit_delta), Ordering::Relaxed);
+                        p.compiled.store(total_compiled.saturating_sub(hit_delta), Ordering::Relaxed);
+                        p.waiting.store(n.saturating_sub(d), Ordering::Relaxed);
+                    }
                     if d % every == 0 { eprintln!("  {d}/{n} ({:.0} s)", t0.elapsed().as_secs_f64()); }
                 };
                 if pack_proof.as_ref().is_some_and(|p| p.covered(i)) {
@@ -415,6 +430,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                                     pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect, compiled: c });
                                 }
                             }
+                            tr_ok.fetch_add(1, Ordering::Relaxed);
                             compiled.fetch_add(1, Ordering::Relaxed)
                         }
                         Err(e) => {
@@ -448,6 +464,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                                     pipeline_jobs.lock().unwrap().push(PipelineJob { used, prewarm_indirect: false, compiled: c });
                                 }
                             }
+                            tr_ok.fetch_add(1, Ordering::Relaxed);
                             compiled.fetch_add(1, Ordering::Relaxed)
                         }
                         Err(e) => {
@@ -461,7 +478,10 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                 let mut record_failed = false;
                 for (stage, sampler_base, split, windows) in standalone_graphics_variants(&blob, &sh, graphics_split, windows) {
                     match recomp::pso::console_to_dxil_in(&blob, stage, sampler_base, split, windows) {
-                        Ok(_) => compiled.fetch_add(1, Ordering::Relaxed),
+                        Ok(_) => {
+                            tr_ok.fetch_add(1, Ordering::Relaxed);
+                            compiled.fetch_add(1, Ordering::Relaxed)
+                        }
                         Err(e) => {
                             record_error(&errors, format!("{name}: {}", first_error_line(&e)));
                             record_failed = true;
@@ -564,6 +584,13 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
     let fatal_io_errors = fatal_io_errors.into_inner();
     let compiled_count = compiled.into_inner();
     let cached_count = cached.into_inner();
+    let tr_ok_final = tr_ok.into_inner();
+    let tr_hit_delta = (recomp::dxc::cache_stats().hits.saturating_sub(base_tr_hits) as usize).min(tr_ok_final);
+    let (summary_compiled, summary_reused) = if crate::hle::d3d12x::pso_async::shader_prep_trace_enabled() {
+        (compiled_count.saturating_sub(tr_hit_delta), cached_count.saturating_add(tr_hit_delta))
+    } else {
+        (compiled_count, cached_count)
+    };
     let skipped_count = skipped.into_inner();
     let skipped_reason = if startup.is_some() { "runtime pairing or unsupported translation" } else { "GS – paired at pipeline creation" };
     if let Some(ComputeCoverage::Published(_, selected, _)) = coverage {
@@ -657,8 +684,8 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
     }
     if let Some(proof) = pack_proof { proof.save(); }
     let translate_phase = PhaseSummary {
-        compiled: compiled_count,
-        reused: cached_count,
+        compiled: summary_compiled,
+        reused: summary_reused,
         skipped: skipped_count,
         failed: translation_failed,
         first_error: if translation_failed > 0 { first_translation_error } else { None },

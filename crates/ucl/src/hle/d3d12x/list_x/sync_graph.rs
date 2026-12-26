@@ -298,10 +298,80 @@ impl SyncGraph {
 pub(super) static SYNC_GRAPH: Mutex<Option<SyncGraph>> = Mutex::new(None);
 
 pub(super) static ARMED_GPU_WAITS: AtomicUsize = AtomicUsize::new(0);
+static STALE_ARMED_WAITS_PRUNED: AtomicU64 = AtomicU64::new(0);
 
 /// Lock-free check for whether any cross-queue `Write64 -> Wait64` GPU wait is currently armed.
 pub(in crate::hle::d3d12x) fn has_armed_gpu_waits() -> bool {
     ARMED_GPU_WAITS.load(Ordering::Acquire) > 0
+}
+
+/// Cumulative count of completed armed GPU waits pruned during SRV rewrite checks.
+pub(in crate::hle::d3d12x) fn stale_armed_waits_pruned() -> u64 {
+    STALE_ARMED_WAITS_PRUNED.load(Ordering::Relaxed)
+}
+
+/// Prune completed `armed_waits` across `SYNC_GRAPH` before checking whether cross-queue GPU
+/// waits are genuinely still active (`rev#4219` a). Returns `(remaining_armed, stale_pruned)`.
+/// Must NOT be called while holding `SHARED_VIEW_EPOCHS`, `PENDING_DEFERRED_REWRITES`, or `TRACKED_SRVS`.
+pub(in crate::hle::d3d12x) unsafe fn prune_and_count_armed_gpu_waits() -> (usize, usize) {
+    if ARMED_GPU_WAITS.load(Ordering::Acquire) == 0 {
+        return (0, 0);
+    }
+    let mut stale_pruned = 0usize;
+    {
+        let mut g = SYNC_GRAPH.lock().unwrap();
+        if let Some(sg) = g.as_mut() {
+            for cell in sg.cells.values_mut() {
+                if !cell.armed_waits.is_empty() {
+                    let before = cell.armed_waits.len();
+                    let _ = prune_completed_waits(cell);
+                    stale_pruned += before.saturating_sub(cell.armed_waits.len());
+                }
+            }
+        }
+    }
+    let remaining = ARMED_GPU_WAITS.load(Ordering::Acquire);
+    if stale_pruned > 0 {
+        let total = STALE_ARMED_WAITS_PRUNED.fetch_add(stale_pruned as u64, Ordering::Relaxed) + stale_pruned as u64;
+        static LOG_CALLS: AtomicU64 = AtomicU64::new(0);
+        let c = LOG_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+        if c <= 4 || c.is_power_of_two() {
+            crate::xlog_info!(
+                "D3D12.X: pruned {stale_pruned} stale armed GPU wait(s) at SRV rewrite check (remaining={remaining}, total_pruned={total})"
+            );
+        }
+    }
+    (remaining, stale_pruned)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn arm_test_gpu_wait(va: u64, fence: ID3D12Fence, wait_val: u64) {
+    let mut g = SYNC_GRAPH.lock().unwrap();
+    let sg = g.get_or_insert_with(SyncGraph::default);
+    let cell = sg.cells.entry(va).or_default();
+    cell.fence = Some(fence);
+    cell.armed_waits.push(ArmedGpuWait::new_at_completions(
+        wait_val,
+        0x7E57_9000,
+        0,
+        1,
+        Instant::now(),
+        false,
+        0,
+    ));
+    ARMED_GPU_WAITS.fetch_add(1, Ordering::AcqRel);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn clear_test_gpu_wait(va: u64) {
+    let mut g = SYNC_GRAPH.lock().unwrap();
+    let Some(sg) = g.as_mut() else { return };
+    if let Some(cell) = sg.cells.remove(&va) {
+        let removed = cell.armed_waits.len();
+        if removed > 0 {
+            ARMED_GPU_WAITS.fetch_sub(removed, Ordering::AcqRel);
+        }
+    }
 }
 
 /// Remove any `armed_waits` and `submitted_signals` already satisfied on the GPU (or if the device

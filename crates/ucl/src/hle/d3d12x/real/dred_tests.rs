@@ -790,6 +790,7 @@ fn ei_roots_and_descriptors_at_dred_position() {
         heaps: [true, false],
         inline_ms: 40,
         remap_tables: None,
+        uav_tables: None,
     });
     let mut root_bytes = vec![0u8; 40];
     root_bytes[0..4].copy_from_slice(&0x11u32.to_le_bytes());
@@ -941,6 +942,7 @@ fn ei_roots_handles_bvh_short_bytes_unreadable_table_and_param_cap() {
         heaps: [false, false],
         inline_ms: 64,
         remap_tables: None,
+        uav_tables: None,
     });
     // Truncated after 8 bytes so p2 (Descriptor at 8) and p3 (Table at 16) are `<short>`.
     let mut root_bytes = vec![0u8; 8];
@@ -1051,6 +1053,7 @@ fn ei_roots_distinguishes_locked_replaced_and_uncaptured_heaps() {
         heaps: [true, true],
         inline_ms: 16,
         remap_tables: None,
+        uav_tables: None,
     });
     let mut root_bytes = vec![0u8; 16];
     root_bytes[0..4].copy_from_slice(&0x1000u32.to_le_bytes());

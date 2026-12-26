@@ -638,7 +638,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     real::preserve_vtable(list, ext);
     static CLOSE_ERR: AtomicU64 = AtomicU64::new(0);
     if close_hr < 0 {
-        note_close_failure();
+        note_close_failure_detail("mid_list_split", list as usize, ty.0, close_hr);
         // A list whose Close failed removes the device when it is submitted, and no Reset opens
         // it again, but it does not hold its allocator: an empty list closed on that allocator
         // takes its place with what UCL tracked of it (waits, Write64 signals, CPU writes; what
@@ -695,6 +695,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
     super::super::bind::install_prepared_split(next_bindings);
     super::super::lut3d::list_reset(next_pc as usize);
     restore_bindings(next_pc, bindings, ty);
+    super::super::target_uses::reseed_bound_targets(next_pc);
 
     if ty == D3D12_COMMAND_LIST_TYPE_DIRECT {
         let info = if bound_pso != 0 { device_x::base_depth_bias_info(bound_pso) } else { None };
@@ -758,6 +759,7 @@ pub(super) unsafe fn split_recording(list: *mut c_void, reason: SegmentReason) -
         drop(LISTS.replace(seg as usize, state));
         super::super::bind::install_prepared_split(deferred_bindings.unwrap());
         super::super::bind::pass_arena(list, next_pc);
+        super::super::target_uses::reseed_bound_targets(seg);
         super::super::title_list::push_segment(wrapper, seg);
     }
     super::super::title_list::activate_segment(wrapper, list, next_pc);
@@ -857,9 +859,14 @@ unsafe fn record_empty(p: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE
 /// What UCL tracks of the list `from` goes to `to`, which takes its place in a recording, but
 /// not its texture writes and transitions: what `from` recorded for the GPU is lost.
 fn move_list_state(from: usize, to: usize) {
-    let Some(mut s) = LISTS.remove(from) else { return };
+    if from == to {
+        return;
+    }
+    let Some(mut s) = LISTS.remove_raw(from) else { return };
     s.texture_writes.clear();
     s.texture_transitions.clear();
+    let moved_named = s.list_named.clone();
+    let moved_since = s.list_named_since;
     let dropped_retained = s.take_depth_uav_retained();
     let dropped_old = LISTS.replace(to, s).map(|mut old| {
         old.clear_sparse_writes();
@@ -868,8 +875,16 @@ fn move_list_state(from: usize, to: usize) {
         old.clear_waits();
         old
     });
+    if !moved_named.is_empty() {
+        super::super::late_release::list_named_rekey(from, to, &moved_named, moved_since);
+    }
     drop(dropped_retained);
     drop(dropped_old);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn move_list_state_for_test(from: usize, to: usize) {
+    move_list_state(from, to);
 }
 
 /// Prepare a closed, empty dispatch segment without publishing it into the recording.
@@ -975,6 +990,12 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn wait64_x(this: *mut c_void,
 ///
 /// # Safety
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
+static KICKOFF_TEXTURE_WRITE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::hle::d3d12x) fn kickoff_texture_write_count() -> u64 {
+    KICKOFF_TEXTURE_WRITE_COUNT.load(Ordering::Relaxed)
+}
+
 pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     static NO_QUEUE: AtomicU64 = AtomicU64::new(0);
     static ERR: AtomicU64 = AtomicU64::new(0);
@@ -1071,7 +1092,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     let close_hr = pc::<unsafe extern "system" fn(*mut c_void) -> i32>(this, PC_CLOSE)(this);
     real::preserve_vtable(this, ext);
     if close_hr < 0 {
-        note_close_failure();
+        let ty = list_type(this).0;
+        note_close_failure_detail("kickoff", this as usize, ty, close_hr);
         if let Some(effects) = preclose_effects {
             restore_kickoff_native_generations(this as usize, effects.native_generations);
             restore_kickoff_depth_uav_retained(this as usize, effects.depth_uav_retained);
@@ -1101,6 +1123,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     }
     super::super::capture::kickoff(this, queue);
 
+    let own_writes: Vec<_> = submission::window_writes(&sparse_writes.0, &sparse_writes.1).collect();
     let mut kickoff_tracked_writes = sparse_writes.0.clone();
     let mut kickoff_tracked_reads = Vec::new();
     let hot_on = super::super::title_textures::hot_looks_enabled();
@@ -1126,7 +1149,29 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             }
         }
     }
-    let guarded_submit = real::begin_guarded_title_submission(q_raw, &[this], &kickoff_tracked_writes, &kickoff_tracked_reads);
+    // Execution order (`rev#4207` #1): prior split segments execute FIRST, then `this`'s own
+    // `texture_writes` (captured in the local `texture_writes` vec because `take_kickoff_effects`
+    // already drained `LISTS[this].texture_writes`).
+    let mut kickoff_texture_writes: Vec<super::super::title_textures::GpuWrite> = Vec::new();
+    for &p in &prior_peek {
+        LISTS.with_if_present(p as usize, |s| {
+            kickoff_texture_writes.extend_from_slice(&s.texture_writes);
+        });
+    }
+    kickoff_texture_writes.extend_from_slice(&texture_writes);
+    if !kickoff_texture_writes.is_empty() {
+        KICKOFF_TEXTURE_WRITE_COUNT.fetch_add(kickoff_texture_writes.len() as u64, Ordering::Relaxed);
+    }
+    let _due = real::wait_for_memory_or_stop([this].iter().chain(&prior_peek));
+    super::super::target_uses::recheck_lists_before_submit([this].into_iter().chain(prior_peek.iter().copied()));
+    let mut guarded_submit = real::begin_guarded_title_submission_with_texture_writes(
+        q_raw,
+        &[this],
+        &kickoff_tracked_writes,
+        &kickoff_tracked_reads,
+        &kickoff_texture_writes,
+    );
+    super::super::unbound_write_check::check_submission_iter([this].into_iter().chain(prior_peek.iter().copied()));
     super::super::gpu_profile::note_queue(q_raw);
     type ExecFn = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let exec: ExecFn = transmute_copy(&real::orig_fn(q_raw, PC_QUEUE_EXECUTE_COMMAND_LISTS));
@@ -1144,7 +1189,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             let plan = submission_plan(prior);
             wait_after_cpu_write = plan.cpu_producer_overlaps(&waits, plan.effects.len());
             let mut submitted = Vec::with_capacity(prior.len());
-            let (completions, _) = execute_submission_plan_with_completions(q_raw, &plan, &waits, |chunk| {
+            // (`this` goes out after them)
+            let again = |done: &[*mut c_void], left: &[*mut c_void], writes: &[(usize, usize)]| {
+                mapped_after_wait(q_raw, done, &[left, &[this]].concat(), &[writes, &own_writes].concat(), Some(&mut guarded_submit))
+            };
+            let (completions, _) = execute_submission_plan_with_completions(q_raw, &plan, &waits, again, |chunk| {
                 match real::submit_ordered_in_queue_turn_with(
                     q_raw as usize,
                     real::SUBMIT_ORDERING_MAX_RETRIES,
@@ -1175,6 +1224,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                         super::super::gpu_times::executed(q_raw, lists);
                         submitted.extend_from_slice(lists);
                         copy_scratch_submitted(q_raw, lists);
+                        on_lists_submitted(lists);
                         let completion = chunk.submit_effects(q_raw);
                         note_submitted(q_raw);
                         (true, completion)
@@ -1205,7 +1255,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             }
         }
         if sparse_again_after_split(wait_all_on(q_raw, &waits, &write64_signals), split_sparse_after_cpu_waits_only()) {
-            mapped_after_wait(q_raw);
+            mapped_after_wait(q_raw, &prior_peek, &[this], &own_writes, Some(&mut guarded_submit));
         }
     }
 
@@ -1244,12 +1294,13 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                     super::super::lut3d::submitted(&one);
                     super::super::lut3d::list_reset(this as usize);
                     copy_scratch_submitted(q_raw, &one);
+                    on_lists_submitted(&one);
                     super::super::title_textures::publish_submission_effects(queue_identity(q_raw as usize), &texture_writes, &texture_transitions);
                     if let Some(w) = kickoff_wrapper {
                         super::super::title_textures::forget_list_closed(w as usize);
                     }
                     signal_write64_pairs(q_raw, &write64_signals);
-                    if !sparse_writes.0.is_empty() || !sparse_writes.1.is_empty() {
+                    if !sparse_writes.0.is_empty() || !sparse_writes.1.is_empty() || super::super::sparse::has_shader_copy_readbacks() {
                         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&q_raw) {
                             super::super::sparse::readback_after_execute(q, &sparse_writes.0, &sparse_writes.1);
                         }
@@ -1280,9 +1331,15 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         if once(&ERR, 8) {
             crate::xlog_warn!("D3D12.X: KickoffX – could not reserve submission retirement state; resetting the unsubmitted recording");
         }
+        clear_list_named_resources(this as usize);
     }
     // Submitted or discarded, `this` starts a new recording in the common Reset tail.
 
+    let mut kickoff_branch = if kickoff_split.is_some() {
+        super::super::late_release::kickoff_branch::PRIMARY
+    } else {
+        super::super::late_release::kickoff_branch::SAME
+    };
     let mut target = if let Some((primary, _, reclaimed)) = kickoff_split {
         let (ended_early, pred_buf_obj, mut bindings_copy) = LISTS
             .with_if_present(this as usize, |s| {
@@ -1297,7 +1354,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
             clear_segment_state(seg);
             super::super::alloc_pool::retire_recording(seg);
         }
-        let (old_generations, old_depth_retained) = LISTS
+        let (old_generations, old_depth_retained, old_named) = LISTS
             .with_if_present(primary as usize, |s| {
                 s.allocator = alloc;
                 s.bound_pso = bound_pso;
@@ -1317,9 +1374,16 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 s.texture_writes.clear();
                 s.cpu_writes.clear();
                 s.bindings = bindings_copy;
-                (s.take_native_generations(), s.take_depth_uav_retained())
+        let old_named = std::mem::take(&mut s.list_named);
+        s.list_named_since = None;
+        s.submitted_since_reset = false;
+        (s.take_native_generations(), s.take_depth_uav_retained(), old_named)
             })
-            .unwrap_or_else(|| (Vec::new(), Vec::new()));
+            .unwrap_or_else(|| (Vec::new(), Vec::new(), Vec::new()));
+        if !old_named.is_empty() {
+            let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+            super::super::late_release::list_named_clear(primary as usize, &raws);
+        }
         drop(old_generations);
         drop(old_depth_retained);
         primary
@@ -1351,6 +1415,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                 super::super::bind::reset(target, 0, 0);
                 real::dispatch_chain::list_reset(target as usize);
                 super::super::title_list::swap_in_standby(wrapper, target, standby_pc);
+                let mut old_named = Vec::new();
                 LISTS.with(standby_pc as usize, |s| {
                     s.allocator = alloc;
                     s.list_type = Some(ty);
@@ -1372,7 +1437,15 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                     s.texture_writes.clear();
                     s.cpu_writes.clear();
                     s.bindings = bindings_copy;
+                    old_named = std::mem::take(&mut s.list_named);
+                    s.list_named_since = None;
+                    s.submitted_since_reset = false;
                 });
+                if !old_named.is_empty() {
+                    let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+                    super::super::late_release::list_named_clear(standby_pc as usize, &raws);
+                }
+                kickoff_branch = super::super::late_release::kickoff_branch::STANDBY;
                 target = standby_pc;
             } else {
                 standby = Some((wrapper, standby_pc));
@@ -1413,6 +1486,8 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if reset_hr < 0 {
         return warn(&ERR, "KickoffX", format_args!("Reset after kickoff failed ({reset_hr:#x})"));
     }
+    super::super::late_release::note_kickoff_branch(kickoff_branch);
+    super::super::sparse::forget_buffer_uses(target as usize);
     super::super::bind::reset_uav_dirty(target);
     super::super::bind::invalidate_pc_root_cache_both(target);
     record_native_generation(target as usize, init_generation);
@@ -1439,6 +1514,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
     if let Some(b) = bindings {
         restore_bindings(target, &b, ty);
     }
+    super::super::target_uses::reseed_bound_targets(target);
 
     // Reset() cleared the PC list's native RSSetDepthBias state to (0, 0, 0) and bound init_pso.
     LISTS.with_if_present(target as usize, |s| {
@@ -1446,6 +1522,7 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
         s.using_fallback_pso = false;
         s.pso_dirty = false;
         s.bindings.fixed_dedup_valid = 0;
+        s.submitted_since_reset = false;
         // (other queues may run between what went and what follows)
         s.depth_in_step.clear();
     });

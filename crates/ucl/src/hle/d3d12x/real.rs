@@ -186,6 +186,15 @@ pub struct D3d12Stats {
     /// Exact receipts discarded rather than blocking a submitter on report collection.
     #[serde(default)]
     pub gpu_completion_tracker_contentions: u64,
+    /// Total command-list `Close()` failures across title, DMA, split, console, and kickoff lists.
+    #[serde(default)]
+    pub close_failures: u64,
+    /// First observed command-list `Close()` failure detail (`site`, list ptr, type, HRESULT).
+    #[serde(default)]
+    pub first_close_failure: Option<String>,
+    /// Deferred-resource resolution counts for `console_list::close()` copies and barriers.
+    #[serde(default)]
+    pub console_list_copies: super::console_list::ConsoleListCopyStats,
 }
 
 static ADAPTER: Mutex<String> = Mutex::new(String::new());
@@ -286,6 +295,9 @@ pub fn stats() -> D3d12Stats {
         gpu_completion_capacity_evictions,
         gpu_completion_receipt_failures: GPU_COMPLETION_RECEIPT_FAILURES.load(Ordering::Relaxed),
         gpu_completion_tracker_contentions: GPU_COMPLETION_TRACKER_CONTENTIONS.load(Ordering::Relaxed),
+        close_failures: super::list_x::close_failures(),
+        first_close_failure: super::list_x::first_close_failure(),
+        console_list_copies: super::console_list::copy_stats(),
     }
 }
 
@@ -517,6 +529,14 @@ unsafe extern "system" fn debug_message(_category: D3D12_MESSAGE_CATEGORY, sever
     }
     let t = if text.is_null() { String::new() } else { String::from_utf8_lossy(text.as_bytes()).into_owned() };
     crate::xlog_warn!("D3D12 debug layer ({}, id {}): {t}", if severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 { "error" } else { "warning" }, id.0);
+    if id.0 == 858 {
+        static BT858: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let k = BT858.fetch_add(1, Ordering::Relaxed) + 1;
+        if k <= 4 {
+            let bt = std::backtrace::Backtrace::force_capture();
+            crate::xlog_warn!("D3D12 debug layer id 858 backtrace #{k} (tid {:?}):\n{bt}", std::thread::current().id());
+        }
+    }
 }
 
 type QiFn = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
@@ -530,6 +550,8 @@ pub unsafe fn create_device(riid: *const c_void, ppv: *mut *mut c_void) -> HRESU
     if dev.is_null() {
         return E_INVALIDARG;
     }
+    // (settled here: the driver is loaded, and the title has no list yet)
+    let _ = super::view_parts::global();
     if !riid.is_null() {
         let qi: QiFn = std::mem::transmute(*vt(dev));
         let hr = qi(dev, riid as *const GUID, ppv);
@@ -2026,7 +2048,7 @@ pub(super) use placement::{insert_uma_buffer, set_test_buffer_delta, set_test_co
 mod resource_calls;
 mod title_width;
 use resource_calls::*;
-pub(super) use resource_calls::{CommittedOwner, claim_committed_default, committed_default_bytes_for, committed_default_bytes_of, live_pc_buffer_room, live_pc_buffer_room_in_mirror, live_pc_buffer_room_in_uma, note_mirror_va_range, note_title_address, resource_ending, title_address};
+pub(super) use resource_calls::{CommittedOwner, claim_committed_default, committed_default_bytes_for, committed_default_bytes_of, committed_default_entries_pair, live_pc_buffer_room, live_pc_buffer_room_in_mirror, live_pc_buffer_room_in_uma, note_mirror_va_range, note_title_address, resource_ending, title_address};
 #[cfg(test)]
 pub(super) use resource_calls::{ForceCommittedTrackingGuard, TestPcBufferVaGuard, depth_twin_bytes_for, note_committed_default_for_test, other_committed_default_bytes_for, pc_buffer_va_count_for_test, pc_buffer_va_in_mirror_count_for_test, pc_buffer_va_in_uma_count_for_test, pc_buffer_va_mirror_range_count_for_test, pc_buffer_va_test_replace_and_forget_stale, set_test_res_release_after_pending_gate, set_test_res_release_before_pending_gate, take_committed_default_for_test, test_res_release_concurrent_last_leaves_scratch_pending, test_res_release_non_last_removes, test_res_release_stale_ticket};
 
@@ -2501,6 +2523,8 @@ fn overrides(kind: Kind) -> Vec<(&'static str, usize)> {
             ("ClearRenderTargetView", cl_clear_rtv as usize),
             ("DiscardResource", cl_discard_resource as usize),
             ("ExecuteIndirect", cl_execute_indirect as usize),
+            ("SOSetTargets", cl_so_set_targets as usize),
+            ("BuildRaytracingAccelerationStructure", cl_build_structure as usize),
             ("AtomicCopyBufferUINT", cl_atomic_copy_buffer_uint as usize),
             ("AtomicCopyBufferUINT64", cl_atomic_copy_buffer_uint64 as usize),
         ]),
@@ -2613,6 +2637,7 @@ unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
         crate::hle::api_cost::Call::ListLifecycle,
     );
     super::bind::flush_two_pass(this, super::bind::RunEnd::Close);
+    super::hdr_target_scan::before_close(this);
     super::list_x::before_close(this);
     super::gpu_times::before_close(this);
     if super::submit_markers::on()
@@ -2639,13 +2664,23 @@ unsafe extern "system" fn cl_close(this: *mut c_void) -> HRESULT {
         super::title_textures::note_list_closed(this as usize);
     }
     if hr < 0 {
-        super::list_x::note_close_failure();
         let ty: RefFn = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "GetType")));
+        let list_ty = ty(this);
+        let site = if super::console_list::is_backing(this) {
+            "console_list"
+        } else if super::submit_markers::in_ucl_lifecycle()
+            || super::title_textures::is_own_work()
+            || super::present::presenting()
+        {
+            "ucl_list"
+        } else {
+            "title_list"
+        };
+        super::list_x::note_close_failure_detail(site, this as usize, list_ty as i32, hr);
         let (enh_global, enh_buf, sc_tex_alias, sc_fb_alias) =
             super::barrier_stats::close_failure_counts();
         crate::xlog_warn!(
-            "D3D12.X: command list {this:p} (type {}) Close → {:#x} (enh_global={enh_global} enh_buf={enh_buf} sc_tex_alias={sc_tex_alias} sc_fb_alias={sc_fb_alias})",
-            ty(this),
+            "D3D12.X: command list {this:p} ({site}, type {list_ty}) Close → {:#x} (enh_global={enh_global} enh_buf={enh_buf} sc_tex_alias={sc_tex_alias} sc_fb_alias={sc_fb_alias})",
             hr as u32
         );
     }
@@ -2695,6 +2730,7 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, in
         if !super::title_textures::is_own_work() && !super::present::presenting() {
             super::title_textures::forget_list_closed(this as usize);
         }
+        super::sparse::forget_buffer_uses(this as usize);
         note_native_pso_bind(this);
         super::list_x::on_pc_reset(this, initial_state as usize);
         prepared.record_generation(this as usize);
@@ -3311,6 +3347,46 @@ unsafe fn native_create_committed_resource_raw(
     }
 }
 
+/// Unadopted native `ID3D12Device::CreatePlacedResource` (never runs UCL's title placement hook).
+pub(super) unsafe fn native_create_placed_resource(
+    dev: &ID3D12Device,
+    heap_raw: usize,
+    heap_offset: u64,
+    desc: &D3D12_RESOURCE_DESC,
+    state: u32,
+) -> Result<ID3D12Resource, HRESULT> {
+    let raw = dev.as_raw();
+    let mut out: *mut c_void = std::ptr::null_mut();
+    let iid = &ID3D12Resource::IID as *const _ as *const GUID;
+    if is_adopted_known_readable(raw) {
+        type F = unsafe extern "system" fn(
+            *mut c_void,
+            *mut c_void,
+            u64,
+            *const D3D12_RESOURCE_DESC,
+            u32,
+            *const c_void,
+            *const GUID,
+            *mut *mut c_void,
+        ) -> HRESULT;
+        let f: F = std::mem::transmute(orig_fn(raw, pc_slot!("ID3D12Device", "CreatePlacedResource")));
+        let hr = f(raw, heap_raw as *mut c_void, heap_offset, desc, state, std::ptr::null(), iid, &mut out);
+        if hr >= 0 && !out.is_null() {
+            return Ok(ID3D12Resource::from_raw(out));
+        }
+        return Err(if hr < 0 { hr } else { windows_sys::Win32::Foundation::E_FAIL });
+    }
+    let heap_ptr = heap_raw as *mut c_void;
+    let Some(heap) = ID3D12Heap::from_raw_borrowed(&heap_ptr) else {
+        return Err(windows_sys::Win32::Foundation::E_INVALIDARG);
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    match dev.CreatePlacedResource(heap, heap_offset, desc, D3D12_RESOURCE_STATES(state as i32), None, &mut res) {
+        Ok(()) => res.ok_or(windows_sys::Win32::Foundation::E_FAIL),
+        Err(e) => Err(e.code().0),
+    }
+}
+
 /// Unadopted native `ID3D12Device::CreateCommittedResource` on an explicit heap (e.g. `DEFAULT`
 /// or `CUSTOM(L0)` fallback when `local_budget` refuses local VRAM), applying
 /// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT` when supported and eligible with seamless
@@ -3529,6 +3605,8 @@ pub fn end_title(code: u32) -> ! {
         let watchdog = rx.recv_timeout(std::time::Duration::from_secs(1)).unwrap_or(0);
         super::depth_uav::log_native_shutdown_summary();
         super::sparse::log_shutdown_telemetry();
+        super::console_list::log_shutdown_summary();
+        super::list_x::log_close_failure_summary();
         super::title_textures::log_fence_wait_telemetry();
         super::bind::log_slicer_va_summary(true);
         super::pso_recipes::log_capture_failures_if_any();
@@ -3716,6 +3794,10 @@ pub(crate) use owned_desc::{shader_key, shader_key_of_hash, shader_set_key, shad
 pub(super) fn shader_blob_for_base(bytes: &[u8]) -> Arc<[u8]> {
     owned_desc::intern_shader_blob(bytes)
 }
+
+mod shader_shelf;
+use shader_shelf::KeptDesc;
+pub(super) use shader_shelf::{shelve_shader, unshelve_shader, ShelfRef};
 
 mod background_builds;
 use background_builds::*;
@@ -3922,13 +4004,14 @@ unsafe extern "system" fn dev_create_rtv(this: *mut c_void, res: *mut c_void, de
     }
     let desc = copy.as_ref().map_or(desc, |c| c as *const _ as *const c_void);
     f(this, pc_res, desc, handle);
+    super::target_uses::note_rtv_view(handle, res as usize, pc_res as usize);
     super::present::note_rtv(handle, res);
     if super::memory_report::tile_telemetry_enabled() && !res.is_null() {
         super::vram::note_touch(res as usize, super::vram::TOUCH_WRITE);
         if let Some((p, bytes)) = super::vram::target_va_bytes(res as usize) {
-            super::sparse::note_gpu_write_range(p, bytes);
+            super::sparse::note_tile_write_range(p, bytes);
         } else if let Some(p) = title_address(res as usize) {
-            super::sparse::note_gpu_write_range(p, 0x1_0000);
+            super::sparse::note_tile_write_range(p, 0x1_0000);
         }
     }
     if super::capture::enabled() {
@@ -3973,6 +4056,7 @@ unsafe extern "system" fn cl_clear_rtv(this: *mut c_void, rtv: usize, color: *co
             super::lut3d::wrote(r, false, || format!("ClearRenderTargetView {rtv:#x} to {:?}, {n} rects", color.as_ref()));
         }
     }
+    super::target_uses::note_rtv_on(this, rtv, super::target_uses::By::Clear);
     f(this, rtv, color, n, rects)
 }
 
@@ -3983,9 +4067,11 @@ unsafe extern "system" fn cl_om_set_render_targets(this: *mut c_void, n: u32, rt
         crate::hle::api_cost::Call::BindState,
     );
     type F = unsafe extern "system" fn(*mut c_void, u32, *const usize, i32, *const usize);
+    super::hdr_target_scan::before_om_set_render_targets(this, n, rtvs, single);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "OMSetRenderTargets")));
     f(this, n, rtvs, single, dsv);
     super::list_x::note_render_targets(this, n, rtvs, single, dsv);
+    super::target_uses::note_bound(this);
     let _ = super::capture::op(this, || Some(super::capture::targets_op(this)));
     if super::present::trace_frame() {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -4129,6 +4215,32 @@ pub(super) unsafe fn native_set_compute_root_uav(this: *mut c_void, slot: u32, v
     f(this, slot, va);
 }
 
+/// Native `ID3D12GraphicsCommandList::SetComputeRootShaderResourceView` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_compute_root_srv(this: *mut c_void, slot: u32, va: u64) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u64);
+    let f: F = std::mem::transmute(native_fn(
+        this,
+        pc_slot!("ID3D12GraphicsCommandList", "SetComputeRootShaderResourceView"),
+    ));
+    f(this, slot, va);
+}
+
+/// Native `ID3D12GraphicsCommandList::SetComputeRoot32BitConstants` bypassing any wrapper hooks.
+pub(super) unsafe fn native_set_compute_root_32bit_constants(
+    this: *mut c_void,
+    slot: u32,
+    num_values: u32,
+    src_data: *const c_void,
+    dest_offset: u32,
+) {
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, *const c_void, u32);
+    let f: F = std::mem::transmute(native_fn(
+        this,
+        pc_slot!("ID3D12GraphicsCommandList", "SetComputeRoot32BitConstants"),
+    ));
+    f(this, slot, num_values, src_data, dest_offset);
+}
+
 /// Native `ID3D12GraphicsCommandList::SetGraphicsRootUnorderedAccessView` bypassing any wrapper hooks.
 pub(super) unsafe fn native_set_graphics_root_uav(this: *mut c_void, slot: u32, va: u64) {
     type F = unsafe extern "system" fn(*mut c_void, u32, u64);
@@ -4232,6 +4344,8 @@ unsafe extern "system" fn cl_copy_tiles(
         D3D12_TILE_COPY_FLAGS,
     );
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "CopyTiles")));
+    super::list_x::note_list_named_use(this as usize, buffer as usize, super::late_release::list_use::COPY);
+    super::target_uses::note_on(this, tiled_resource as usize, super::target_uses::By::Tiles);
     f(this, tiled_resource, tile_region_start_coordinate, tile_region_size, buffer, buffer_start_offset_in_bytes, flags);
 }
 
@@ -4243,7 +4357,36 @@ unsafe extern "system" fn cl_discard_resource(
     super::bind::mark_rt_ds_dirty(this);
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, *const D3D12_DISCARD_REGION);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "DiscardResource")));
+    super::target_uses::note_on(this, resource as usize, super::target_uses::By::Discard);
     f(this, resource, region);
+}
+
+/// SOSetTargets: only noted for the zero scan (`kernelx::window_use`)
+unsafe extern "system" fn cl_so_set_targets(this: *mut c_void, first: u32, n: u32, views: *const D3D12_STREAM_OUTPUT_BUFFER_VIEW) {
+    if !views.is_null() && crate::hle::kernelx::window_use::on() {
+        for v in std::slice::from_raw_parts(views, n as usize) {
+            crate::hle::kernelx::window_use::stream_out(v.BufferLocation as usize, v.SizeInBytes as usize, v.BufferFilledSizeLocation as usize);
+        }
+    }
+    type F = unsafe extern "system" fn(*mut c_void, u32, u32, *const D3D12_STREAM_OUTPUT_BUFFER_VIEW);
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "SOSetTargets")));
+    f(this, first, n, views)
+}
+
+/// BuildRaytracingAccelerationStructure: only noted for the zero scan (`kernelx::window_use`)
+unsafe extern "system" fn cl_build_structure(this: *mut c_void, d: *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, n: u32, info: *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC) {
+    if crate::hle::kernelx::window_use::on() {
+        if let Some(d) = d.as_ref() {
+            crate::hle::kernelx::window_use::structure(d.DestAccelerationStructureData as usize);
+            crate::hle::kernelx::window_use::structure(d.ScratchAccelerationStructureData as usize);
+        }
+        if !info.is_null() {
+            std::slice::from_raw_parts(info, n as usize).iter().for_each(|i| crate::hle::kernelx::window_use::structure(i.DestBuffer as usize));
+        }
+    }
+    type F = unsafe extern "system" fn(*mut c_void, *const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, u32, *const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC);
+    let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList4", "BuildRaytracingAccelerationStructure")));
+    f(this, d, n, info)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4258,6 +4401,7 @@ unsafe extern "system" fn cl_atomic_copy_buffer_uint(
     dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
 ) {
     super::list_x::note_pending_direct_console_buf_write(this, dst_buffer as usize);
+    super::sparse::note_buffer_use(this as usize, src_buffer as usize);
     super::bind::mark_uav_dirty(this);
     type F = unsafe extern "system" fn(
         *mut c_void,
@@ -4294,6 +4438,7 @@ unsafe extern "system" fn cl_atomic_copy_buffer_uint64(
     dependent_subresource_ranges: *const D3D12_SUBRESOURCE_RANGE_UINT64,
 ) {
     super::list_x::note_pending_direct_console_buf_write(this, dst_buffer as usize);
+    super::sparse::note_buffer_use(this as usize, src_buffer as usize);
     super::bind::mark_uav_dirty(this);
     type F = unsafe extern "system" fn(
         *mut c_void,
@@ -4360,6 +4505,10 @@ unsafe extern "system" fn cl_execute_indirect(
 ) {
     let kind = EI_NOTE_KIND.with(|k| k.get());
     let chain = suppresses_pc_ei_note(kind);
+    // (the title may hold the PC list and call it past `bind::execute_indirect`)
+    if super::view_parts::global().is_some() && super::bind::left_out_for_parts(super::bind::indirect_signature(sig as usize), chain) {
+        return;
+    }
     let is_compute = pc_indirect_is_compute(chain, || super::bind::indirect_signature(sig as usize).arg_types());
     if chain {
         super::bind::mark_uav_dirty(this);
@@ -4402,6 +4551,8 @@ unsafe extern "system" fn cl_execute_indirect(
         );
     }
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, u64, *mut c_void, u64);
+    super::sparse::note_buffer_use(this as usize, arg_buf as usize);
+    super::sparse::note_buffer_use(this as usize, cnt_buf as usize);
     let f: F = std::mem::transmute(orig_fn(this, pc_slot!("ID3D12GraphicsCommandList", "ExecuteIndirect")));
     f(this, sig, max_count, arg_buf, arg_off, cnt_buf, cnt_off);
 }
@@ -4982,6 +5133,9 @@ pub(super) fn has_vram_wait_failed(queue_key: usize) -> bool {
 }
 
 pub(super) unsafe fn verify_vram_ordered_for_submit_in_turn(queue: *mut c_void) -> bool {
+    if !super::small_tex::wait_zero_copies_raw(queue) {
+        return false;
+    }
     let queue_key = queue as usize;
     if VRAM_COMPACTION_SYNC_UNORDERED_COUNT.load(Ordering::Acquire) == 0
         && !has_vram_wait_failed(queue_key)
@@ -5225,37 +5379,108 @@ pub(super) unsafe fn verify_sparse_ordered_for_submit_in_turn(queue: *mut c_void
 /// `q_execute_command_lists` and `list_x::kickoff_x`).
 ///
 /// Field declaration order matches reverse-enter drop order: `_tracked_write_guard` drops first,
-/// then `_vram_handoff_guard` exits `VRAM_COMPACTION_HANDOFF_GATE`, then `_sparse_handoff_guard`
-/// exits the sparse handoff gate and flushes any latched post-handoff maintenance wake strictly
-/// AFTER both the VRAM and sparse handoff gates have been released.
+/// then the two handoff gates are left (`TitleHandoff`).
 pub(super) struct GuardedTitleSubmission {
     _tracked_write_guard: Option<super::sparse::TrackedWriteGuard>,
-    _vram_handoff_guard: CompactionConsumerHandoffGuard<'static>,
-    _sparse_handoff_guard: SparseSubmitHandoffGuard,
+    handoff: Option<TitleHandoff>,
+}
+
+/// Both handoff gates, entered. The VRAM one is left first; the sparse one then flushes any latched
+/// post-handoff maintenance wake, strictly AFTER both gates have been released.
+struct TitleHandoff {
+    _vram: CompactionConsumerHandoffGuard<'static>,
+    _sparse: SparseSubmitHandoffGuard,
+}
+
+impl TitleHandoff {
+    fn enter(queue_key: usize) -> Self {
+        // (in this order: should the second fail, the first is left after it)
+        let sparse = SparseSubmitHandoffGuard::begin(queue_key);
+        let vram = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+        Self { _vram: vram, _sparse: sparse }
+    }
+}
+
+impl GuardedTitleSubmission {
+    /// `wait` with both handoff gates left, between two pieces of the submit: the memory it waits
+    /// for may come from compaction, which stands still while a submit is inside them. The tracked
+    /// writes stay guarded. What was prepared before does not hold any more: the pieces that are
+    /// left have to be prepared again before they go out.
+    pub(super) fn outside_handoff<R>(&mut self, queue_key: usize, wait: impl FnOnce() -> R) -> R {
+        drop(self.handoff.take());
+        let r = wait();
+        self.handoff = Some(TitleHandoff::enter(queue_key));
+        r
+    }
+}
+
+#[cfg(test)]
+impl GuardedTitleSubmission {
+    pub(super) fn track(&mut self, writes: Option<super::sparse::TrackedWriteGuard>) {
+        self._tracked_write_guard = writes;
+    }
+}
+
+/// Whether compaction could start now: no submit is between its preparation and its lists.
+#[cfg(test)]
+pub(super) fn handoffs_free() -> bool {
+    let sparse: Vec<_> = SPARSE_HANDOFF_GATES.lock().unwrap().iter().flat_map(|m| m.values().cloned()).collect();
+    VRAM_COMPACTION_HANDOFF_GATE.try_snapshot().is_some() && sparse.iter().all(|g| g.try_snapshot().is_some())
 }
 
 /// Enter BOTH production compaction/migration handoff guards (`SparseSubmitHandoffGuard` and
 /// `VRAM_COMPACTION_HANDOFF_GATE`) strictly BEFORE `prepare_title_submission_with_writes`,
 /// returning a [`GuardedTitleSubmission`] to hold across every chunk submission of the call.
 ///
-/// `sparse_handoff_guard` is declared before `vram_handoff_guard` so even if preparation unwinds
-/// before `GuardedTitleSubmission` is constructed, reverse local drop order still releases
-/// `VRAM_COMPACTION_HANDOFF_GATE` before `SparseSubmitHandoffGuard::drop` flushes the wake latch.
+/// Should preparation unwind before `GuardedTitleSubmission` is constructed, `TitleHandoff` still
+/// releases `VRAM_COMPACTION_HANDOFF_GATE` before `SparseSubmitHandoffGuard::drop` flushes the
+/// wake latch.
 pub(super) unsafe fn begin_guarded_title_submission(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
     tracked_reads: &[(usize, usize)],
 ) -> GuardedTitleSubmission {
-    let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue as usize);
-    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
-    let tracked_write_guard = prepare_title_submission_with_writes(queue, lists, tracked_writes, tracked_reads);
-    GuardedTitleSubmission {
-        _tracked_write_guard: tracked_write_guard,
-        _vram_handoff_guard: vram_handoff_guard,
-        _sparse_handoff_guard: sparse_handoff_guard,
+    begin_guarded_title_submission_with_texture_writes(queue, lists, tracked_writes, tracked_reads, &[])
+}
+
+pub(super) unsafe fn begin_guarded_title_submission_with_texture_writes(
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
+    texture_writes: &[super::title_textures::GpuWrite],
+) -> GuardedTitleSubmission {
+    let mut owed_allow_no_memory = true;
+    loop {
+        let handoff = TitleHandoff::enter(queue as usize);
+        let mut owed_no_memory = false;
+        if let Some(tracked_write_guard) = prepare_title_submission_with_writes_and_owed(
+            queue,
+            lists,
+            tracked_writes,
+            tracked_reads,
+            texture_writes,
+            owed_allow_no_memory,
+            &mut owed_no_memory,
+        ) {
+            return GuardedTitleSubmission { _tracked_write_guard: tracked_write_guard, handoff: Some(handoff) };
+        }
+        // (memory may come from what others do meanwhile: neither gate is held for the wait)
+        drop(handoff);
+        if owed_no_memory {
+            owed_allow_no_memory = false;
+            super::late_release::drain_known(true);
+            continue;
+        }
+        if !super::sparse::wait_for_due() {
+            stop_if_device_removed();
+            stop_before_submission(NO_TILE_MEMORY);
+        }
     }
 }
+
+pub(super) const NO_TILE_MEMORY: &str = "no memory for a buffer or a tile that the submitted lists write";
 
 /// Injectable test wrapper sharing the exact [`GuardedTitleSubmission`] RAII guard setup (both
 /// `SparseSubmitHandoffGuard` and `VRAM_COMPACTION_HANDOFF_GATE`) around a custom prepare step.
@@ -5264,17 +5489,9 @@ pub(super) fn begin_guarded_title_submission_with<R>(
     queue_key: usize,
     prepare: impl FnOnce() -> R,
 ) -> (GuardedTitleSubmission, R) {
-    let sparse_handoff_guard = SparseSubmitHandoffGuard::begin(queue_key);
-    let vram_handoff_guard = VRAM_COMPACTION_HANDOFF_GATE.begin_consumer_handoff();
+    let handoff = TitleHandoff::enter(queue_key);
     let prepared = prepare();
-    (
-        GuardedTitleSubmission {
-            _tracked_write_guard: None,
-            _vram_handoff_guard: vram_handoff_guard,
-            _sparse_handoff_guard: sparse_handoff_guard,
-        },
-        prepared,
-    )
+    (GuardedTitleSubmission { _tracked_write_guard: None, handoff: Some(handoff) }, prepared)
 }
 
 /// Which final queue-turn ordering verifier failed before executing a title submission chunk.
@@ -5614,7 +5831,17 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         // final queue-turn `ExecuteCommandLists` window so neither VRAM draining-pool compaction
         // nor sparse parked pool migration can swap live mappings out from under an in-flight
         // prepared submission (textures in title memory the CPU wrote since are uploaded first).
-        let _guarded_submit = begin_guarded_title_submission(this, title_lists, &tracked_writes, &tracked_reads);
+        let _due = wait_for_memory_or_stop(title_lists.iter().chain(&mapped));
+        super::target_uses::recheck_lists_before_submit(mapped.iter().copied());
+        let tex_writes = plan.all_texture_writes();
+        let mut guarded_submit = begin_guarded_title_submission_with_texture_writes(
+            this,
+            title_lists,
+            &tracked_writes,
+            &tracked_reads,
+            &tex_writes,
+        );
+        super::unbound_write_check::check_submission(&mapped);
         super::list_x::note_queue_for_lists(this as usize, &mapped);
         super::gpu_profile::note_queue(this);
         let t_exec = std::time::Instant::now();
@@ -5622,7 +5849,8 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         super::submit_cost::call(t_exec - submit_t0);
         drop(preparation_stall.take());
         let mut first_chunk = true;
-        let _ = super::list_x::execute_submission_plan_until_failure_on(this, &plan, |chunk| {
+        let again = |done: &[*mut c_void], left: &[*mut c_void], writes: &[(usize, usize)]| super::list_x::mapped_after_wait(this, done, left, writes, Some(&mut guarded_submit));
+        let _ = super::list_x::execute_submission_plan_until_failure_on(this, &plan, again, |chunk| {
             let lists = chunk.lists();
             let prev_wait = std::cell::Cell::new(if first_chunk {
                 pre_wait_time.replace(std::time::Duration::ZERO)
@@ -5686,9 +5914,11 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                                     super::alloc_pool::ResubmitWaitOutcome::Ready => {
                                         super::gpu_times::executed(this, lists);
                                         super::tiny_uav_probe::executed(this, lists);
+                                        super::hdr_target_scan::executed(this, lists);
                                         chunks += 1;
                                         submitted.extend_from_slice(lists);
                                         super::list_x::copy_scratch_submitted(this, lists);
+                                        super::list_x::on_lists_submitted(lists);
                                         let effects = chunk.submit_effects(this);
                                         super::list_x::note_submitted(this);
                                         (super::alloc_pool::ResubmitWaitOutcome::Ready, effects)
@@ -5756,33 +5986,75 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
 /// submission API is void, so returning after preparation failure would silently lose the
 /// title's exact submission; an unorderable failure must end the title instead. `lists`: the
 /// title's own list pointers of this submission (`title_textures::refresh_for` leaves the look
-/// for CPU writes out when they were all closed before the last one began).
+/// for CPU writes out when they were all closed before the last one began). None: a tile lacks
+/// memory, nothing was submitted, and what the look found is kept for the next try.
 pub(super) unsafe fn prepare_title_submission_with_writes(
     queue: *mut c_void,
     lists: &[*mut c_void],
     tracked_writes: &[(usize, usize)],
     tracked_reads: &[(usize, usize)],
-) -> Option<super::sparse::TrackedWriteGuard> {
+) -> Option<Option<super::sparse::TrackedWriteGuard>> {
+    let mut unused_owed_no_memory = false;
+    prepare_title_submission_with_writes_and_owed(queue, lists, tracked_writes, tracked_reads, &[], false, &mut unused_owed_no_memory)
+}
+
+pub(super) unsafe fn prepare_title_submission_with_writes_and_owed(
+    queue: *mut c_void,
+    lists: &[*mut c_void],
+    tracked_writes: &[(usize, usize)],
+    tracked_reads: &[(usize, usize)],
+    texture_writes: &[super::title_textures::GpuWrite],
+    owed_allow_no_memory: bool,
+    owed_no_memory: &mut bool,
+) -> Option<Option<super::sparse::TrackedWriteGuard>> {
     use super::sparse::PreparationOutcome;
     let t_ref = std::time::Instant::now();
     let (outcome, tracked_guard) = super::title_textures::refresh_for_with_writes(queue, lists, tracked_writes, tracked_reads);
     super::barrier_stats::note_submit_refresh(t_ref.elapsed());
     if outcome == PreparationOutcome::Ready {
+        let owed_outcome = super::title_textures::flush_owed_inits_for_submission(
+            queue,
+            texture_writes,
+            owed_allow_no_memory,
+        );
+        if owed_outcome == PreparationOutcome::NoMemory {
+            *owed_no_memory = true;
+            return None;
+        }
         let t_rw = std::time::Instant::now();
         super::vram::flush_deferred_srv_rewrites();
+        let _ = super::small_tex::wait_zero_copies_raw(queue);
+        super::vram::dead_textures::tick();
         super::barrier_stats::note_submit_srv_rewrite(t_rw.elapsed());
-        return tracked_guard;
+        return Some(tracked_guard);
+    }
+    if outcome == PreparationOutcome::NoMemory {
+        return None;
     }
     stop_if_device_removed();
     let reason = match outcome {
         PreparationOutcome::RetryRequired => "sparse or VRAM tile ordering preparation still failed after bounded retries",
         PreparationOutcome::ExecutedUntracked => "a sparse upload executed without a retirement signal",
-        PreparationOutcome::Ready => unreachable!(),
+        PreparationOutcome::Ready | PreparationOutcome::NoMemory => unreachable!(),
     };
+    stop_before_submission(reason);
+}
+
+pub(super) fn stop_before_submission(reason: &str) -> ! {
     let message = format!("{reason} – the title is stopped before its GPU submission");
     crate::xlog_error!("{message}");
     crate::report::write_final(Some(message));
     end_title(0x8000_4005);
+}
+
+/// Hold a submit back until the buffers its lists name have all their memory
+/// (`sparse::wait_for_memory`), and the tiles the GPU writes single values into; a title for which
+/// there is none is stopped. What it returns is to be held until the submit is prepared.
+pub(super) fn wait_for_memory_or_stop<'a>(lists: impl IntoIterator<Item = &'a *mut c_void>) -> super::sparse::Due {
+    super::sparse::wait_for_memory(lists.into_iter().map(|&l| l as usize)).unwrap_or_else(|| {
+        stop_if_device_removed();
+        stop_before_submission(NO_TILE_MEMORY)
+    })
 }
 
 /// Wait (up to 10 s) until the GPU has finished the work submitted to the queues console code
@@ -6915,8 +7187,7 @@ mod tests {
 
         let guarded = GuardedTitleSubmission {
             _tracked_write_guard: None,
-            _vram_handoff_guard: vram_handoff_guard,
-            _sparse_handoff_guard: sparse_handoff_guard,
+            handoff: Some(TitleHandoff { _vram: vram_handoff_guard, _sparse: sparse_handoff_guard }),
         };
 
         #[derive(Clone, Copy)]

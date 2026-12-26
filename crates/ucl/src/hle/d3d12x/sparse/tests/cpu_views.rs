@@ -210,6 +210,32 @@ fn an_ask_left_out_is_not_counted_and_may_be_asked_for_again() {
     }
 }
 
+/// The log's view demand keeps the furthest tile asked for in each window, also past the
+/// window's buffer, and counts the asks past it. The tile that ends at the cap is not past it.
+#[test]
+fn view_demand_counts_asks_past_a_windows_buffer() {
+    let d = super::super::mirrors::ViewDemand::new();
+    assert_eq!(d.line(|_| 0), None, "nothing asked for");
+    let cap = 2048usize << 20;
+    d.note(5, cap - TILE, cap);
+    d.note(4, 100 << 20, 4096 << 20);
+    assert_eq!(
+        d.line(|k| if k == 5 { cap } else { 4096 << 20 }).as_deref(),
+        Some("sparse view demand: v4 asked_end=101M/4096M past_cap=0 blocks_2M=1 parts_64M=1, v5 asked_end=2048M/2048M past_cap=0 blocks_2M=1 parts_64M=1")
+    );
+    d.note(5, cap, cap);
+    d.note(5, 3000 << 20, cap);
+    d.note(5, 0, cap);
+    let line = d.line(|_| cap).unwrap();
+    assert!(line.contains("v5 asked_end=3001M/2048M past_cap=2 blocks_2M=4 parts_64M=4"), "{line}");
+    // the same block again, the next one, and one in the other half of the same 128 MiB
+    for off in [TILE, 2 << 20, 64 << 20] {
+        d.note(5, off, cap);
+    }
+    let line = d.line(|_| cap).unwrap();
+    assert!(line.contains("blocks_2M=6 parts_64M=5"), "{line}");
+}
+
 /// An ask a submit took that `forget_mirrors_in` drops (its CPU view forgotten) may be asked
 /// for again, and the threads that remember asking for it are told. Before, it stayed in the
 /// asked set: asked for again, it was not queued.

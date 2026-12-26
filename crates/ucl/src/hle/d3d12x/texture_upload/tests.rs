@@ -157,7 +157,7 @@ fn pieces_hold_the_texels_of_their_levels() {
             let want = super::super::title_textures::subresources(mem.as_ptr() as usize, &m.tex);
             for round in 0..5 {
                 let changed = (round > 0).then(|| some_ranges(size, n * 11 + round));
-                let items = [Item { res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: changed.clone(), known: None, pages: None, mapped_levels: None }];
+                let items = [Item { res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed: changed.clone(), known: None, pages: None, mapped_levels: None, subresource_filter: None }];
                 let (mut pieces, mut bytes) = (Vec::new(), 0u64);
                 plan_item(&dev, 0, &items[0], &mut bytes, &mut pieces).unwrap_or_else(|e| panic!("{kind:?}: {e}"));
                 if round == 0 {
@@ -192,7 +192,7 @@ fn prepared_upload_samples_live_bytes_only_at_fill_and_rejects_bad_items() {
         let mut src = vec![0x11u8; m.tex.size() as usize];
         let item = |states| Item {
             res: m.res.clone(), src: src.as_ptr() as usize, tex: Arc::clone(&m.tex),
-            states, changed: None, known: None, pages: None, mapped_levels: None,
+            states, changed: None, known: None, pages: None, mapped_levels: None, subresource_filter: None,
         };
         let items = [item(Vec::new()), item(vec![D3D12_RESOURCE_STATE_COMMON])];
         let plan = prepare(&dev, &items);
@@ -235,7 +235,7 @@ fn gpu_parts_of_a_texture_go_up_and_the_rest_stays() {
             let s = m.tex.texels().unwrap();
             let size = m.tex.size() as usize;
             let first = random_bytes(size, n as u64 * 31 + 3);
-            let item = |mem: &[u8], changed| Item { res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None, mapped_levels: None };
+            let item = |mem: &[u8], changed| Item { res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: None, pages: None, mapped_levels: None, subresource_filter: None };
             let (_, all) = run(&[item(&first, None)]);
             let mut want = super::super::title_textures::subresources(first.as_ptr() as usize, &m.tex);
             assert!(read_back(&dev, &queue, &m.res, want.len()) == want.iter().map(|w| w.data.clone()).collect::<Vec<_>>(), "{kind:?}: all of it");
@@ -325,7 +325,7 @@ fn what_is_kept_is_what_went_up() {
         let pages: Vec<usize> = (0..size / PAGE).map(|k| src + k * PAGE).collect();
         let look = |of: &[usize]| changed(&[Written { src, size, dirty: of, known: &known, pages: None }], true).0.remove(0);
         let upload = |changed: Option<Vec<(usize, usize)>>| {
-            let it = [Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: Some(Arc::clone(&known)), pages: None, mapped_levels: None }];
+            let it = [Item { res: m.res.clone(), src, tex: Arc::clone(&m.tex), states: vec![D3D12_RESOURCE_STATE_COMMON], changed, known: Some(Arc::clone(&known)), pages: None, mapped_levels: None, subresource_filter: None }];
             let (mut p, mut bytes) = (Vec::new(), 0u64);
             plan_item(&dev, 0, &it[0], &mut bytes, &mut p).unwrap();
             let mut buf = vec![0u8; bytes as usize];
@@ -1065,6 +1065,7 @@ fn fill_hashed_skips_clean_neighbors_and_fresh_dirty_pages_while_catching_decomm
                 known: Some(Arc::clone(&known)),
                 pages: None,
                 mapped_levels: None,
+                subresource_filter: None,
             }];
             let (mut p, mut bytes) = (Vec::new(), 0u64);
             plan_item(&dev, 0, &it[0], &mut bytes, &mut p).unwrap();
@@ -1227,6 +1228,7 @@ fn committed_neighbor_aba_when_hashes_fresh_false_still_reuploads_restored_neigh
                 known: Some(Arc::clone(&known)),
                 pages: None,
                 mapped_levels: None,
+                subresource_filter: None,
             }];
             let (mut p, mut bytes) = (Vec::new(), 0u64);
             plan_item(&dev, 0, &it[0], &mut bytes, &mut p).unwrap();
@@ -1272,7 +1274,7 @@ fn volume_upload_preserves_gaps_and_unmapped_mips() {
         let items = [Item {
             res: m.res.clone(), src: mem.as_ptr() as usize, tex: Arc::clone(&m.tex),
             states: vec![D3D12_RESOURCE_STATE_COMMON], changed: None, known: None,
-            pages: None, mapped_levels: Some(0b1101),
+            pages: None, mapped_levels: Some(0b1101), subresource_filter: None,
         }];
         let (mut pieces, mut bytes) = (Vec::new(), 137u64);
         plan_item(&dev, 0, &items[0], &mut bytes, &mut pieces).unwrap();

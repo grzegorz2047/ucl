@@ -6,19 +6,24 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FO
 #[test]
 fn units_are_taken_first_fit_and_given_back() {
     let mut u = Units::new();
-    assert_eq!(u.take(1), Some(0));
-    assert_eq!(u.take(4), Some(1));
-    assert_eq!(u.take(1), Some(5));
-    u.give(1, 4);
-    assert_eq!(u.take(2), Some(1));
-    assert_eq!(u.take(3), Some(6), "the 2-unit gap left at 3 is too small");
-    assert_eq!(u.take(2), Some(3));
+    assert_eq!(u.take(1), Some((0, false)));
+    assert_eq!(u.take(4), Some((1, false)));
+    assert_eq!(u.take(1), Some((5, false)));
+    u.give_dirty(1, 4);
+    assert_eq!(u.take(2), Some((1, true)));
+    assert_eq!(u.take(3), Some((6, false)), "the 2-unit gap left at 3 is too small");
+    assert_eq!(u.take(2), Some((3, true)));
     let mut full = Units::new();
-    assert_eq!(full.take(UNITS), Some(0));
+    assert_eq!(full.take(UNITS), Some((0, false)));
     assert_eq!(full.take(1), None);
-    full.give(UNITS - 2, 2);
+    full.give_dirty(UNITS - 2, 2);
     assert_eq!(full.take(3), None);
-    assert_eq!(full.take(2), Some(UNITS - 2));
+    assert_eq!(full.take(2), Some((UNITS - 2, true)));
+    // Rollback must not mark clean units dirty.
+    let mut rb = Units::new();
+    assert_eq!(rb.take(4), Some((0, false)));
+    rb.give_rollback(0, 4);
+    assert_eq!(rb.take(4), Some((0, false)));
 }
 
 /// What is known about a full heap changes no place: 20000 random takes and frees against a
@@ -35,7 +40,7 @@ fn units_go_where_a_plain_first_fit_puts_them() {
         if (x >> 20) % 8 < 5 {
             known += usize::from(n >= u.no_run);
             let want = (0..=UNITS - n).find(|&i| plain[i..i + n].iter().all(|&b| !b));
-            assert_eq!(u.take(n), want, "step {step}, {n} units");
+            assert_eq!(u.take(n).map(|(f, _)| f), want, "step {step}, {n} units");
             if let Some(i) = want {
                 plain[i..i + n].fill(true);
                 live.push((i, n));
@@ -43,7 +48,7 @@ fn units_go_where_a_plain_first_fit_puts_them() {
         } else if !live.is_empty() {
             let (i, n) = live.swap_remove((x >> 30) as usize % live.len());
             plain[i..i + n].fill(false);
-            u.give(i, n);
+            u.give_dirty(i, n);
         }
     }
     assert!(known > 500, "the heap was known to be full {known} times");
@@ -119,12 +124,12 @@ fn pool_stays_available_while_a_heap_is_being_created() {
         let existing = mock_heap(Arc::new(AtomicU64::new(0)));
         let existing_raw = existing.as_raw() as usize;
         let mut units = Units::new();
-        assert_eq!(units.take(UNITS), Some(0));
+        assert_eq!(units.take(UNITS), Some((0, false)));
         *POOL.lock().unwrap() = Some(Pool {
             dev: DEVICE,
             heaps: vec![Some(PoolHeap { heap: existing, units, bytes: HEAP_BYTES, is_l0: false })],
             free_slots: Vec::new(),
-            live: HashMap::from([(RESOURCE, (0, 0, 1))]),
+            live: HashMap::from([(RESOURCE, LivePlacement { heap_idx: 0, first: 0, units: 1, title_key: RESOURCE, eager_1d3d: false, fmt: 0, width: 0, height: 0, mips: 0 })]),
             units_live: 1,
         });
 
@@ -239,8 +244,8 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
     let mut u0 = Units::new();
     let mut u1 = Units::new();
     let u2 = Units::new();
-    assert_eq!(u0.take(10), Some(0)); // 10 used (partial)
-    assert_eq!(u1.take(200), Some(0)); // 200 used (fuller partial)
+    assert_eq!(u0.take(10), Some((0, false))); // 10 used (partial)
+    assert_eq!(u1.take(200), Some((0, false))); // 200 used (fuller partial)
     // u2 is completely empty (0 used)
 
     let mut pool = Pool {
@@ -256,12 +261,12 @@ fn pool_packs_fullest_partial_heap_first_and_reclaims_empty_heaps() {
     };
 
     // Must pack into fuller partial heap 1 (200 used) instead of nearly-empty heap 0 or empty heap 2.
-    let (_, chosen_k, first) = pool.take(8).expect("takes from fuller partial heap");
+    let (_, chosen_k, first, _) = pool.take(8).expect("takes from fuller partial heap");
     assert_eq!((chosen_k, first), (1, 200));
 
     // Freeing all units of heap 0 leaves only heaps 0 (empty) and 2 (empty); with keep_spare = 1,
     // reclaiming detaches one empty heap and keeps slot reuse intact.
-    pool.heaps[0].as_mut().unwrap().units.give(0, 10);
+    pool.heaps[0].as_mut().unwrap().units.give_dirty(0, 10);
     assert!(pool.heaps[0].as_ref().unwrap().units.is_empty());
     assert!(pool.heaps[2].as_ref().unwrap().units.is_empty());
     let mut detached = Vec::new();
@@ -394,7 +399,7 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
     let l1_h = dummy_heap();
     let l1_raw = l1_h.as_raw() as usize;
     let mut l1_u = Units::new();
-    assert_eq!(l1_u.take(4), Some(0));
+    assert_eq!(l1_u.take(4), Some((0, false)));
 
     *POOL.lock().unwrap() = Some(Pool {
         dev: DEV,
@@ -454,7 +459,7 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
     {
         let mut g = POOL.lock().unwrap();
         let l0_units = &mut g.as_mut().unwrap().heaps[1].as_mut().unwrap().units;
-        assert_eq!(l0_units.take(UNITS - 14), Some(14));
+        assert_eq!(l0_units.take(UNITS - 14), Some((14, false)));
     }
     let (fb2_raw, fb2_idx, fb2_first, fb2_new_l0) = take_units_with_tier(
         DEV,
@@ -475,8 +480,8 @@ fn small_tex_l0_pool_tier_separation_accounting_and_reclaim_untrack() {
     {
         let mut g = POOL.lock().unwrap();
         let p = g.as_mut().unwrap();
-        p.heaps[0].as_mut().unwrap().units.give(0, 6);
-        p.heaps[1].as_mut().unwrap().units.give(0, UNITS);
+        p.heaps[0].as_mut().unwrap().units.give_dirty(0, 6);
+        p.heaps[1].as_mut().unwrap().units.give_dirty(0, UNITS);
     }
     let detached = reclaim_empty_heaps(DEV, 1);
     assert_eq!(detached.len(), 1, "empty L0 heap must detach even with keep_spare=1");
@@ -510,7 +515,7 @@ fn tight_vram_uses_2mib_small_tex_heaps_and_parses_always_proactive_mode() {
     let mut tight = Units::new_with_bytes(TIGHT_VRAM_HEAP_BYTES);
     assert_eq!(tight.used.len(), 512);
     assert_eq!(tight.take(513), None);
-    assert_eq!(tight.take(512), Some(0));
+    assert_eq!(tight.take(512), Some((0, false)));
     assert_eq!(tight.take(1), None);
 
     assert_eq!(parse_l0_spill_mode(Some("2")), SmallTexL0SpillMode::AlwaysProactive);
@@ -528,4 +533,33 @@ fn wine_uses_2mib_small_tex_heaps_regardless_of_reported_vram() {
     assert_eq!(heap_bytes_for_host(None, true), TIGHT_VRAM_HEAP_BYTES);
     assert_eq!(heap_bytes_for_host(Some(8 * GIB), false), HEAP_BYTES);
     assert_eq!(heap_bytes_for_host(Some(6 * GIB), false), TIGHT_VRAM_HEAP_BYTES);
+}
+
+#[test]
+fn parse_defer_small_tex_defaults_off() {
+    assert!(!parse_defer_small_tex(None));
+    assert!(!parse_defer_small_tex(Some("")));
+    assert!(!parse_defer_small_tex(Some("0")));
+    assert!(!parse_defer_small_tex(Some("off")));
+    assert!(!parse_defer_small_tex(Some("false")));
+    assert!(parse_defer_small_tex(Some("1")));
+    assert!(parse_defer_small_tex(Some("on")));
+    assert!(parse_defer_small_tex(Some("true")));
+}
+
+#[test]
+fn reuse_owner_splits_shared_by_real_and_shared_by_placeholder() {
+    let lookup = |key: usize| match key {
+        0x100 => 2,
+        0x200 => 5,
+        0x300 => 3,
+        _ => 0,
+    };
+    // Eager texture (`title_key == real_raw`): all names count under `shared_by_real`, never placeholder.
+    assert_eq!(split_reuse_owner_shared_names(0x100, 0x100, lookup), (2, 0));
+    assert_eq!(split_reuse_owner_shared_names(0x999, 0x999, lookup), (0, 0));
+    // Deferred texture (`title_key != real_raw`): real and placeholder counted independently.
+    assert_eq!(split_reuse_owner_shared_names(0x200, 0x100, lookup), (2, 5));
+    assert_eq!(split_reuse_owner_shared_names(0x300, 0x999, lookup), (0, 3));
+    assert_eq!(split_reuse_owner_shared_names(0x999, 0x100, lookup), (2, 0));
 }

@@ -38,6 +38,7 @@ const TILE: usize = 0x1_0000;
 #[link(name = "kernel32")]
 extern "system" {
     fn GetWriteWatch(flags: u32, base: *const c_void, size: usize, addresses: *mut *mut c_void, count: *mut usize, granularity: *mut u32) -> u32;
+    fn ResetWriteWatch(base: *const c_void, size: usize) -> u32;
 }
 
 /// Whether the coherent windows of `device` become driver heaps (see the module's comment).
@@ -235,6 +236,11 @@ unsafe fn remake_with_after_release(
     };
     match made {
         Ok((heap, buf, p)) if p == base && watched() => {
+            if crate::hle::kernelx::window_use::measuring() {
+                // (the driver's mapping starts with every page as written)
+                let left = ResetWriteWatch(base as *const c_void, size);
+                crate::xlog_info!("D3D12.X: the write watch of the window at {base:#x} begins anew ({left}) for the zero scan");
+            }
             for (a, bytes) in &pages {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), *a as *mut u8, bytes.len());
             }

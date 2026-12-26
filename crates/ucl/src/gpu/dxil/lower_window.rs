@@ -253,6 +253,82 @@ impl Lw {
         self.wr(VAR_WIN, w);
     }
 
+    /// The ready mask of the guarded windows, loaded once in the entry block: one access tests
+    /// and selects on the same value.
+    fn part_mask(&mut self) -> [Value; 4] {
+        if let Some(m) = self.part_mask {
+            return m;
+        }
+        let block = self.cur();
+        let at_entry = block == self.init.entry;
+        let prev = (!at_entry).then(|| {
+            let prev = self.s.m.set_insert_before_term(true);
+            self.s.m.set_block(self.init.entry);
+            prev
+        });
+        let slot = self.c(crate::gpu::recomp::PART_MASK);
+        let buf = self.s.heap_raw_buffer(slot, false, false);
+        let zero = self.c(0);
+        let v = self.s.raw_load(buf, zero, 0xF);
+        if let Some(prev) = prev {
+            self.s.m.set_block(block);
+            self.s.m.set_insert_before_term(prev);
+        }
+        let mask = [v[0], v[1], v[2], v[3]];
+        self.part_mask = Some(mask);
+        mask
+    }
+
+    /// Whether the `bytes` from `a` in window `w` may be touched: always outside the guarded
+    /// windows; there, when the part `a` is in is ready and the access does not run past the
+    /// window's end (`a` wraps to its start). Running into the next part is not looked at: a
+    /// ready part has the next one's start mapped. None: nothing to test.
+    pub(super) fn part_ready(&mut self, w: Value, a: Value, bytes: u32) -> Option<Value> {
+        use crate::gpu::recomp::{GUARDED_FIRST, GUARDED_WINDOWS};
+        if !self.part_guard {
+            return None;
+        }
+        let k = self.subc_window(w, GUARDED_FIRST);
+        let guarded = self.cmpc(Pred::ULt, k, GUARDED_WINDOWS);
+        if self.s.m.const_u64(guarded) == Some(0) {
+            return None;
+        }
+        let m = self.part_mask();
+        let upper = self.cmpc(Pred::UGe, a, 1 << 31);
+        let m0 = self.sel(upper, m[1], m[0]);
+        let m1 = self.sel(upper, m[3], m[2]);
+        let second = self.cmpc(Pred::Eq, k, 1);
+        let word = self.sel(second, m1, m0);
+        let part = self.lshrc(a, 26);
+        let part = self.andc(part, 31);
+        let bit = self.bin(super::module::BinOp::LShr, word, part);
+        let bit = self.andc(bit, 1);
+        let mut ready = self.cmpc(Pred::Ne, bit, 0);
+        if bytes > 4 {
+            let fits = self.cmpc(Pred::ULt, a, 0u32.wrapping_sub(bytes - 1));
+            ready = self.land(ready, fits);
+        }
+        let outside = self.lnot(guarded);
+        Some(self.lor(outside, ready))
+    }
+
+    fn subc_window(&mut self, w: Value, k: u32) -> Value {
+        let k = self.c(k);
+        self.sub(w, k)
+    }
+
+    /// `guard` and `part_ready` of the current access's window.
+    pub(super) fn guard_part(&mut self, guard: Option<Value>, a: Value, bytes: u32) -> Option<Value> {
+        if !self.part_guard {
+            return guard;
+        }
+        let w = self.rd(VAR_WIN);
+        match (guard, self.part_ready(w, a, bytes)) {
+            (Some(g), Some(r)) => Some(self.land(g, r)),
+            (g, r) => g.or(r),
+        }
+    }
+
     /// Descriptor-table reads whose 32-bit address overflowed have high dword one.
     /// Its unsigned distance from the runtime UMA base, validity and safe heap slot
     /// are dispatch invariants. Without overflow the read always uses window zero.

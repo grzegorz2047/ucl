@@ -35,7 +35,11 @@
 #![allow(non_snake_case)]
 
 mod destination_trace;
+mod idle_state;
 mod parallel;
+mod verify;
+pub(crate) use idle_state::log_idle_state;
+pub(crate) use verify::log_totals as log_verify;
 pub(crate) use destination_trace::log_totals as log_destination_trace;
 
 use std::borrow::Cow;
@@ -986,11 +990,15 @@ unsafe extern "system" fn status_release(p: *mut c_void) -> u32 {
 }
 
 unsafe extern "system" fn status_is_complete(p: *mut c_void, index: u32) -> bool {
-    inner::<StatusInner>(p).slots.get(index as usize).is_some_and(|s| s.load(Ordering::Acquire) != E_PENDING)
+    let complete = inner::<StatusInner>(p).slots.get(index as usize).is_some_and(|s| s.load(Ordering::Acquire) != E_PENDING);
+    idle_state::note_status_asked(complete);
+    complete
 }
 
 unsafe extern "system" fn status_get_hresult(p: *mut c_void, index: u32) -> HRESULT {
-    inner::<StatusInner>(p).slots.get(index as usize).map_or(E_INVALIDARG, |s| s.load(Ordering::Acquire))
+    let status = inner::<StatusInner>(p).slots.get(index as usize).map_or(E_INVALIDARG, |s| s.load(Ordering::Acquire));
+    idle_state::note_status_asked(status != E_PENDING);
+    status
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1191,6 +1199,75 @@ fn in_sparse_memory(p: usize, n: usize) -> bool {
     n > 0 && u.is_sparse(p) && p.checked_add(n - 1).is_some_and(|e| u.is_sparse(e))
 }
 
+/// `use_it` with the pages of `[at, at + n)` at these addresses, or false. A page the title maps at
+/// several addresses has its bytes at one of them here (`kernelx::bring_back`), and another thread
+/// that uses another of its addresses takes them away again at any time: it comes back and is
+/// tried again. On the console the page is at all of them at once and no such request fails.
+fn with_pages_here(at: usize, n: usize, step: &str, use_it: impl FnMut() -> bool) -> bool {
+    let (ok, tries) = retry_with(|| crate::hle::kernelx::bring_back(at, n), use_it);
+    if tries > 1 || !ok {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if !ok || k.is_power_of_two() {
+            let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            unsafe { VirtualQuery(at as *const c_void, &mut m, std::mem::size_of_val(&m)) };
+            crate::xlog_warn!(
+                "DirectStorage: destination {at:#x} ({n} bytes) {} as it was {step}, {tries} tries (#{k}); sparse {}, now state {:#x} protection {:#x} for {:#x} bytes",
+                if ok { "came back" } else { "was not there" }, in_sparse_memory(at, n), m.State, m.Protect, m.RegionSize
+            );
+        }
+    }
+    ok
+}
+
+/// `with_pages_here` for a write: done again when a page left the range meanwhile. It can take the
+/// bytes with it from before the write, which then lands at an address nobody reads any more and
+/// does not fail.
+fn write_pages_here(at: usize, n: usize, mut write: impl FnMut() -> bool) -> bool {
+    let (ok, tries) = until_still(|| crate::hle::kernelx::times_given_up(at, n), || with_pages_here(at, n, "written", &mut write));
+    if tries > 1 {
+        static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let k = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+        if k.is_power_of_two() {
+            crate::xlog_info!("DirectStorage: a page of destination {at:#x} ({n} bytes) moved while it was written: written again, {tries} tries (#{k})");
+        }
+    }
+    ok
+}
+
+/// `write` until `moves` is the same after it as before; whether it succeeded, and the tries.
+fn until_still(moves: impl Fn() -> u64, mut write: impl FnMut() -> bool) -> (bool, u32) {
+    const TRIES: u32 = 8;
+    let mut before = moves();
+    for k in 1..=TRIES {
+        if !write() {
+            return (false, k);
+        }
+        let after = moves();
+        if after == before {
+            return (true, k);
+        }
+        before = after;
+    }
+    (true, TRIES)
+}
+
+/// Whether `use_it` succeeded, and at which try. `back`: whether pages came back.
+fn retry_with(mut back: impl FnMut() -> bool, mut use_it: impl FnMut() -> bool) -> (bool, u32) {
+    const TRIES: u32 = 8;
+    back();
+    for k in 1..TRIES {
+        if use_it() {
+            return (true, k);
+        }
+        // (none to bring back: another thread did so meanwhile, or the memory is gone)
+        if !back() {
+            return (use_it(), k + 1);
+        }
+    }
+    (use_it(), TRIES)
+}
+
 /// The bytes into the title's memory; false when the memory is not there (a write that faults).
 unsafe fn write_title(p: usize, bytes: &[u8]) -> bool {
     crate::util::write_current_process_checked(p, bytes)
@@ -1387,6 +1464,7 @@ unsafe fn deliver_physical_pages(
     if !crate::hle::kernelx::write_physical_pages(pages, r.destination_page_offset as usize, payload) {
         return Err(E_ACCESS_VIOLATION);
     }
+    verify::copied_to_pages(pages, r.destination_page_offset as usize, payload);
     Ok(())
 }
 
@@ -1414,7 +1492,7 @@ unsafe fn execute_with_scratch(
     // (a page list is read where it is: only a destination of bytes can be a GPU view)
     let dest = if r.dest_physical_pages() { r.destination as usize } else { cpu_range(r.destination as usize, n).ok_or(E_ACCESS_VIOLATION)? };
     let sparse_dest = !r.dest_physical_pages() && in_sparse_memory(dest, n);
-    if !r.dest_physical_pages() && !sparse_dest && !writable(dest, n) {
+    if !r.dest_physical_pages() && !with_pages_here(dest, n, "asked", || sparse_dest || writable(dest, n)) {
         return Err(E_ACCESS_VIOLATION);
     }
     let source_len = r.source_size as usize;
@@ -1444,6 +1522,8 @@ unsafe fn execute_with_scratch(
             }
         }
     };
+
+    verify::source(r, file, &src);
 
     let bc = r.bcpack();
     if r.swizzle() != 0 || (bc != 0 && !super::bcpack::can_decode(bc)) {
@@ -1490,16 +1570,15 @@ unsafe fn execute_with_scratch(
                 t.before_copy(dest);
             }
             crate::hle::kernelx::page_log::note("DirectStorage write", dest, 0, n);
-            if sparse_dest {
-                if !unsafe { write_title(dest, &payload[..n]) } {
-                    if let Some(t) = &trace {
-                        t.after_copy(dest, false);
-                    }
-                    return Err(E_ACCESS_VIOLATION);
+            // (plain memory, too, can be a page the title maps at several addresses: it can leave
+            // between the look above and the copy)
+            if !write_pages_here(dest, n, || (sparse_dest || writable(dest, n)) && unsafe { write_title(dest, &payload[..n]) }) {
+                if let Some(t) = &trace {
+                    t.after_copy(dest, false);
                 }
-            } else {
-                unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), dest as *mut u8, n) };
+                return Err(E_ACCESS_VIOLATION);
             }
+            verify::copied(dest, &payload[..n]);
             // (where the bytes are: the CPU view's pages are watched and shown, a GPU view's are not)
             crate::hle::d3d12x::title_textures::note_known_write(dest, n);
             if let Some(t) = &trace {
@@ -1907,6 +1986,8 @@ impl QueueInner {
                 self.run_entry(entry, &mut since_status, Some(file_input), Some(scratch));
             }
         }
+        // (the next batch can run on another worker)
+        verify::before_told("end of the batch");
         let requeue = {
             let mut p = self.pooled.lock().unwrap();
             p.since_status = since_status;
@@ -2000,17 +2081,23 @@ impl QueueInner {
                 self.update_error(hr, req, file.as_deref(), since_status);
             }
             Entry::Status(s, i) => {
+                verify::before_told("status");
+                idle_state::STATUSES.fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = s.slots.get(i as usize) {
                     slot.store(*since_status, Ordering::Release);
                 }
                 *since_status = S_OK;
             }
-            Entry::Signal(fence, value) => unsafe {
-                fence.signal(value);
-            },
-            Entry::SetEvent(event) => unsafe {
-                SetEvent(event.as_raw_handle());
-            },
+            Entry::Signal(fence, value) => {
+                verify::before_told("fence");
+                idle_state::SIGNALS.fetch_add(1, Ordering::Relaxed);
+                unsafe { fence.signal(value) };
+            }
+            Entry::SetEvent(event) => {
+                verify::before_told("event");
+                idle_state::EVENTS.fetch_add(1, Ordering::Relaxed);
+                unsafe { SetEvent(event.as_raw_handle()) };
+            }
             #[cfg(test)]
             Entry::Gate(b) => {
                 b.wait();
@@ -2161,6 +2248,7 @@ unsafe fn create_queue(desc: *const u8, riid: *const GUID, out: *mut *mut c_void
         auto_submit,
         room: Condvar::new(),
     });
+    idle_state::register(&inner);
     let o = new_object(queue_vtbl(), inner);
     let hr = queue_qi(o, riid, out);
     queue_release(o);

@@ -169,7 +169,7 @@ fn views_pass_leases_registry_pending_failed_other_device_state_delay_and_max_fe
                         .unwrap();
                     s.link_mirror(w2, c3);
                     let ep2 = s.mirror_link_epoch.get(&w2).copied().unwrap_or(0);
-                    s.page_views.as_mut().unwrap().live.insert(w2, View { c: c3, at: at2, offset: offs[0], epoch: ep2 });
+                    s.page_views.as_mut().unwrap().live.insert(w2, View { c: c3, at: at2, shown: offs[0], refusals: 0, epoch: ep2 });
                     s.source_decommitted_in(c3, TILE);
                     assert_eq!(s.flush_views(), 1);
                     assert!(s.wait_for(s.value));
@@ -253,7 +253,7 @@ fn views_pass_leases_registry_pending_failed_other_device_state_delay_and_max_fe
                     .unwrap();
                 s.link_mirror(w1, c1);
                 let ep1 = s.mirror_link_epoch.get(&w1).copied().unwrap_or(0);
-                s.page_views.as_mut().unwrap().live.insert(w1, View { c: c1, at: at1, offset: offs[0], epoch: ep1 });
+                s.page_views.as_mut().unwrap().live.insert(w1, View { c: c1, at: at1, shown: offs[0], refusals: 0, epoch: ep1 });
                 s.source_decommitted_in(c1, TILE);
                 assert_eq!(s.flush_views(), 1);
                 assert!(s.wait_for(s.value));
@@ -324,7 +324,7 @@ fn views_pass_leases_registry_pending_failed_other_device_state_delay_and_max_fe
                     .unwrap();
                 s.link_mirror(w0, c0);
                 let ep0 = s.mirror_link_epoch.get(&w0).copied().unwrap_or(0);
-                s.page_views.as_mut().unwrap().live.insert(w0, View { c: c0, at: at0, offset: offs[0], epoch: ep0 });
+                s.page_views.as_mut().unwrap().live.insert(w0, View { c: c0, at: at0, shown: offs[0], refusals: 0, epoch: ep0 });
                 s.source_decommitted_in(c0, TILE);
                 assert_eq!(s.flush_views(), 1);
                 assert!(s.wait_for(s.value));
@@ -349,8 +349,8 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
     unsafe {
         // 1) `w -> c`, retire + submit (batch 1, title queue held), `w -> c` again, retire
         //    (no submit -> in `leaving`), release title queue, pass -> batch 1 drops with
-        //    `guard_at == 0`, count 1; then submit + pass -> batch 2 drops with `guard_at == at`,
-        //    count 0.
+        //    the younger view still at the tile, count 1; then submit + pass -> batch 2 drops,
+        //    count 0. Each drop names the tile's address.
         {
             let Some(mut v) = Views::new(4) else {
                 return crate::gpu::recomp::runner::skip_test("no reserved buffers");
@@ -383,7 +383,7 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
             assert_eq!(ctrl.count_of(off), 2);
             v.s.retire_view(w);
 
-            // Release title queue -> batch 1 drops with `guard_at == 0`, count becomes 1.
+            // Release title queue -> batch 1 drops, count becomes 1.
             gate.Signal(1).expect("signal gate");
             let t0 = Instant::now();
             while v.s.views_pass() == 0 {
@@ -392,11 +392,11 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
             }
             let drops1 = ctrl.take_drops();
             assert_eq!(drops1.len(), 1);
-            assert_eq!(drops1[0].0.guard_at, 0, "overlapping leaving view must force guard_at == 0");
+            assert_eq!(drops1[0].0.guard_at, at, "every drop must name the tile's address");
             assert!(!drops1[0].1, "DROP must not be refused");
             assert_eq!(ctrl.count_of(off), 1);
 
-            // Now submit (`flush_views`) and pass -> batch 2 drops with `guard_at == at`, count 0.
+            // Now submit (`flush_views`) and pass -> batch 2 drops, count 0.
             v.submit(&[]);
             assert!(v.s.wait_for(v.s.value));
             let t1 = Instant::now();
@@ -413,15 +413,15 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
         }
 
         // 2) Same as (1), except the 2nd unmap is sent with the sparse queue held: batch 1
-        //    drops with `guard_at == 0` (because `called[w]` is unsettled), batch 2 waits; once
-        //    sparse queue is released, batch 2 drops with `guard_at == at`, count 0.
+        //    keeps the view at `w` (because `called[w]` is unsettled) but drops the ones at the
+        //    settled tiles on both sides of it; once sparse queue is released, both views at `w` drop.
         {
             let Some(mut v) = Views::new(4) else {
                 return crate::gpu::recomp::runner::skip_test("no reserved buffers");
             };
             let ctrl = v.attach_fake();
-            v.commit(0, 2);
-            let (w, c) = (v.w, v.c);
+            v.commit(0, 3);
+            let (w, c) = (v.w + TILE, v.c + TILE);
             let tq = v.title.clone();
             let _snap = set_test_completion_snapshot({
                 let tq = tq.clone();
@@ -436,7 +436,11 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
             tq.Wait(&title_gate, 1).expect("gate title");
 
             let (at, off) = v.insert_live_view(w, c);
-            v.s.drop_mirror(w);
+            let next = v.insert_live_view(w + TILE, c + TILE);
+            let previous = v.insert_live_view(w - TILE, c - TILE);
+            for tile in [w - TILE, w, w + TILE] {
+                v.s.drop_mirror(tile);
+            }
             v.submit(&[]);
             assert!(v.s.wait_for(v.s.value));
             assert_eq!(v.s.views_pass(), 0);
@@ -452,7 +456,8 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
             assert!(v.s.page_views.as_ref().unwrap().live.is_empty());
             assert!(v.s.page_views.as_ref().unwrap().leaving.is_empty());
 
-            // Release title queue while sparse_gate is still held -> batch 1 drops with guard_at == 0.
+            // Release title queue while sparse_gate is still held -> only the settled tiles' views
+            // drop, in one pass, and the one at `w` is not even asked for.
             title_gate.Signal(1).expect("signal title gate");
             let t0 = Instant::now();
             while v.s.views_pass() == 0 {
@@ -460,24 +465,27 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             let drops1 = ctrl.take_drops();
-            assert_eq!(drops1.len(), 1);
-            assert_eq!(drops1[0].0.guard_at, 0, "unsettled called[w] must force guard_at == 0");
-            assert!(!drops1[0].1);
-            assert_eq!(ctrl.count_of(off), 1, "batch 2 must still wait behind sparse_gate");
+            let mut dropped: Vec<_> = drops1.iter().map(|(r, _)| (r.guard_at, r.view.offset)).collect();
+            dropped.sort_unstable();
+            assert_eq!(dropped, [previous, next]);
+            assert!(drops1.iter().all(|(_, refused)| !refused));
+            let calls = ctrl.drop_calls();
+            assert_eq!(v.s.views_pass(), 0);
+            assert_eq!((ctrl.drop_calls(), ctrl.count_of(off)), (calls, 2), "an unsettled tile must wait");
 
-            // Release sparse_gate -> batch 2 settles and drops with guard_at == at.
+            // Release sparse_gate -> both views at `w` drop, each by its own id.
             sparse_gate.Signal(1).expect("signal sparse gate");
             assert!(v.s.wait_for(v.s.value));
             let t1 = Instant::now();
-            while v.s.views_pass() == 0 {
+            while ctrl.count_of(off) != 0 {
+                v.s.views_pass();
                 assert!(t1.elapsed() < Duration::from_secs(5));
                 std::thread::sleep(Duration::from_millis(1));
             }
             let drops2 = ctrl.take_drops();
-            assert_eq!(drops2.len(), 1);
-            assert_eq!(drops2[0].0.guard_at, at);
-            assert!(!drops2[0].1);
-            assert_eq!(ctrl.count_of(off), 0);
+            assert_eq!(drops2.len(), 2);
+            assert!(drops2.iter().all(|(r, refused)| r.guard_at == at && r.view.offset == off && !refused));
+            assert_ne!(drops2[0].0.view.id, drops2[1].0.view.id);
             super::super::super::queue_submit::release(tq.as_raw() as usize, || 0);
         }
 
@@ -505,7 +513,7 @@ fn views_pass_drop_guard_address_and_refcount_rules() {
             assert_eq!(v.s.views_pass(), 1);
             let drops = ctrl.take_drops();
             assert_eq!(drops.len(), 1);
-            assert_eq!(drops[0].0.offset, off1);
+            assert_eq!(drops[0].0.view.offset, off1);
             assert_eq!(drops[0].0.guard_at, at, "non-overlapping live view must keep guard_at == view.at");
             assert!(!drops[0].1);
         }

@@ -51,13 +51,17 @@ pub(super) fn pc_va(va: u64) -> u64 {
         return 0;
     }
     match crate::gpu::uma::get() {
-        Some(u) => pc_va_in_probes(
-            u,
-            va,
-            |k| uma_window_va_ensured(u, k),
-            |a| real::live_pc_buffer_room_in_uma(a, 1),
-            |a| real::live_pc_buffer_room(a, 1),
-        ),
+        Some(u) => {
+            let pc = pc_va_in_probes(
+                u,
+                va,
+                |k| uma_window_va_ensured(u, k),
+                |a| real::live_pc_buffer_room_in_uma(a, 1),
+                |a| real::live_pc_buffer_room(a, 1),
+            );
+            // (a part of a view window that could not be mapped: null, the GPU stalls there)
+            if pc != 0 && !super::super::view_parts::ensure(va as usize, 1) { 0 } else { pc }
+        }
         None => if real::live_pc_buffer_room(va, 1).is_some() { va } else { 0 },
     }
 }
@@ -250,6 +254,10 @@ pub(super) unsafe fn gpu_va(list: *mut c_void, va: u64, bytes: u32, what: &str, 
     if u.is_view(va as usize) && u.is_title_address(va as usize) {
         let clamped = bytes_in_window(u, va, bytes).unwrap_or(bytes);
         super::super::bind::want_view(super::super::gpu_view_demand::Path::VertexIndex, va, clamped as u64);
+        // (the input assembler looks at no ready mask)
+        if !super::super::sparse::open_view_range(va as usize, clamped as usize) {
+            return (0, 0);
+        }
     }
     gpu_va_in_probes(
         u,

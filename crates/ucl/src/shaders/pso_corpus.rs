@@ -48,7 +48,9 @@ fn metadata(root: &Path) -> Result<Option<(PathBuf, [usize; 2], u32, Option<[u8;
     }
     let windows = count as u32
         | if heap {
-            recomp::HEAP_WINDOWS | if recomp::pso::heap_flat() { recomp::HEAP_FLAT } else { 0 }
+            recomp::HEAP_WINDOWS
+                | if recomp::pso::heap_flat() { recomp::HEAP_FLAT } else { 0 }
+                | recomp::pso::part_guard_flag(count as u32)
         } else {
             0
         };
@@ -132,7 +134,7 @@ impl Corpus {
         let graphics_count = self.graphics.as_ref().map_or(0, |(_, n)| *n);
         let total = graphics_count.checked_add(self.compute.len()).ok_or("Pipeline corpus count overflow")?;
         progress.begin_corpus(total);
-        let count = self.windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT);
+        let count = self.windows & !recomp::WINDOW_FLAGS;
         let runtime = crate::gpu::uma::configured_runtime_windows();
         if count as usize != runtime || (self.windows & recomp::HEAP_WINDOWS != 0) != (runtime > 1 && recomp::pso::heap_windows()) {
             return Err(format!("Pipeline corpus memory configuration differs from the runtime ({runtime} windows). Restage for the current configuration or select the matching UCL_UMA_WINDOWS and UCL_HEAP_WINDOWS."));
@@ -206,7 +208,7 @@ fn run_graphics(path: &Path, count: usize, windows: u32, parallel: usize, progre
         command.env("UCL_ADAPTER", &progress.adapter);
     }
     let job = crate::child_job::KillOnCloseJob::new();
-    let window_count = windows & !(recomp::HEAP_WINDOWS | recomp::HEAP_FLAT);
+    let window_count = windows & !recomp::WINDOW_FLAGS;
     let mut child = match command.arg("shaders").arg(path).arg("--graphics-records")
         .arg("--windows").arg(window_count.to_string()).env("UCL_PIPELINE_THREADS", parallel.to_string())
         .env("UCL_PIPELINE_LIBRARY_OUT", path.with_file_name("graphics.plib.pending"))

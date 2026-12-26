@@ -332,7 +332,7 @@ pub fn fspx(blob: &[u8]) -> Option<Fspx<'_>> {
 pub fn mem_windows() -> u32 {
     let title = TITLE_WINDOWS.load(std::sync::atomic::Ordering::Relaxed);
     if title != 0 {
-        let n = title & !(super::HEAP_WINDOWS | super::HEAP_FLAT);
+        let n = title & !super::WINDOW_FLAGS;
         return windows_for_mode(n, title & super::HEAP_WINDOWS != 0 && !SWITCH_FORM.with(|s| s.get()));
     }
     windows_for(crate::gpu::uma::get().map_or(1, |u| u.shader_windows() as u32))
@@ -364,7 +364,7 @@ pub fn windows_for(n: u32) -> u32 {
 /// not be made, or a pipeline the driver refused with them, lost every shader on HLSL).
 fn windows_for_mode(n: u32, heap: bool) -> u32 {
     if n > 1 && heap {
-        n | super::HEAP_WINDOWS | if heap_flat() { super::HEAP_FLAT } else { 0 }
+        n | super::HEAP_WINDOWS | if heap_flat() { super::HEAP_FLAT } else { 0 } | part_guard_flag(n)
     } else {
         n.min(crate::gpu::uma::MAX_WINDOWS as u32)
     }
@@ -424,6 +424,18 @@ pub fn heap_windows() -> bool {
 pub fn heap_flat() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
     *ENV.get_or_init(|| std::env::var("UCL_HEAP_FLAT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `UCL_PART_GUARD=1` (with heap windows): accesses into the view windows look at the ready mask
+/// first (`PART_GUARD`). A prototype to measure its cost: every part is ready. Opt-in.
+pub fn part_guard() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    *ENV.get_or_init(|| std::env::var("UCL_PART_GUARD").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `PART_GUARD` for `n` heap windows when it is on and there is a window it looks at.
+pub fn part_guard_flag(n: u32) -> u32 {
+    if n > super::GUARDED_FIRST && part_guard() { super::PART_GUARD } else { 0 }
 }
 
 /// A static sampler of a translated program: (S#, comparison) – see `Translation`.

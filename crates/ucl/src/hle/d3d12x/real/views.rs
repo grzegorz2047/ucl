@@ -109,7 +109,7 @@ impl TrackedSlotBits {
 
 static TRACKED_SLOTS: TrackedSlotBits = TrackedSlotBits::new();
 
-const STAGING_BUCKET_WORDS: usize = 64;
+const STAGING_BUCKET_WORDS: usize = 8192;
 const STAGING_BUCKET_MASK: usize = (STAGING_BUCKET_WORDS * 64) - 1;
 
 /// Lock-free conservative 2-hash filter tracking non-shared CPU staging console slots
@@ -737,6 +737,36 @@ unsafe impl Send for AlignedCbvRing {}
 static ALIGNED_CBV_RING: Mutex<Option<AlignedCbvRing>> = Mutex::new(None);
 static ALIGNED_CBV_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Where the CPU has the `len` bytes at `va`: `(address, offset in them, bytes)`, cut where a
+/// 64 KiB page of a GPU view ends and the next lies elsewhere for the CPU (`cpu_at`).
+fn cpu_pieces(va: u64, len: usize, cpu_at: impl Fn(u64) -> u64) -> Option<Vec<(usize, usize, usize)>> {
+    va.checked_add(len as u64)?;
+    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(2);
+    let mut done = 0;
+    while done < len {
+        let at = va + done as u64;
+        let n = (0x1_0000 - (at & 0xFFFF) as usize).min(len - done);
+        let cpu = cpu_at(at) as usize;
+        match out.last_mut() {
+            Some(l) if l.0 + l.2 == cpu => l.2 += n,
+            _ => out.push((cpu, done, n)),
+        }
+        done += n;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+#[test]
+fn a_constant_buffer_is_read_page_by_page() {
+    // the second page lies elsewhere, the third right behind it
+    let cpu = |a: u64| if a < 0x2_0000 { a + 0x100_0000 } else { a + 0x500_0000 };
+    let p = cpu_pieces(0x1_FF00, 0x1_0200, cpu).unwrap();
+    assert_eq!(p, [(0x101_FF00, 0, 0x100), (0x502_0000, 0x100, 0x1_0100)]);
+    assert_eq!(cpu_pieces(0x1_0000, 512, cpu).unwrap(), [(0x101_0000, 0, 512)]);
+    assert!(cpu_pieces(u64::MAX - 4, 512, cpu).is_none());
+}
+
 pub(in crate::hle::d3d12x) unsafe fn stage_aligned_cbv(this: *mut c_void, console_va: u64, size: u32) -> Option<u64> {
     const RING_CAP: usize = 64 << 20; // 64 MiB raw PC upload ring (zero mid-frame wraparound)
     let copy_len = size as usize;
@@ -744,8 +774,8 @@ pub(in crate::hle::d3d12x) unsafe fn stage_aligned_cbv(this: *mut c_void, consol
     if copy_len == 0 || aligned_len > 65536 {
         return None;
     }
-    let src_addr = super::super::list_x::cpu_at(console_va) as usize;
-    if !crate::gpu::shader::readable(src_addr, copy_len) {
+    let pieces = cpu_pieces(console_va, copy_len, super::super::list_x::cpu_at)?;
+    if !pieces.iter().all(|&(at, _, n)| crate::gpu::shader::readable(at, n)) {
         return None;
     }
     let (ring_cpu, ring_gpu, cap) = {
@@ -817,7 +847,9 @@ pub(in crate::hle::d3d12x) unsafe fn stage_aligned_cbv(this: *mut c_void, consol
     };
     let off = ALIGNED_CBV_CUR.fetch_add(aligned_len, Ordering::Relaxed) % (cap - 65536);
     let dst = ring_cpu.add(off);
-    std::ptr::copy_nonoverlapping(src_addr as *const u8, dst, copy_len);
+    for (at, to, n) in pieces {
+        std::ptr::copy_nonoverlapping(at as *const u8, dst.add(to), n);
+    }
     if aligned_len > copy_len {
         std::ptr::write_bytes(dst.add(copy_len), 0, aligned_len - copy_len);
     }
@@ -870,13 +902,15 @@ pub(super) unsafe extern "system" fn dev_create_cbv_x(this: *mut c_void, desc: *
     let _slot_guard = begin_untracked_slot_overwrite(&slot);
     super::super::console_heap::write(&slot, &words);
     if slot.pc_srv != 0 && (crate::hle::xg::is_xbox_one_mode() || super::graphics_pso::embedded_dxil_active()) {
-        let raw_pc_va = if va == 0 { 0 } else { super::super::list_x::pc_va_of(va) };
+        // (the title's own PC shaders look at no ready mask)
+        let aligned_size = size.saturating_add(255) & !255;
+        let open = va == 0 || !super::super::gpu_view_demand::is_view(va) || super::super::sparse::open_view_buffer(va as usize, aligned_size as usize);
+        let raw_pc_va = if va == 0 || !open { 0 } else { super::super::list_x::pc_va_of(va) };
         let pc_va = if va != 0 && (raw_pc_va == 0 || (raw_pc_va & 255) != 0) {
             stage_aligned_cbv(this, va, size).unwrap_or(0)
         } else {
             raw_pc_va
         };
-        let aligned_size = size.saturating_add(255) & !255;
         let pc_desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: pc_va,
             SizeInBytes: if pc_va == 0 { 0 } else { aligned_size },
@@ -1175,7 +1209,10 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
     // Non-shared and untracked shared slots skip `TRACKED_SRV_WRITES` and `TRACKED_SRVS` unless
     // a slot in `runs` is tracked (either shared or CPU staging).
     let any_tracked_slot = !d0.sampler && runs_have_any_tracked_slot(runs.as_slice());
-    let _tracked_write_lock = any_tracked_slot.then(super::super::vram::lock_tracked_srv_write).flatten();
+    // (`dead_textures` ends a texture's resource under it: a copy out of the shared heap must not
+    // run between its look at the pins and its null views)
+    let copies_out = has_shared_to_non_shared && super::super::vram::dead_textures::enabled();
+    let _tracked_write_lock = (any_tracked_slot || copies_out).then(super::super::vram::lock_tracked_srv_write).flatten();
     let ty = pc_heap_type(ty);
     // Capture source shared-heap indices, resource names, and retirement generations under
     // `SLOT_WRITES` before the CPU-only descriptor copy only when at least one destination slot
@@ -1203,12 +1240,34 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
         }
         super::super::console_heap::capture_copy_sources(&src_indices)
     };
+    // (nothing finds a view outside the shared heap again: what it is of must not end; one that
+    // has ended is still in the source slot's own descriptor, so its copy is made a null view)
+    let mut ended = Vec::new();
+    if copies_out {
+        for &(d, s, run) in runs.as_slice() {
+            if d.shared_srv == 0 && s.shared_srv != 0 {
+                for j in 0..run {
+                    match super::super::console_heap::name_at(s.index + 2 * j) {
+                        super::super::console_heap::GONE => ended.push((d.pc_srv + 2 * j as u64 * (d.pc_uav - d.pc_srv), (d.pc_uav - d.pc_srv) as u32)),
+                        res => super::super::vram::dead_textures::pin(res),
+                    }
+                }
+            }
+        }
+    }
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     for (d, s, run) in runs.as_slice() {
         f(this, if d.sampler { *run } else { 2 * run }, d.pc_srv, s.pc_srv, ty);
         if d.sampler {
             if let Some((cmp_run, dst_cmp, src_cmp)) = super::super::console_heap::sampler_cmp_copy_span(d, s, *run) {
                 f(this, cmp_run, dst_cmp, src_cmp, ty);
+            }
+        }
+    }
+    if !ended.is_empty() {
+        if let Some(dev) = ID3D12Device::from_raw_borrowed(&this) {
+            for (cpu, inc) in ended {
+                super::super::console_heap::fill_null_descriptors(dev, cpu, inc, 1);
             }
         }
     }
@@ -1300,8 +1359,10 @@ unsafe fn copy_console_slots(this: *mut c_void, n: u32, dst: u64, src: u64, ty: 
                     }
                     native_create_srv(dev, real_res.as_raw(), desc.as_ref(), dst_slot.pc_srv);
                     super::super::console_heap::republish_copied_srv(&dst_slot, placeholder, &sources);
+                    super::super::vram::clear_points_at_placeholder_for_slot(&dst_slot);
                     let keep_lazy = super::super::vram::should_track_lazy_srv_for_refused_clamp(real_res.as_raw() as usize);
-                    if drop_tracked && !keep_lazy && !view_at::tracks_resource(placeholder) {
+                    let keep_dead = super::super::vram::dead_textures::tracks_srvs_of(placeholder);
+                    if drop_tracked && !keep_lazy && !keep_dead && !view_at::tracks_resource(placeholder) {
                         clear_tracked_srv_in_slot(&dst_slot);
                     }
                 }
@@ -1356,6 +1417,10 @@ pub(super) unsafe extern "system" fn dev_copy_descriptors_simple_x(this: *mut c_
     }
     if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
         super::super::depth_uav::dsvs_copied(this, n, dst, src);
+        super::super::target_uses::dsvs_copied(this, n, dst, src);
+    } else if ty == D3D12_DESCRIPTOR_HEAP_TYPE_RTV.0 as u32 {
+        super::super::target_uses::rtvs_copied(this, n, dst, src);
+        super::super::present::rtvs_copied(this, n, dst, src);
     }
     let f: unsafe extern "system" fn(*mut c_void, u32, u64, u64, u32) = std::mem::transmute(orig_fn(this, 24));
     f(this, n, dst, src, ty);
@@ -1432,6 +1497,10 @@ pub(super) unsafe extern "system" fn dev_copy_descriptors_x(this: *mut c_void, n
         CopyDescriptorsRoute::NativePc => {
             if ty == D3D12_DESCRIPTOR_HEAP_TYPE_DSV.0 as u32 {
                 super::super::depth_uav::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+                super::super::target_uses::dsv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+            } else if ty == D3D12_DESCRIPTOR_HEAP_TYPE_RTV.0 as u32 {
+                super::super::target_uses::rtv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
+                super::super::present::rtv_ranges_copied(this, nd, dsts, dsizes, ns, srcs, ssizes);
             }
             type F = unsafe extern "system" fn(*mut c_void, u32, *const u64, *const u32, u32, *const u64, *const u32, u32);
             let f: F = std::mem::transmute(orig_fn(this, 23));
@@ -1614,12 +1683,13 @@ pub(super) unsafe extern "system" fn dev_create_dsv_x(this: *mut c_void, res: *m
     if super::super::memory_report::tile_telemetry_enabled() && !res.is_null() {
         super::super::vram::note_touch(res as usize, super::super::vram::TOUCH_WRITE);
         if let Some((p, bytes)) = super::super::vram::target_va_bytes(res as usize) {
-            super::super::sparse::note_gpu_write_range(p, bytes);
+            super::super::sparse::note_tile_write_range(p, bytes);
         } else if let Some(p) = title_address(res as usize) {
-            super::super::sparse::note_gpu_write_range(p, 0x1_0000);
+            super::super::sparse::note_tile_write_range(p, 0x1_0000);
         }
     }
     super::super::depth_uav::note_dsv(cpu as usize, res as usize, flags);
+    super::super::target_uses::note_depth_view_with_pc(cpu as usize, res as usize, pc_res as usize);
 }
 
 /// Concrete depth-stencil format for a typeless depth resource (`device_x::pc_resource_desc`).
@@ -1851,6 +1921,7 @@ unsafe fn fill_late_castable_srv_desc(
 const UNTRACKED_SRV_TOUCH_BIT: u8 = 1 << 7;
 
 #[inline]
+#[track_caller]
 fn mark_vram_untracked_srv(resource: usize) {
     if resource != 0 {
         super::super::vram::note_touch(resource, UNTRACKED_SRV_TOUCH_BIT);
@@ -1909,6 +1980,7 @@ unsafe fn dev_create_srv_inner(
             mark_vram_untracked_srv(res as usize);
         }
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NO_CONSOLE_SLOT, &mut lease);
+        super::super::vram::dead_textures::pin(res as usize);
         let held_real = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View);
         let pc_res = held_real.as_ref().map_or(res, |r| r.as_raw());
         if tex_srv && pc_res != res {
@@ -1950,6 +2022,7 @@ unsafe fn dev_create_srv_inner(
             mark_vram_untracked_srv(res as usize);
         }
         pin_srv_and_consume_lease(res as usize, view_at::PinFlags::NON_SHARED_SLOT, &mut lease);
+        super::super::vram::dead_textures::pin(res as usize);
         if super::super::vram::is_deferred(res as usize) {
             if let Some(real) = super::super::vram::materialize_deferred(res as usize, false, super::super::vram::MaterializeWhy::View) {
                 materialized_res = Some(real);
@@ -2093,6 +2166,7 @@ unsafe fn dev_create_srv_inner(
     let mut late_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
     let mut late_tracked_alias_desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC> = None;
     let mut deferred_track = false;
+    let mut points_at_placeholder = false;
     if buf_delta_null {
         let null_buf = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
@@ -2103,7 +2177,7 @@ unsafe fn dev_create_srv_inner(
         f(this, std::ptr::null_mut(), &null_buf, slot.pc_srv);
         super::super::console_heap::publish(&slot, false, 0);
     } else {
-        let mut action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
+        let mut action = super::super::vram::resolve_deferred_for_srv_counting(res as usize, desc.as_ref(), true);
         if matches!(action, super::super::vram::DeferredSrvAction::NeedMaterialize) {
             drop(tracked_write_lock.take());
             drop(slot_lock.take());
@@ -2157,17 +2231,71 @@ unsafe fn dev_create_srv_inner(
                 Some(clamped) => mip_clamped.insert(clamped) as *const _,
                 None => tracked_base_desc,
             };
-            action = super::super::vram::resolve_deferred_for_srv(res as usize, desc.as_ref());
+            action = super::super::vram::resolve_deferred_for_srv_counting(res as usize, desc.as_ref(), false);
         }
         deferred_track = matches!(
             action,
             super::super::vram::DeferredSrvAction::Deferred(_) | super::super::vram::DeferredSrvAction::NeedMaterialize
         );
+        points_at_placeholder = matches!(action, super::super::vram::DeferredSrvAction::Deferred(_));
         let ticket = super::super::console_heap::capture_publish_ticket_for_slot(&slot, res as usize);
         match action {
-            super::super::vram::DeferredSrvAction::NotDeferred | super::super::vram::DeferredSrvAction::NeedMaterialize => {
+            super::super::vram::DeferredSrvAction::NotDeferred => {
                 f(this, res, desc, slot.pc_srv);
                 super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+            }
+            super::super::vram::DeferredSrvAction::NeedMaterialize => {
+                // Materialization failed (e.g. OOM on `small_tex` staying placeholder): NEVER pass
+                // the 4x4 placeholder handle with an incompatible unclamped SRV desc — emit a valid
+                // null SRV (or cyan 1x1 marker ONLY if `is_deferred_ended`, `rev#4226` #5).
+                let cyan = if super::super::vram::dead_textures::markers_enabled()
+                    && super::super::vram::is_deferred_ended(res as usize)
+                {
+                    unsafe { super::super::vram::dead_textures::cyan_marker_for_device(this) }
+                } else {
+                    None
+                };
+                if let Some(cyan_tex) = cyan {
+                    let mdesc = super::super::vram::dead_textures::marker_srv_desc_for(desc.as_ref());
+                    f(this, cyan_tex.as_raw(), &mdesc, slot.pc_srv);
+                    super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                    super::super::vram::dead_textures::note_marker_cyan_write();
+                } else {
+                    let mut null_srv = if !desc.is_null() {
+                        *desc
+                    } else {
+                        D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN,
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2D: D3D12_TEX2D_SRV {
+                                    MostDetailedMip: 0,
+                                    MipLevels: 1,
+                                    PlaneSlice: 0,
+                                    ResourceMinLODClamp: 0.0,
+                                },
+                            },
+                        }
+                    };
+                    if null_srv.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN {
+                        null_srv.Format = super::super::vram::deferred_desc(res as usize)
+                            .map(|d| d.Format)
+                            .filter(|f| f.0 != 0)
+                            .unwrap_or(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM);
+                    }
+                    if null_srv.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN {
+                        null_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+                        null_srv.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                            PlaneSlice: 0,
+                            ResourceMinLODClamp: 0.0,
+                        };
+                    }
+                    f(this, std::ptr::null_mut(), &null_srv, slot.pc_srv);
+                    super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                }
             }
             super::super::vram::DeferredSrvAction::Materialized(real_res) => {
                 if castable_fmt.is_none() {
@@ -2190,8 +2318,22 @@ unsafe fn dev_create_srv_inner(
                 materialized_res = Some(real_res);
             }
             super::super::vram::DeferredSrvAction::Deferred(clamped) => {
-                f(this, res, &clamped, slot.pc_srv);
-                super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                if super::super::vram::dead_textures::markers_enabled()
+                    && super::super::vram::is_deferred_ended(res as usize)
+                {
+                    if let Some(cyan_tex) = unsafe { super::super::vram::dead_textures::cyan_marker_for_device(this) } {
+                        let mdesc = super::super::vram::dead_textures::marker_srv_desc_for(desc.as_ref());
+                        f(this, cyan_tex.as_raw(), &mdesc, slot.pc_srv);
+                        super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                        super::super::vram::dead_textures::note_marker_cyan_write();
+                    } else {
+                        f(this, res, &clamped, slot.pc_srv);
+                        super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                    }
+                } else {
+                    f(this, res, &clamped, slot.pc_srv);
+                    super::super::console_heap::publish_with_ticket(&slot, false, ticket);
+                }
             }
         }
     }
@@ -2255,6 +2397,7 @@ unsafe fn dev_create_srv_inner(
                 || deferred_track
                 || refused_mip_track
                 || keep_lazy_refused
+                || super::super::vram::dead_textures::tracks_srvs_of(res as usize)
                 || view_at::tracks_resource(res as usize)
                 || (super::super::vram::budget_evict_enabled()
                     && super::super::vram::is_placed_texture(res as usize));
@@ -2266,7 +2409,7 @@ unsafe fn dev_create_srv_inner(
                 && (need_track_res || materialized_res.is_some());
             if need_track {
                 mark_slot_may_have_tracked_srv(&slot);
-                if super::super::vram::track_srv_with_lease(
+                if super::super::vram::track_srv_with_lease_and_placeholder(
                     this as usize,
                     res as usize,
                     &slot,
@@ -2274,6 +2417,7 @@ unsafe fn dev_create_srv_inner(
                     t,
                     known_view_at,
                     known_view_at,
+                    points_at_placeholder,
                 ) {
                     if let Some(l) = lease.as_mut() {
                         l.disarm();
@@ -2281,7 +2425,7 @@ unsafe fn dev_create_srv_inner(
                 }
             } else if need_track_staging {
                 mark_staging_slot_may_have_tracked_srv(&slot);
-                let _ = super::super::vram::track_srv_with_lease(
+                let _ = super::super::vram::track_srv_with_lease_and_placeholder(
                     this as usize,
                     res as usize,
                     &slot,
@@ -2289,6 +2433,7 @@ unsafe fn dev_create_srv_inner(
                     t,
                     false,
                     false,
+                    points_at_placeholder,
                 );
                 // Keep Layer 4B fail-closed untracked pin on the materialized backing too in case
                 // the title copies CPU staging memory without calling `CopyDescriptors`.
@@ -2789,10 +2934,10 @@ unsafe fn dev_create_uav_with_resolved(
     if super::super::memory_report::tile_telemetry_enabled() && !res.is_null() {
         super::super::vram::note_touch(res as usize, super::super::vram::TOUCH_WRITE);
         if let Some((p, bytes)) = console_buffer(res as usize).or_else(|| super::super::vram::target_va_bytes(res as usize)) {
-            super::super::sparse::note_gpu_write_range(p, bytes);
+            super::super::sparse::note_tile_write_range(p, bytes);
         } else if let Some(p) = title_address(res as usize) {
             let len = rd_opt.map_or(0x1_0000usize, |d| usize::try_from(d.Width).unwrap_or(0x1_0000).max(0x1_0000));
-            super::super::sparse::note_gpu_write_range(p, len);
+            super::super::sparse::note_tile_write_range(p, len);
         }
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, u64) = std::mem::transmute(orig_fn(this, 19));
@@ -2946,6 +3091,14 @@ unsafe fn dev_create_uav_with_resolved(
             0
         };
         super::super::tiny_uav_probe::note_uav_texture(slot.index, pc_res as usize, va, format, mip, first_slice, rd.MipLevels as u32, w, h, d, dim == 8);
+    }
+    if super::super::hdr_target_scan::enabled() {
+        let first_slice = desc.as_ref().map_or(0, |v| match v.ViewDimension.0 {
+            3 => unsafe { v.Anonymous.Texture1DArray.FirstArraySlice },
+            5 => unsafe { v.Anonymous.Texture2DArray.FirstArraySlice },
+            _ => 0,
+        });
+        super::super::hdr_target_scan::note_uav_texture(slot.index, pc_res as usize, format.0 as u32, mip, first_slice, rd.MipLevels as u32, w, h, d, dim == 8);
     }
     let words = if no_uav {
         note_coherent_image_no_uav_fallback();
@@ -3519,5 +3672,29 @@ mod worker_recording_fastpath_tests {
             0x4_0000_0000,
             super::DESCRIPTOR_BUFFER_HOT_MAX_BYTES + 1,
         ));
+    }
+
+    #[test]
+    fn staging_tracked_slots_low_fp_rate_at_16k() {
+        let bits = super::StagingSlotBits::new();
+        let slot = |k: u32| super::super::super::console_heap::Slot {
+            generation: 1,
+            at: 0x1000 + (k as usize) * 32,
+            index: k,
+            pc_srv: 0,
+            pc_uav: 0,
+            pc_gpu_uav: 0,
+            sampler: false,
+            shared_srv: 0,
+            k,
+            remaining: 1,
+        };
+        for k in 0..16_000u32 {
+            bits.mark(&slot(k));
+            assert!(bits.may_have(&slot(k)));
+        }
+        let fps = (16_000..20_000u32).filter(|&k| bits.may_have(&slot(k))).count();
+        let rate = fps as f64 / 4_000.0;
+        assert!(rate < 0.02, "expected < 2% FP rate with 524k-bit filter at 16k slots, got {:.2}% ({fps}/4000)", rate * 100.0);
     }
 }

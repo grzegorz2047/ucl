@@ -18,12 +18,32 @@ pub(crate) struct LaunchPreparation {
     /// only their records are translated before the title starts, and it translates another
     /// when it first uses it. `UCL_PREPARE_ALL=1`: every record, as without the list.
     pub only: Option<HashSet<u64>>,
+    /// Live split progress counters for the current preparation phase (`UCL_TRACE_SHADER_PREP=1`).
+    pub compiled: AtomicUsize,
+    pub cached: AtomicUsize,
+    pub waiting: AtomicUsize,
 }
 
 impl LaunchPreparation {
+    pub(crate) fn reset_phase_counts(&self) {
+        self.compiled.store(0, Ordering::Relaxed);
+        self.cached.store(0, Ordering::Relaxed);
+        self.waiting.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn phase_counts(&self) -> (usize, usize, usize) {
+        (
+            self.compiled.load(Ordering::Relaxed),
+            self.cached.load(Ordering::Relaxed),
+            self.waiting.load(Ordering::Relaxed),
+        )
+    }
+
     pub(crate) fn begin_corpus(&self, total: usize) {
         self.done.store(0, Ordering::Relaxed);
         self.total.store(total, Ordering::Relaxed);
+        self.reset_phase_counts();
+        self.waiting.store(total, Ordering::Relaxed);
         self.corpus.store(true, Ordering::Release);
     }
 
@@ -184,12 +204,27 @@ impl PreparationSummary {
         )
     }
 
+    pub(super) fn format_split_line(&self) -> String {
+        format!(
+            "Shader preparation split: translate(compiled={} cached={}) compute(compiled={} cached={} waiting=0) graphics(compiled={} cached={} waiting=0)",
+            self.translate.compiled,
+            self.translate.reused,
+            self.compute.compiled,
+            self.compute.reused,
+            self.graphics.compiled,
+            self.graphics.reused,
+        )
+    }
+
     pub(super) fn log(&self) {
         let line = self.format_line();
         if self.total_failed() > 0 {
             crate::xlog_warn!("{line}");
         } else {
             crate::xlog_info!("{line}");
+        }
+        if crate::hle::d3d12x::pso_async::shader_prep_trace_enabled() {
+            crate::xlog_info!("{}", self.format_split_line());
         }
     }
 }

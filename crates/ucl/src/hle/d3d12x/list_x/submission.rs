@@ -94,6 +94,11 @@ impl SubmissionPlan {
         self.effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect()
     }
 
+    /// What the lists from `first` on write in the sparse windows, single values too.
+    fn window_writes_from(&self, first: usize) -> Vec<(usize, usize)> {
+        self.effects[first..].iter().flat_map(|e| window_writes(&e.sparse_writes, &e.sparse_imm)).collect()
+    }
+
     pub(in crate::hle::d3d12x) fn sparse_read_ranges(&self) -> Vec<(usize, usize)> {
         if !super::super::title_textures::hot_looks_enabled() {
             return Vec::new();
@@ -111,6 +116,19 @@ impl SubmissionPlan {
         self.has_waits
     }
 
+    pub(in crate::hle::d3d12x) fn has_texture_write_for(&self, res: usize) -> bool {
+        self.effects
+            .iter()
+            .any(|ef| ef.texture_writes.iter().any(|w| w.res == res))
+    }
+
+    pub(in crate::hle::d3d12x) fn all_texture_writes(&self) -> Vec<super::super::title_textures::GpuWrite> {
+        self.effects
+            .iter()
+            .flat_map(|ef| ef.texture_writes.iter().copied())
+            .collect()
+    }
+
     pub(super) fn cpu_producer_overlaps(&self, waits: &[PendingWait], before: usize) -> bool {
         self.effects[..before].iter().any(|e| {
             waits.iter().any(|w| e.producer_overlaps(WriteProducer::CpuAfterSegment, w.va, w.width as u64))
@@ -126,6 +144,11 @@ impl SubmissionPlan {
                 .any(|w| producer.producer_overlaps(WriteProducer::CpuAfterSegment, w.va, w.width as u64))
         })
     }
+}
+
+/// A list's `sparse_writes` and `sparse_imm`, as ranges.
+pub(super) fn window_writes<'a>(writes: &'a [(usize, usize)], values: &'a [(usize, u64, u8)]) -> impl Iterator<Item = (usize, usize)> + 'a {
+    writes.iter().copied().chain(values.iter().map(|&(va, _, bytes)| (va, (bytes & 0x7f) as usize)))
 }
 
 #[derive(Clone, Copy)]
@@ -195,6 +218,13 @@ pub(in crate::hle::d3d12x) unsafe fn submit_title_chunk_gated<'a>(
     execute: impl FnOnce(&[*mut c_void]),
 ) -> super::super::alloc_pool::ResubmitWaitOutcome {
     use super::super::alloc_pool::{ReceiptedSubmission, ResubmitWaitOutcome};
+    #[cfg(test)]
+    let execute = |lists: &[*mut c_void]| {
+        let (ordered, inside) = (super::super::vram::ordered_for_test(queue as usize), super::super::real::in_sparse_submit_handoff());
+        let marks: Vec<_> = WATCHED.lock().unwrap().iter().map(|&w| super::super::sparse::marks(w)).collect();
+        RAN.lock().unwrap().extend(lists.iter().map(|&l| (queue as usize, l as usize, ordered, inside, marks.clone())));
+        execute(lists)
+    };
     if any_recording_poisoned(lists) {
         gate.mark_aborted();
         return ResubmitWaitOutcome::Removed;
@@ -580,17 +610,57 @@ pub(super) unsafe fn cpu_writes_after(queue: *mut c_void, lists: &[*mut c_void])
 
 /// After a wait on the CPU inside a submit: what the title committed meanwhile (the thread that
 /// writes the value may have) is mapped, and cleared, before the lists that go out now – the
-/// submit's own `before_execute` came before the wait.
-pub(super) unsafe fn mapped_after_wait(queue: *mut c_void) {
-    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
-        // (fails closed as the submit's own preparation does: `real::prepare_title_submission`)
-        match super::super::sparse::before_execute(q, &[], 0x1000, None) {
-            super::super::sparse::PreparationOutcome::Ready => {}
-            super::super::sparse::PreparationOutcome::RetryRequired => stop_for_unresolved_wait("sparse upload preparation after a wait inside a submit still failed after bounded retries"),
-            super::super::sparse::PreparationOutcome::ExecutedUntracked => stop_for_unresolved_wait("a sparse upload after a wait inside a submit executed without a retirement signal"),
+/// submit's own `before_execute` came before the wait. The lists `done` went out already and need
+/// nothing any more; those `left` do not run before what they name has memory, and what they write
+/// in the sparse windows (`writes`) is marked for the pages shown there now. `guard`: the
+/// submit's, whose handoff gates are left for the time that takes; then the queue is ordered
+/// behind what was mapped or moved meanwhile, as at the submit's begin.
+pub(in crate::hle::d3d12x) unsafe fn mapped_after_wait(queue: *mut c_void, done: &[*mut c_void], left: &[*mut c_void], writes: &[(usize, usize)], mut guard: Option<&mut super::super::real::GuardedTitleSubmission>) {
+    use super::super::sparse::{self, PreparationOutcome};
+    const TRIES: usize = 3;
+    let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) else { return };
+    let again = || {
+        super::super::real::stop_if_device_removed();
+        std::thread::yield_now();
+    };
+    sparse::only_due_for(done, left);
+    // (fails closed as the submit's own preparation does: `real::prepare_title_submission`)
+    let (mut waited, mut tries) = (false, 0);
+    loop {
+        match sparse::before_execute_again(q, writes) {
+            PreparationOutcome::Ready => break,
+            PreparationOutcome::NoMemory => {
+                let there = match guard.as_mut() {
+                    Some(g) => g.outside_handoff(queue as usize, || sparse::wait_for_due()),
+                    None => sparse::wait_for_due(),
+                };
+                if !there {
+                    super::super::real::stop_if_device_removed();
+                    stop_for_unresolved_wait(super::super::real::NO_TILE_MEMORY);
+                }
+                (waited, tries) = (true, 0);
+            }
+            PreparationOutcome::RetryRequired if waited && tries + 1 < TRIES => {
+                tries += 1;
+                again();
+            }
+            PreparationOutcome::RetryRequired => stop_for_unresolved_wait("sparse upload preparation after a wait inside a submit still failed after bounded retries"),
+            PreparationOutcome::ExecutedUntracked => stop_for_unresolved_wait("a sparse upload after a wait inside a submit executed without a retirement signal"),
         }
     }
+    // (compaction may have moved video memory while the gates were left)
+    if waited && !(0..TRIES).any(|_| super::super::vram::before_execute(q) || { again(); false }) {
+        stop_for_unresolved_wait("video memory moved during a wait inside a submit could not be ordered before its remaining lists");
+    }
 }
+
+/// What reached the driver, in order: the queue, the list, and whether the queue was ordered
+/// behind the video memory mapped by then and the submit was inside its handoff gates. And the
+/// `sparse::marks` of the tiles that are `WATCHED`, as they were then.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) static RAN: Mutex<Vec<(usize, usize, bool, bool, Vec<[bool; 3]>)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+pub(in crate::hle::d3d12x) static WATCHED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub(super) fn split_sparse_after_cpu_waits_only_for(env: Option<&str>) -> bool {
     env.is_some_and(|v| v.trim().eq_ignore_ascii_case("cpu"))
@@ -628,7 +698,7 @@ unsafe fn submit_segment_effects(queue: *mut c_void, effects: &[SegmentEffects],
 
     let sparse_writes: Vec<(usize, usize)> = effects.iter().flat_map(|e| e.sparse_writes.iter().copied()).collect();
     let sparse_imm: Vec<(usize, u64, u8)> = effects.iter().flat_map(|e| e.sparse_imm.iter().copied()).collect();
-    if !sparse_writes.is_empty() || !sparse_imm.is_empty() {
+    if !sparse_writes.is_empty() || !sparse_imm.is_empty() || super::super::sparse::has_shader_copy_readbacks() {
         if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
             // (lock order: the queue's submit lease, then the copy back's submit lock; callers are
             // already inside the same lease hold as their ExecuteCommandLists)
@@ -645,11 +715,14 @@ unsafe fn submit_segment_effects(queue: *mut c_void, effects: &[SegmentEffects],
     }
 }
 
-/// Execute a plan and retain completion receipts for its deferred CPU writes.
+/// Execute a plan and retain completion receipts for its deferred CPU writes. `again` prepares what
+/// is left of it once more after a wait inside it: the lists that went out, those that did not, and
+/// what these write in the sparse windows.
 pub(super) unsafe fn execute_submission_plan_with_completions(
     queue: *mut c_void,
     plan: &SubmissionPlan,
     external_waits: &[PendingWait],
+    mut again: impl FnMut(&[*mut c_void], &[*mut c_void], &[(usize, usize)]),
     mut submit: impl FnMut(SubmissionChunk<'_>) -> (bool, Option<super::super::cpu_writes::Completion>),
 ) -> (Vec<super::super::cpu_writes::Completion>, bool) {
     let chunk = |start, end| SubmissionChunk {
@@ -703,7 +776,7 @@ pub(super) unsafe fn execute_submission_plan_with_completions(
         let on_cpu = wait_all_on(queue, &effects.waits, &effects.write64_signals);
         let t_waited = Instant::now();
         if sparse_again_after_split(on_cpu, split_sparse_after_cpu_waits_only()) {
-            mapped_after_wait(queue);
+            again(&plan.lists[..i], &plan.lists[i..], &plan.window_writes_from(i));
         }
         super::super::submit_cost::split(t_waited - t, t_waited.elapsed());
         start = i;
@@ -722,9 +795,10 @@ pub(super) unsafe fn execute_submission_plan_with_completions(
 pub(in crate::hle::d3d12x) unsafe fn execute_submission_plan_until_failure_on(
     queue: *mut c_void,
     plan: &SubmissionPlan,
+    again: impl FnMut(&[*mut c_void], &[*mut c_void], &[(usize, usize)]),
     submit: impl FnMut(SubmissionChunk<'_>) -> (bool, Option<super::super::cpu_writes::Completion>),
 ) -> (Vec<super::super::cpu_writes::Completion>, bool) {
-    execute_submission_plan_with_completions(queue, plan, &[], submit)
+    execute_submission_plan_with_completions(queue, plan, &[], again, submit)
 }
 
 /// Execute a plan for an ordinary queue submission, retaining deferred CPU-write receipts.
@@ -733,12 +807,12 @@ pub(super) unsafe fn execute_submission_plan_with_completions_on(
     plan: &SubmissionPlan,
     mut submit: impl FnMut(SubmissionChunk<'_>) -> Option<super::super::cpu_writes::Completion>,
 ) -> Vec<super::super::cpu_writes::Completion> {
-    execute_submission_plan_with_completions(queue, plan, &[], |chunk| (true, submit(chunk))).0
+    execute_submission_plan_with_completions(queue, plan, &[], |done, left, writes| mapped_after_wait(queue, done, left, writes, None), |chunk| (true, submit(chunk))).0
 }
 
 /// Execute an immutable submission plan, splitting before an unsatisfied memory wait.
 pub(super) unsafe fn execute_submission_plan_on(queue: *mut c_void, plan: &SubmissionPlan, mut submit: impl FnMut(SubmissionChunk<'_>)) {
-    let _ = execute_submission_plan_with_completions(queue, plan, &[], |chunk| {
+    let _ = execute_submission_plan_with_completions(queue, plan, &[], |done, left, writes| mapped_after_wait(queue, done, left, writes, None), |chunk| {
         submit(chunk);
         (true, None)
     });

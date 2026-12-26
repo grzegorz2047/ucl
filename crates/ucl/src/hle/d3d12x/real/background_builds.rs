@@ -165,13 +165,23 @@ pub(super) unsafe fn go_background(
         _ => None,
     };
     // a big compute program that writes nothing but images: binds can go on without it
+    let graphics = matches!(&owned, OwnedDesc::Graphics(..));
     let image_only = compute && super::super::pso_async::image_skip() && matches!(&owned, OwnedDesc::Compute(_, b, _) if b.first().is_some_and(|b| crate::gpu::effects::big_and_image_only(b)));
-    let owned = std::sync::Arc::new(owned);
+    // (only a lazy pipeline waits for a use that may never come)
+    let owned = std::sync::Arc::new(KeptDesc::new(owned, if lazy { shader_shelf::shelf() } else { None }));
+    let build_key = match owned.only_shader() {
+        Some(shader) if compute => build_key.map(|k| k.with_shelved_shader(shader)),
+        _ => build_key,
+    };
     let weak_owned = (lazy && !eager_record && !compute).then(|| std::sync::Arc::downgrade(&owned));
     // (only a lazy pipeline is warmed: the backlog translates what it holds before the driver builds)
-    let warm: Option<super::super::pso_async::Warm> = (lazy && ahead && matches!(*owned, OwnedDesc::Graphics(..))).then(|| {
+    let warm: Option<super::super::pso_async::Warm> = (lazy && ahead && graphics).then(|| {
         let owned = owned.clone();
-        Box::new(move || unsafe { warm_graphics(dev, &owned) }) as super::super::pso_async::Warm
+        Box::new(move || {
+            if let Some(d) = owned.whole() {
+                unsafe { warm_graphics(dev, &d) }
+            }
+        }) as super::super::pso_async::Warm
     });
     if super::super::pso_async::rebuild_recipes_enabled() {
         let recipe_dev = RecipeDev(ID3D12Device::from_raw_borrowed(&this)?.clone(), f);
@@ -197,7 +207,7 @@ pub(super) unsafe fn go_background(
             super::super::pso_async::on_first_use_graphics(*ppv as usize, entry);
         } else if let Some(weak) = weak_owned {
             super::super::pso_async::on_first_use_fn(*ppv as usize, Box::new(move || {
-                if let Some(owned) = weak.upgrade() {
+                if let Some(owned) = weak.upgrade().and_then(|kept| kept.whole()) {
                     let parts = owned.shader_parts();
                     if let Some(entry) = unsafe { owned.record(key, &parts) } {
                         super::super::gfx_records::note(entry);
@@ -240,16 +250,18 @@ unsafe fn warm_graphics(dev: Dev, d: &OwnedDesc) {
     }
 }
 
-fn run_owned_build(dev: Dev, owned: &Arc<OwnedDesc>, build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool) -> usize {
+fn run_owned_build(dev: Dev, kept: &Arc<KeptDesc>, build: unsafe fn(Dev, &OwnedDesc, *mut *mut c_void) -> bool) -> usize {
+    // (None: a shader on the shelf could not be read back, which has been logged)
+    let Some(owned) = kept.whole() else { return 0 };
     let _recipe = owned
         .recipe_snapshot()
         .map(|snap| super::super::pso_recipes::enter_active_recipe(Some(snap)));
     let mut out: *mut c_void = std::ptr::null_mut();
-    if unsafe { build(dev, owned, &mut out) } && !out.is_null() {
+    if unsafe { build(dev, &owned, &mut out) } && !out.is_null() {
         out as usize
     } else {
         if super::super::pso_async::speculative_deferred() {
-            let owned_retry = owned.clone();
+            let owned_retry = kept.clone();
             super::super::pso_async::stash_deferred_job(Box::new(move || {
                 run_owned_build(dev, &owned_retry, build)
             }));

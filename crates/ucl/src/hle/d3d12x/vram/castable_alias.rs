@@ -867,7 +867,10 @@ unsafe fn attach_reverse_deferred_aliases(primary: &Arc<CastablePrimary>, primar
                         continue;
                     }
                     // Undo the unmaterialized deferred counter before converting to a castable alias.
-                    if entry.prefer_committed {
+                    if entry.prefer_small_tex {
+                        DEFERRED_SMALL_TEX_STATS[0].fetch_sub(1, Ordering::Relaxed);
+                        DEFERRED_SMALL_TEX_STATS[1].fetch_sub(entry.deferred_bytes, Ordering::Relaxed);
+                    } else if entry.prefer_committed {
                         DEFERRED_SMALL_STATS[0].fetch_sub(1, Ordering::Relaxed);
                         DEFERRED_SMALL_STATS[5].fetch_sub(entry.deferred_bytes, Ordering::Relaxed);
                     } else {
@@ -876,6 +879,7 @@ unsafe fn attach_reverse_deferred_aliases(primary: &Arc<CastablePrimary>, primar
                     record_texel_remove(&entry.texels);
                     entry.texels = None;
                     entry.prefer_committed = false;
+                    entry.prefer_small_tex = false;
                     entry.materialized = Some(primary_res.clone());
                     entry.materialized_reserved = false;
                     entry.is_castable_alias = true;
@@ -1164,7 +1168,11 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
                 console_bytes: None,
                 placeholder_array: 1,
                 prefer_committed: false,
+                prefer_small_tex: false,
                 is_castable_alias: true,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
                 deferred_bytes: 0,
                 committed_bytes: 0,
                 materialized: Some(primary_res),
@@ -2836,7 +2844,11 @@ pub(in crate::hle::d3d12x) unsafe fn register_test_castable_alias(
                 console_bytes: None,
                 placeholder_array: 1,
                 prefer_committed: false,
+                prefer_small_tex: false,
                 is_castable_alias: true,
+                ever_materialized: false,
+                ended_saved_bytes: 0,
+                oom_retry_after: None,
                 deferred_bytes: 0,
                 committed_bytes: 0,
                 materialized: Some(primary_res),

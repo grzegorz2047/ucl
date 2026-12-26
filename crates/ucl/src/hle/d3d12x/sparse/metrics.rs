@@ -384,6 +384,12 @@ const GPU_WRITE_TELEM_CAP: usize = 65_536;
 /// windows. (One in a coherent window is marked for the zero scan, `kernelx::window_use`.)
 pub(in crate::hle::d3d12x) fn note_gpu_write_range(va: usize, len: usize) {
     crate::hle::kernelx::window_use::written(va, len);
+    note_tile_write_range(va, len);
+}
+
+/// The telemetry of `note_gpu_write_range` alone, for a write through a resource: where that is a
+/// buffer over a window, its placement marked it already, and a texture's pixels are elsewhere.
+pub(in crate::hle::d3d12x) fn note_tile_write_range(va: usize, len: usize) {
     if len == 0 || !super::super::memory_report::tile_telemetry_enabled() {
         return;
     }
@@ -688,7 +694,8 @@ pub(super) struct Holding(Holder, Option<std::time::Instant>);
 pub(super) fn holding(who: Holder) -> Holding {
     HOLDER.store(who as u8, Ordering::Relaxed);
     STATE_OWNER.store(unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }, Ordering::Release);
-    Holding(who, super::super::write_watch_stats::deep().then(std::time::Instant::now))
+    let timed = super::super::write_watch_stats::deep() || super::super::view_parts::global().is_some();
+    Holding(who, timed.then(std::time::Instant::now))
 }
 
 impl Drop for Holding {
@@ -697,6 +704,9 @@ impl Drop for Holding {
         HOLDER.store(Holder::Nobody as u8, Ordering::Relaxed);
         if let Some(t) = self.1 {
             HELD.add(self.0 as usize, t.elapsed().as_micros() as u64);
+            if let Some(parts) = super::super::view_parts::global() {
+                parts.note_time(super::super::view_parts::Took::State, t.elapsed());
+            }
         }
     }
 }

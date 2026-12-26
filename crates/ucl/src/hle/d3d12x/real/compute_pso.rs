@@ -75,6 +75,7 @@ pub(super) unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, de
                 PSO_USER_SGPRS.insert(*ppv as usize, (i.user_sgprs, i.threads));
             }
             note_translated_compute(0, ppv);
+            super::super::bvh_dispatch_log::note_pso(*ppv as usize, cs);
             PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
             if super::super::gpu_profile::on() || super::super::gpu_times::enabled() {
                 super::super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
@@ -125,6 +126,9 @@ pub(super) unsafe fn translated_compute_pso_once(this: *mut c_void, f: PsoFn, de
     remap_fallback::note(*ppv as usize, this, f, rs as usize, &compiled.samplers, d.Flags, d.NodeMask, record, cs,
         wave32_only(this), crate::gpu::recomp::pso::mem_windows(), compiled.dispatch_remap.is_some());
     note_translated_compute(hr, ppv);
+    if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() {
+        super::super::bvh_dispatch_log::note_pso(*ppv as usize, cs);
+    }
     PSO_SHADERS.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, (record, 0));
     if super::super::gpu_profile::on() || super::super::gpu_times::enabled() {
         super::super::gpu_profile::note_compute(record, cs, dxil.len(), wave32_only(this));
@@ -308,10 +312,13 @@ pub(super) unsafe extern "system" fn dev_create_compute_pso(this: *mut c_void, d
     let hr = compute_pso(this, desc, riid, ppv);
     // `UCL_DUMP_TARGETS`: its CS, for the compute pipelines a dumped frame lists;
     // `UCL_CAPTURE_FRAME`: its shader, for a captured frame's pipelines
-    if (super::super::targets::enabled() || super::super::capture::enabled()) && hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_COMPUTE_PIPELINE_STATE_DESC>()) {
+    if (super::super::targets::enabled() || super::super::capture::enabled() || super::super::bvh_dispatch_log::enabled()) && hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && crate::gpu::shader::readable(desc as usize, std::mem::size_of::<D3D12_COMPUTE_PIPELINE_STATE_DESC>()) {
         if let Some(cs) = shader_bytes(&(*(desc as *const D3D12_COMPUTE_PIPELINE_STATE_DESC)).CS) {
-            super::super::targets::note_pipeline(*ppv as usize, &[("cs", cs)], &D3D12_RENDER_TARGET_BLEND_DESC::default(), &[], wave32_only(this));
-            super::super::capture::note_compute(*ppv as usize, cs);
+            if super::super::targets::enabled() || super::super::capture::enabled() {
+                super::super::targets::note_pipeline(*ppv as usize, &[("cs", cs)], &D3D12_RENDER_TARGET_BLEND_DESC::default(), &[], wave32_only(this));
+                super::super::capture::note_compute(*ppv as usize, cs);
+            }
+            super::super::bvh_dispatch_log::note_pso(*ppv as usize, cs);
         }
     }
     hr

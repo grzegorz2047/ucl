@@ -636,6 +636,14 @@ pub fn resolve(va: usize, len: usize, at: &mut Vec<usize>) -> Option<[u32; 4]> {
     Some(counts)
 }
 
+/// How many of the 64 KiB pages of `[va, va + len)` the page-mapping method left with nothing, and
+/// how many there are.
+pub fn unmapped_pages(va: usize, len: usize) -> (usize, usize) {
+    let (first, last) = span(va, len);
+    let gone = read_pages().shown.range(first..=last).filter(|(_, e)| e.at == 0).count();
+    (gone, (last - first) / PAGE + 1)
+}
+
 /// Whether the page-mapping method named a page of `[va, va + len)`.
 pub fn touched(va: usize, len: usize) -> bool {
     if MAPPED.load(Ordering::Acquire) == 0 {

@@ -305,3 +305,41 @@ fn coherent_hot_slice_histogram_buckets_and_formats_hottest_slices() {
     // Subsequent call after swap-to-zero returns None when no new touches occurred.
     assert!(coherent_hot_slices_status_line().is_none());
 }
+
+/// While the zero scan measures, a window the driver has just mapped has only those pages as
+/// written that were (the driver's mapping starts with all of them so), and later writes show.
+#[test]
+fn a_measured_window_starts_with_nothing_written() {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
+    if !in_child("a_measured_window_starts_with_nothing_written") {
+        return;
+    }
+    if std::env::var_os("UCL_TEST_NO_RESET").is_none() {
+        std::env::set_var("UCL_ACTIVITY", "1");
+        std::env::set_var("UCL_TRACE_ZERO_SCAN", "window");
+    }
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().expect("factory");
+        let nvidia = (0..).map_while(|i| factory.EnumAdapters1(i).ok()).find(|a| a.GetDesc1().is_ok_and(|d| d.VendorId == 0x10DE));
+        let mut dev: Option<ID3D12Device> = None;
+        if nvidia.is_none_or(|a| D3D12CreateDevice(&a, D3D_FEATURE_LEVEL_12_0, &mut dev).is_err()) {
+            return crate::gpu::recomp::runner::skip_test("no NVIDIA adapter");
+        }
+        let size = 256 << 20;
+        let base = VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize;
+        assert_ne!(base, 0);
+        std::ptr::write_volatile((base + 0x5000) as *mut u32, 7);
+        let _made = remake(&dev.unwrap(), base, size).expect("remake");
+        let pages = || {
+            let (mut buf, mut n, mut page) = (vec![std::ptr::null_mut::<c_void>(); size >> 12], size >> 12, 0u32);
+            assert_eq!(GetWriteWatch(0, base as *const c_void, size, buf.as_mut_ptr(), &mut n, &mut page), 0);
+            buf[..n].iter().map(|&p| p as usize - base).collect::<Vec<_>>()
+        };
+        println!("{} of {} pages as written after the remake", pages().len(), size >> 12);
+        assert_eq!(pages(), [0x5000]);
+        std::ptr::write_volatile((base + (200 << 20)) as *mut u32, 7);
+        assert_eq!(pages(), [0x5000, 200 << 20]);
+    }
+}

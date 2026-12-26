@@ -22,6 +22,9 @@ pub fn note_known_write(at: usize, len: usize) {
     }
     let (lo, hi) = ((at + 0xFFF) & !0xFFF, (at + len) & !0xFFF);
     if hi > lo {
+        if crate::hle::kernelx::window_use::told_of_stores() {
+            crate::hle::kernelx::window_use::cpu(at, len);
+        }
         // (not write-watched memory: nothing to clear)
         unsafe { ResetWriteWatch(lo as *const c_void, hi - lo) };
     }
@@ -36,6 +39,25 @@ pub(in crate::hle::d3d12x) fn gpu_wrote(at: usize, len: usize) {
         return;
     }
     KNOWN.lock().unwrap().push((at, len));
+}
+
+/// Take the pages the CPU wrote in `[at, at + len)` from the write watch, for a reader that is not the
+/// refresh: they are handed to the next look, which would not find them any more. None: the watch
+/// cannot be read.
+pub(crate) unsafe fn take_written_for_all(at: usize, len: usize) -> Option<Vec<usize>> {
+    // (no look between the take and the note)
+    let _refresh = REFRESH.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut buf, mut pages, mut page) = (vec![std::ptr::null_mut(); (len / 0x1000 + 2).min(WATCH_BUF_LEN)], Vec::new(), 0x1000u32);
+    let whole = take_written_with_options(at, len, &mut buf, &mut pages, &mut page, None, split_reset_write_watch(), None);
+    let mut known = KNOWN.lock().unwrap();
+    for &p in &pages {
+        match known.last_mut() {
+            Some(l) if l.0 + l.1 == p => l.1 += 0x1000,
+            _ => known.push((p, 0x1000)),
+        }
+    }
+    drop(known);
+    whole.then_some(pages)
 }
 
 #[cfg(test)]

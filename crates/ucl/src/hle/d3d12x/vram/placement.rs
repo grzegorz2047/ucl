@@ -218,7 +218,7 @@ unsafe fn place_on_pages_reason(
     let recycle_key = (!require_aligned && clear.is_null() && tiled.Flags.0 == 0 && reserved_pool_enabled())
         .then(|| ReservedKey::from_desc(&tiled, state));
     let mut pooled = None;
-    let mut defer_candidate: Option<(Option<(ID3D12Heap, u64)>, D3D12_RESOURCE_DESC, bool)> = None;
+    let mut defer_candidate: Option<(Option<(ID3D12Heap, u64)>, D3D12_RESOURCE_DESC, bool, bool)> = None;
     let effective_lazy;
     let mut reject_reason: Option<&'static str> = None;
     let mut fail_kind = CommittedReason::NotReservable;
@@ -269,10 +269,21 @@ unsafe fn place_on_pages_reason(
                 hard_cap,
                 pages.sampled_min_bytes,
             );
+            // Opt-in deferred `small_tex` path (`UCL_DEFER_SMALL_TEX=1`): 2D sampled textures that
+            // fit on 4 KiB `small_tex` placements stay on the 4x4 zero placeholder until first use.
+            let can_defer_small_tex = super::super::small_tex::defer_enabled()
+                && deferred_lazy_enabled()
+                && reason == super::super::title_textures::CommittedReason::BelowThreshold
+                && effective_lazy
+                && clear.is_null()
+                && !aliases_existing_pages_for(raw_va, va, console_bytes, &pages.pages)
+                && deferred_placeholder_desc(desc).is_some()
+                && super::super::small_tex::would_place(this, desc);
             // Opt-in small deferred→committed path (`UCL_VRAM_DEFERRED_SMALL_MIN_KB`):
             // non-aliasing below-threshold sampled 2D textures stay on the 4x4 zero placeholder
             // while zeroed and materialize directly as committed (skipping CreateReservedResource).
-            let can_defer_small = deferred_lazy_enabled()
+            let can_defer_small = !can_defer_small_tex
+                && deferred_lazy_enabled()
                 && deferred_small_eligible(
                     reason,
                     deferred_small_min_bytes(),
@@ -284,11 +295,19 @@ unsafe fn place_on_pages_reason(
                     // (one `small_tex` takes on 4 KiB units stays the caller's)
                     || super::super::small_tex::would_place(this, desc),
                 );
-            if can_defer_small {
+            if can_defer_small_tex {
+                if let Some(dummy) = deferred_placeholder_desc(desc) {
+                    let cached = pages.placeholder_heap.as_ref().map(|(h, b)| (h.clone(), *b));
+                    defer_candidate = Some((cached, dummy, false, true));
+                    true
+                } else {
+                    return Err(reason);
+                }
+            } else if can_defer_small {
                 debug_assert!(!aliases_existing_pages_for(raw_va, va, console_bytes, &pages.pages));
                 if let Some(dummy) = deferred_placeholder_desc(desc) {
                     let cached = pages.placeholder_heap.as_ref().map(|(h, b)| (h.clone(), *b));
-                    defer_candidate = Some((cached, dummy, true));
+                    defer_candidate = Some((cached, dummy, true, false));
                     true
                 } else {
                     return Err(reason);
@@ -307,7 +326,7 @@ unsafe fn place_on_pages_reason(
                 if can_defer {
                     if let Some(dummy) = deferred_placeholder_desc(desc) {
                         let cached = pages.placeholder_heap.as_ref().map(|(h, b)| (h.clone(), *b));
-                        defer_candidate = Some((cached, dummy, false));
+                        defer_candidate = Some((cached, dummy, false, false));
                     }
                 }
                 if defer_candidate.is_none() {
@@ -331,7 +350,7 @@ unsafe fn place_on_pages_reason(
     // `UCL_VRAM_DEFERRED_LAZY=1` (and optional `UCL_VRAM_DEFERRED_SMALL_MIN_KB`): place a tiny 4x4
     // placeholder on the shared zero heap instead of creating the backing resource until this
     // texture first receives non-zero texels or a non-SRV GPU operation.
-    if let Some((cached_heap, dummy_desc, prefer_committed)) = defer_candidate {
+    if let Some((cached_heap, dummy_desc, prefer_committed, prefer_small_tex)) = defer_candidate {
         let heap_info = match cached_heap {
             Some(info) => Some(info),
             None => ensure_placeholder_heap(dev, dev_key),
@@ -343,7 +362,12 @@ unsafe fn place_on_pages_reason(
                     .and_then(Option::as_mut)
                     .map(|p| {
                         *p.placeholder_size_cache
-                            .entry((dummy_desc.Format.0, dummy_desc.DepthOrArraySize))
+                            .entry((
+                                dummy_desc.Format.0,
+                                dummy_desc.Width as u32,
+                                dummy_desc.Height,
+                                dummy_desc.DepthOrArraySize,
+                            ))
                             .or_insert_with(|| dev.GetResourceAllocationInfo(0, &[dummy_desc]).SizeInBytes)
                     })
                     .unwrap_or(u64::MAX)
@@ -365,7 +389,8 @@ unsafe fn place_on_pages_reason(
                 drop(driver);
                 if hr >= 0 && !(*ppv).is_null() {
                     let placeholder_raw = *ppv as usize;
-                    let texels = super::super::memory_report::enabled().then(|| TexelMeta::from_desc(desc, false));
+                    let texels = (!prefer_small_tex && super::super::memory_report::enabled())
+                        .then(|| TexelMeta::from_desc(desc, false));
                     record_texel_insert(&texels);
                     let deferred_bytes = console_bytes.or_else(|| least_texture_bytes(desc)).unwrap_or(0);
                     lock_deferred().get_or_insert_with(std::collections::HashMap::new).insert(
@@ -378,7 +403,11 @@ unsafe fn place_on_pages_reason(
                             console_bytes,
                             placeholder_array: dummy_desc.DepthOrArraySize,
                             prefer_committed,
+                            prefer_small_tex,
                             is_castable_alias: false,
+                            ever_materialized: false,
+                            ended_saved_bytes: 0,
+                            oom_retry_after: None,
                             deferred_bytes,
                             committed_bytes: 0,
                             materialized: None,
@@ -391,7 +420,11 @@ unsafe fn place_on_pages_reason(
                         },
                     );
                     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if prefer_committed {
+                    if prefer_small_tex {
+                        DEFERRED_SMALL_TEX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        DEFERRED_SMALL_TEX_STATS[1].fetch_add(deferred_bytes, std::sync::atomic::Ordering::Relaxed);
+                        DEFERRED_SMALL_TEX_STATS[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else if prefer_committed {
                         DEFERRED_SMALL_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         DEFERRED_SMALL_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         DEFERRED_SMALL_STATS[5].fetch_add(deferred_bytes, std::sync::atomic::Ordering::Relaxed);
@@ -400,10 +433,10 @@ unsafe fn place_on_pages_reason(
                         DEFERRED_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // A small one is no texture on the title's pages: it becomes a committed resource
-                    // of its own, so it stays out of `PLACED_TEXTURES` (`title_textures` keeps
-                    // same-range format aliases of it both in step, an aliasing barrier names it
-                    // with the wildcard as any committed texture) and out of `placements`.
-                    if !prefer_committed {
+                    // of its own (or a `small_tex` 4 KiB placement), so it stays out of
+                    // `PLACED_TEXTURES` (`title_textures` keeps same-range format aliases of it both
+                    // in step, an aliasing barrier names it with the wildcard) and out of `placements`.
+                    if !prefer_committed && !prefer_small_tex {
                         note_deferred_raw_va(placeholder_raw, raw_va, va);
                         PLACED_TEXTURES.insert(placeholder_raw, ());
                         // In `placements` now, in placement order, by the title's object: older
@@ -433,7 +466,7 @@ unsafe fn place_on_pages_reason(
         }
         // Small below-threshold textures must never fall through to `CreateReservedResource` if
         // placeholder placement fails: let the caller fall back to eager `CreateCommittedResource`.
-        if prefer_committed {
+        if prefer_committed || prefer_small_tex {
             return Err(CommittedReason::BelowThreshold);
         }
     }
@@ -572,7 +605,7 @@ unsafe fn place_on_pages_reason(
                 pages.insert_target(
                     raw as usize,
                     TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false, rebind_gen: 0 },
-                    Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels: t, recycle: recycle_key, touch_mask: 0 },
+                    Target { va, console_bytes, total, mapped: true, used: Vec::new(), used_extra: Vec::new(), levels, texels: t, recycle: recycle_key, touch_mask: 0, upload_skipped_while_unmapped: false },
                 );
                 (BindOutcome::Bound(Vec::new(), Vec::new()), Vec::new())
             } else {
@@ -587,7 +620,7 @@ unsafe fn place_on_pages_reason(
                         pages.insert_target(
                             raw as usize,
                             TargetAliasMeta { raw_va, placement_key: raw as usize, adopted: true, phys_dirty: false, rebind_gen: 0 },
-                            Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels: t, recycle: recycle_key, touch_mask: 0 },
+                            Target { va, console_bytes, total, mapped: true, used, used_extra, levels: None, texels: t, recycle: recycle_key, touch_mask: 0, upload_skipped_while_unmapped: false },
                         );
                         BindOutcome::Bound(Vec::new(), Vec::new())
                     }
@@ -846,6 +879,7 @@ pub(super) unsafe fn unmap_placed_with_hooks(
                     level_tiles: take_level_tiles(target.levels.as_mut()),
                     marks,
                     immediate_cool,
+                    put_off_since: None,
                 };
                 target.mapped = false;
                 pages.mapped_dirty.remove(&key);
@@ -982,7 +1016,7 @@ unsafe fn remap_if_unmapped_inner(
     }
     let Some(dev) = dev else { return (RemapOutcome::NotTracked, None, None) };
     let key = res.as_raw() as usize;
-    let (outcome, updated_ranges, pending_prio) = {
+    let (outcome, updated_ranges, pending_prio, reupload_notice) = {
         let mut g = lock_pages();
         let Some(Some(pages)) = g.get_mut(&(dev.as_raw() as usize)) else {
             return (RemapOutcome::NotTracked, None, None);
@@ -1003,6 +1037,7 @@ unsafe fn remap_if_unmapped_inner(
                 marks,
                 ..
             } = pages.held_unmaps.swap_remove(index);
+            let mut skipped_while_unmapped = false;
             if let Some(target) = pages.targets.get_mut(&key) {
                 target.used = used;
                 target.used_extra = used_extra;
@@ -1015,12 +1050,14 @@ unsafe fn remap_if_unmapped_inner(
                     }
                 }
                 target.mapped = true;
+                skipped_while_unmapped = std::mem::take(&mut target.upload_skipped_while_unmapped);
                 if super::super::real::view_at_release_active() {
                     super::super::real::note_view_at_pages_bytes(key, target_mapped_bytes(target));
                 }
             }
+            let meta_placement_key = pages.target_meta(key, va).placement_key;
             let phys_dirty = pages.alias_meta.get(&key).is_some_and(|m| m.phys_dirty);
-            let (updated_ranges, reupload_notice) = if should_rebind_cancelled_held_unmap(
+            let (updated_ranges, mut reupload_notice) = if should_rebind_cancelled_held_unmap(
                 alias_invalidate_enabled(),
                 phys_dirty,
                 current_remap_seq(),
@@ -1046,6 +1083,9 @@ unsafe fn remap_if_unmapped_inner(
             } else {
                 (None, None)
             };
+            if skipped_while_unmapped {
+                reupload_notice = Some((meta_placement_key, RebindReupload::WholeIncludeTarget));
+            }
             let pending_prio = pages.take_pending_priorities();
             drop(g);
             drop(marks);
@@ -1063,33 +1103,45 @@ unsafe fn remap_if_unmapped_inner(
             if pages.zero_heap.is_some() {
                 pages.map_zero_range(res, 0, total);
             }
+            let mut skipped_while_unmapped = false;
             if let Some(t) = pages.targets.get_mut(&key) {
                 t.mapped = true;
+                skipped_while_unmapped = std::mem::take(&mut t.upload_skipped_while_unmapped);
                 if super::super::real::view_at_release_active() {
                     super::super::real::note_view_at_pages_bytes(key, target_mapped_bytes(t));
                 }
             }
             pages.mapped_dirty.remove(&key);
             let meta = pages.target_meta(key, va);
+            let placement_key = meta.placement_key;
             if let Some(m) = pages.alias_meta.get_mut(&key) {
                 m.phys_dirty = false;
             }
             let updated_ranges = if alias_invalidate_enabled() {
                 resolve_target_physical_ranges(meta.raw_va, va, console_bytes, total)
-                    .map(|ranges| (meta.placement_key, ranges))
+                    .map(|ranges| (placement_key, ranges))
             } else {
                 None
             };
+            drop(g);
+            let kind = if skipped_while_unmapped {
+                RebindReupload::WholeIncludeTarget
+            } else {
+                RebindReupload::WholeSampled
+            };
+            super::super::title_textures::note_vram_tiles_rebound(&[(placement_key, kind)]);
             return (RemapOutcome::Mapped, updated_ranges, None);
         }
         let meta = pages.target_meta(key, va);
+        let placement_key = meta.placement_key;
         // Hot `gpu_owned` (RT/DS/UAV) targets must never be refused back to NULL tiles under soft
         // `UCL_LOCAL_BUDGET`; cold sampled textures remain budget-refusable and retry on reclaim.
         let allow_budget_refusal = !gpu_owned(res.GetDesc().Flags.0 as u32);
+        let mut skipped_while_unmapped = false;
         let (outcome, updated_ranges) =
             match pages.bind_with_raw_checked(&dev, res, meta.raw_va, va, console_bytes, total, allow_budget_refusal) {
             BindOutcome::Bound(used, used_extra) => {
-                let updated_ranges = remapped_ranges_for_keys(alias_invalidate_enabled(), meta.placement_key, &used);
+                let updated_ranges = remapped_ranges_for_keys(alias_invalidate_enabled(), placement_key, &used);
                 pages.mapped_dirty.remove(&key);
                 if let Some(m) = pages.alias_meta.get_mut(&key) {
                     m.phys_dirty = false;
@@ -1099,6 +1151,7 @@ unsafe fn remap_if_unmapped_inner(
                     t.used = used;
                     t.used_extra = used_extra;
                     t.mapped = true;
+                    skipped_while_unmapped = std::mem::take(&mut t.upload_skipped_while_unmapped);
                     if super::super::real::view_at_release_active() {
                         super::super::real::note_view_at_pages_bytes(key, target_mapped_bytes(t));
                     }
@@ -1117,17 +1170,53 @@ unsafe fn remap_if_unmapped_inner(
             }
             BindOutcome::Failed => (RemapOutcome::Failed, None),
         };
-        (outcome, updated_ranges, pages.take_pending_priorities())
+        let reupload_notice = (outcome == RemapOutcome::Mapped).then(|| {
+            let kind = if skipped_while_unmapped {
+                RebindReupload::WholeIncludeTarget
+            } else {
+                RebindReupload::WholeSampled
+            };
+            (placement_key, kind)
+        });
+        (outcome, updated_ranges, pages.take_pending_priorities(), reupload_notice)
     };
     if !pending_prio.is_empty() {
         super::super::residency_priority::apply_heaps(&dev, &pending_prio);
     }
+    if let Some(notice) = reupload_notice {
+        super::super::title_textures::note_vram_tiles_rebound(&[notice]);
+    }
     (outcome, updated_ranges, None)
+}
+
+#[cfg(test)]
+pub(super) static POOL_REUSED_TILES_FOR_TEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn pool_reused_tile_count_for_test() -> u64 {
+    POOL_REUSED_TILES_FOR_TEST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn flush_cooling_tiles_for_test() -> usize {
+    let mut moved = 0usize;
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        while let Some(CoolingEntry(tile, _, proof)) = pages.pool.cooling.pop_front() {
+            if proof.is_some() {
+                pages.pool.fenced_cooling = pages.pool.fenced_cooling.saturating_sub(1);
+            }
+            pages.pool.return_cooled_tile(tile);
+            moved += 1;
+        }
+    }
+    moved
 }
 
 /// A resource released: its pages are no longer its.
 pub(super) fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
     forget_adopted_page_target(resource);
+    clear_owed_all(resource);
     let mut g = PAGES.lock().unwrap();
     let now = std::time::Instant::now();
     for (&dev_key, slot) in g.iter_mut() {
@@ -1164,10 +1253,14 @@ pub(super) fn forget_pages(resource: usize, held: bool) -> Option<RecycleInfo> {
                 pages.release_tiles(used, used_extra, now, false);
             }
         }
+        drop(g);
+        upload_pins::forget_resource(resource);
         return (held && reserved_pool_enabled())
             .then(|| t.recycle.map(|key| RecycleInfo { dev_key, key, total: t.total, was_mapped: t.mapped }))
             .flatten();
     }
+    drop(g);
+    upload_pins::forget_resource(resource);
     None
 }
 
@@ -1766,7 +1859,11 @@ mod placement_drop_tests {
                         console_bytes: None,
                         placeholder_array: 1,
                         prefer_committed: false,
+                        prefer_small_tex: false,
                         is_castable_alias: false,
+                        ever_materialized: false,
+                        ended_saved_bytes: 0,
+                        oom_retry_after: None,
                         deferred_bytes: 0,
                         committed_bytes: 0,
                         materialized: Some(res_b.clone()),

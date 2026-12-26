@@ -156,28 +156,51 @@ use tracked_views::*;
 pub(super) use tracked_views::{
     SharedViewEpoch, reserve_shared_view_epoch, cancel_shared_view_epoch, attach_shared_view_epoch,
     poison_shared_view_epoch, SrvSlot, TrackedSrvLifetimeGuard, TrackedSrvWriteGuard, lock_tracked_srv_write,
-    lock_tracked_srv_lifetime, track_srv_with_lease, clear_tracked_srv, copy_tracked_srvs,
+    lock_tracked_srv_lifetime, track_srv_with_lease_and_placeholder, clear_points_at_placeholder_for_slot, clear_tracked_srv, copy_tracked_srvs,
     untracked_deferred_copies, materialized_shared_deferred_copies, rebind_deferred_copies,
-    forget_srv_heap, forget_srv_heap_after_release,
+    forget_srv_heap, forget_srv_heap_after_release, try_tracked_srv_counts,
 };
 #[cfg(test)]
-pub(super) use tracked_views::is_srv_tracked_for_test;
+pub(super) use tracked_views::{is_srv_tracked_for_test, tracked_srv_count_for_test};
 
 mod deferred;
 use deferred::*;
-pub use deferred::{deferred_materialized_va_line, deferred_lazy_summary};
+pub use deferred::{deferred_materialized_va_line, deferred_memory_census, deferred_lazy_summary, small_committed_gauge_line};
 pub(super) use deferred::{
-    MaterializeWhy, any_deferred, is_deferred, is_small_deferred, pages_exclusive_and_unique_bytes,
+    MaterializeWhy, any_deferred, is_deferred, deferred_state_name, is_small_deferred, is_small_tex_deferred, pages_exclusive_and_unique_bytes,
+    check_deferred_placeholder_enabled, check_pc_resource_not_placeholder,
     deferred_materialized_backing_of, target_pages_bytes_of, deferred_small_committed_bytes_for,
+    deferred_small_committed_entries_for,
     DEFERRED_WRITE_STATES, barrier_why, deferred_desc, deferred_upload_whole,
-    deferred_uploaded_whole, materialized_resource, DeferredSrvAction, resolve_deferred_for_srv,
-    materialize_deferred, materialize_deferred_raw_or_self, flush_deferred_srv_rewrites,
+    deferred_uploaded_whole, deferred_needs_own_queue_upload, desc_subresource_count,
+    any_owed_init, has_owed_init, owed_subresources, owed_init_keys, mark_owed_all, mark_owed_levels,
+    clear_owed_subresources, clear_owed_all, clear_owed_all_for_submitted_write,
+    clear_owed_subresources_for_submitted_write,
+    note_owed_init_ok, note_owed_init_failed, note_owed_residual_ok, note_owed_residual_failed,
+    note_owed_residual_put_off, note_owed_skip_non_cpu_backed,
+    note_owed_skip_shadowed_shared, note_owed_skip_unmapped, note_gpu_write_first_submit,
+    materialized_resource, DeferredSrvAction, resolve_deferred_for_srv,
+    resolve_deferred_for_srv_counting, is_deferred_ended, srv_on_ended_placeholder_count,
+    materialize_deferred, materialize_deferred_gpu_write, materialize_deferred_raw_or_self,
+    deferred_gpu_write_copy_stats, flush_deferred_srv_rewrites,
     flush_deferred_srv_rewrites_at_present, enqueue_pending_deferred_rewrite,
+    deferred_srv_rewrite_picture_stats,
     forget_deferred_with_bytes,
 };
 #[cfg(test)]
 pub(super) use deferred::{
-    materialized_is_reserved, lazy_level_live_count, should_requeue_materialized,
+    clear_small_tex_oom_backoff_for_test, force_small_tex_oom_backoff_for_test,
+    materialized_is_reserved, lazy_level_live_count, owed_init_stats, owed_residual_stats_for_test, owed_dropped_unpaid_for_test, should_requeue_materialized,
+};
+#[cfg(test)]
+pub(super) use levels::target_min_srv_mip_for_test;
+#[cfg(test)]
+pub(super) use placement::{flush_cooling_tiles_for_test, pool_reused_tile_count_for_test};
+
+pub(super) mod dead_textures;
+mod upload_pins;
+pub(super) use upload_pins::{
+    UploadPinGuard, pin_upload, take_ready_pending_level_unmaps, unmap_put_off_stats,
 };
 
 mod castable_alias;
@@ -206,10 +229,34 @@ pub(super) use levels::{
     HARD_IDLE, TIGHT_VRAM_BUDGET_BYTES, adapter_is_ps5, pages_pool_heap_bytes, TOUCH_SRV, TOUCH_BARRIER, TOUCH_COPY, TOUCH_WRITE,
     clamp_srv_for_trimmed_target, has_any_refused_mip_clamp, level_pages, map_levels, map_levels_checked, MapLevelsOutcome,
     refused_mip_clamp_enabled, should_track_lazy_srv_for_refused_clamp,
-    unmap_levels, note_copy_source_read,
-    note_srv, note_touch, prepare_and_note_srv_for_mip_trim, prepare_and_note_srv_for_mip_trim_status, target_va_bytes, has_lazy_levels,
+    unmap_levels, unmap_levels_for, note_copy_source_read,
+    note_srv, note_touch, prepare_and_note_srv_for_mip_trim, prepare_and_note_srv_for_mip_trim_status, target_va_bytes, has_lazy_levels, check_target_subresource_bound,
+    check_target_diag,
+    TargetDiagState,
+    pin_upload_if_mapped,
     levels_for_upload_with_gen, levels_written, ReboundUploadDelta, take_rebound_upload_since, restore_owed_levels,
 };
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn upload_skipped_while_unmapped_for_test(dev_key: usize, resource: usize) -> bool {
+    let g = lock_pages();
+    g.get(&dev_key)
+        .and_then(Option::as_ref)
+        .and_then(|pages| pages.targets.get(&resource))
+        .is_some_and(|t| t.upload_skipped_while_unmapped)
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn force_unmapped_for_test(dev_key: usize, resource: usize) {
+    let mut g = lock_pages();
+    if let Some(pages) = g.get_mut(&dev_key).and_then(Option::as_mut) {
+        if let Some(t) = pages.targets.get_mut(&resource) {
+            t.mapped = false;
+            t.used.clear();
+            t.used_extra.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) use levels::{
     LEVEL_PAGES_FOR_TEST, has_unmapped_levels, level_mip_trim_state, levels_for_upload, mapped_level_tiles,
@@ -252,9 +299,11 @@ use retirement::*;
 pub use retirement::{reclaim_by_cause_status_line, reclaim_soft_steps_status_line};
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
-    reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, before_execute,
+    reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, reclaim_and_retry_for, reclaim_unless_resting_for, before_execute,
     before_execute_for_upload,
 };
+#[cfg(test)]
+pub(super) use retirement::{mapping_made_for_test, ordered_for_test};
 
 static PLACED_TEXTURES: super::sharded::Sharded<()> = super::sharded::Sharded::new();
 
@@ -889,6 +938,7 @@ pub(super) fn forget_tracked_after_resource_release(
 fn forget_resource_backing(resource: usize) {
     forget_committed_texture(resource);
     if let Some(real_res) = forget_deferred(resource) {
+        super::small_tex::gone(real_res.as_raw() as usize);
         drop(real_res);
         return;
     }
@@ -959,6 +1009,7 @@ pub(super) unsafe fn register_test_page_target_for_unaliased(
             texels: None,
             recycle: None,
             touch_mask: 0,
+            upload_skipped_while_unmapped: false,
         },
     );
     let p = Pages {

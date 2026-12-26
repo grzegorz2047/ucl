@@ -47,8 +47,41 @@ fn a_crash_report_names_the_page_last_placed_at_the_address_and_its_bytes() {
         std::ptr::write_volatile((a + 0x100) as *mut u32, 0x0101_0101);
         assert_eq!(page_log::page_bytes(a + 0x100), "4 of 4096 readable bytes not zero (4 of the 256 around the address)");
         assert_eq!(page_log::page_bytes(a + 0xF00), "4 of 4096 readable bytes not zero (0 of the 256 around the address)");
+        assert_eq!(page_log::gpu_landed_at(a), "no GPU results ever copied into its page");
+        assert_eq!(page_log::page_views_at(a), "the GPU never saw its page itself");
+        page_log::page_view(a, a + 0x7000_0000, page_log::ViewStep::Made);
+        page_log::page_view(a, a, page_log::ViewStep::Leaving);
+        page_log::page_view(a, a + 0x7000_0000, page_log::ViewStep::Made);
+        let told = page_log::page_views_at(a + 0x100);
+        assert!(told.starts_with("the GPU saw its page itself: 2 views, last made ") && told.contains(&format!(" ms ago at {:#x}, last leaving ", a + 0x7000_0000)) && told.ends_with(", last dropped never"), "{told}");
+        assert_eq!(page_log::seen_at(a + 0x100), Some(a + 0x7000_0100));
+        page_log::gpu_landed(a + 0x20, a + 0x20);
+        page_log::gpu_landed(a, a);
+        assert!(matches!(page_log::gpu_landed_in(a + 0x100, 0x10), Some((1, 2, _))), "the page it begins in counts");
+        assert_eq!(page_log::gpu_landed_in(a + PHYS_PAGE, PHYS_PAGE), Some((0, 0, 0)));
+        assert_eq!(page_log::parse_peek("0x1234000:3, 10, zz:2,20:900"), [(0x123_4000, 3), (0x10, 1), (0x20, 64)]);
+        assert!(page_log::gpu_landed_at(a + 0x100).starts_with("GPU results copied into its page 2 times, last "));
+        let words: Vec<String> = page_log::words_around(a + 0x100).split(' ').map(String::from).collect();
+        assert_eq!(words.len(), 32);
+        assert_eq!((words[7].as_str(), words[8].as_str(), words[9].as_str()), ("0", "[1010101]", "0"));
+        assert_eq!(page_log::words_around(a + 0xFF8), "", "past the memory that is there");
+        assert!(page_log::words_around(a).starts_with("[0] 0 "), "nothing before it: from its start");
+        let mut lines = Vec::new();
+        page_log::dump_page(a + 0x800, |at, words| lines.push((at, words)));
+        assert_eq!(lines.len(), 1, "only the line that is not all zeros: {lines:?}");
+        assert_eq!(lines[0].0, a + 0x100);
+        assert!(lines[0].1.starts_with("1010101 0 "));
         mem::VirtualFree(a as *mut c_void, 0, mem::MEM_RELEASE);
     }
+}
+
+#[test]
+fn an_address_with_a_foreign_high_half_is_recognised() {
+    let f = page_log::with_a_known_high_half;
+    assert_eq!(f(0xcc45_de79_0980, &[0x2300_0000_00, 0x11_de75_0000]), Some(0x11_de79_0980));
+    assert_eq!(f(0x11_de79_0980, &[0x11_de75_0000]), None, "a right address");
+    assert_eq!(f(0xcc45_de79_0980, &[0x11_0000_0000]), None, "not near the block");
+    assert_eq!(f(0x1000, &[0x11_0000_0000]), None, "a small number");
 }
 
 /// `UCL_COHERENT_HEAPS=sparse[:min_mb[:max_total_mb]]`: which heaps go to the sparse windows
@@ -275,4 +308,28 @@ fn sparse_pages_are_committed_once_per_run() {
     }
     assert_eq!(*CALLS.lock().unwrap(), vec![(a, 3 * PHYS_PAGE), (a + 5 * PHYS_PAGE, PHYS_PAGE)], "one call per run, none for an empty run");
     assert!(!run.holds(a));
+}
+
+#[test]
+fn late_small_stores_are_kept_by_address() {
+    use super::super::page_log::{SmallWrite, SmallWrites};
+    let w = |value, ms| SmallWrite { asked: 0x9000, value, bytes: 4, count: 0, ms, who: "a test" };
+    let mut s = SmallWrites::default();
+    assert_eq!(s.text(5), "0 addresses, 0 stores left out\n");
+    s.note(0x2004, w(7, 1));
+    s.note(0x1000, w(1, 2));
+    s.note(0x2004, w(0x492d5, 30));
+    assert_eq!(
+        s.text(50),
+        "2 addresses, 0 stores left out\n\
+         0x1000 asked 0x9000 value 0x1 bytes 4 count 1 48 ms ago a test\n\
+         0x2004 asked 0x9000 value 0x492d5 bytes 4 count 2 20 ms ago a test\n"
+    );
+    // full: known addresses go on, others are only counted
+    for k in 0..200_000 {
+        s.note(0x10_0000 + 4 * k, w(0, 60));
+    }
+    s.note(0x1000, w(9, 70));
+    let text = s.text(70);
+    assert!(text.starts_with("200000 addresses, 2 stores left out\n0x1000 asked 0x9000 value 0x9 bytes 4 count 2 0 ms ago"));
 }

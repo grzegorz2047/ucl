@@ -171,6 +171,16 @@ pub(super) struct ListState {
     pub(super) texture_writes: Vec<super::super::title_textures::GpuWrite>,
     /// Ordered state transitions of tracked textures in this physical segment.
     pub(super) texture_transitions: Vec<super::super::title_textures::Transition>,
+    /// Canonical resources touched by this command list (rechecked before submit, cleared on Reset).
+    pub(super) target_uses: Vec<usize>,
+    /// Raw resource pointers currently held in `late_release::LIST_NAMED` by this unsubmitted
+    /// recording, with `late_release::list_use` bitmasks (sorted by raw pointer).
+    /// Cleared right after native submission or on reset/release.
+    pub(super) list_named: Vec<(usize, u8)>,
+    /// When this recording first named a resource (used for Commit B's list-age telemetry).
+    pub(super) list_named_since: Option<Instant>,
+    /// Whether this recording has already been submitted once without an intervening `Reset`.
+    pub(super) submitted_since_reset: bool,
     /// A translated draw/dispatch in this physical segment successfully bound the shared view heap.
     pub(super) uses_shared_view_heap: bool,
     /// Bottom-of-pipe immediates into a window the GPU has a copy of: (address, value, bytes).
@@ -564,14 +574,16 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     super::super::bind::mark_rt_ds_dirty(parent as *mut c_void);
     super::super::bind::mark_uav_dirty(parent as *mut c_void);
     super::barriers_and_copies::mark_pending_direct_console_buf_write_overflow(parent as *mut c_void);
+    super::super::sparse::note_bundle_uses(parent, bundle);
     super::super::bind::invalidate_pc_root_cache_both(parent as *mut c_void);
     real::note_native_pso_bind(parent as *mut c_void);
     let track_descriptors = super::super::vram::srv_tracking_enabled();
-    let (pins, depth_retained, poisoned, bundle_shared_view) = LISTS
+    let (pins, depth_retained, bundle_named, poisoned, bundle_shared_view) = LISTS
         .with_if_present(bundle, |s| {
             (
                 s.native_generations.clone(),
                 s.depth_uav_retained.clone(),
+                s.list_named.clone(),
                 s.poisoned,
                 s.uses_shared_view_heap,
             )
@@ -580,7 +592,8 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
     let need_parent_insert = poisoned
         || (track_descriptors && bundle_shared_view)
         || !pins.is_empty()
-        || !depth_retained.is_empty();
+        || !depth_retained.is_empty()
+        || !bundle_named.is_empty();
     let (redundant_pins, redundant_depth) = if need_parent_insert {
         LISTS.with(parent, |parent_state| {
             parent_state.bindings.fixed_dedup_valid = 0;
@@ -595,6 +608,30 @@ pub(in crate::hle::d3d12x) fn on_execute_bundle(parent: usize, bundle: usize) {
             }
             if track_descriptors && bundle_shared_view {
                 parent_state.uses_shared_view_heap = true;
+            }
+            if !bundle_named.is_empty() {
+                let mut added: Vec<(usize, u8)> = Vec::new();
+                for (raw, uses) in bundle_named {
+                    if raw != 0 {
+                        match parent_state.list_named.binary_search_by_key(&raw, |&(r, _)| r) {
+                            Ok(idx) => {
+                                let cur = parent_state.list_named[idx].1;
+                                if (cur | uses) != cur {
+                                    parent_state.list_named[idx].1 = cur | uses;
+                                    added.push((raw, uses));
+                                }
+                            }
+                            Err(idx) => {
+                                parent_state.list_named.insert(idx, (raw, uses));
+                                added.push((raw, uses));
+                            }
+                        }
+                    }
+                }
+                if !added.is_empty() {
+                    let since = *parent_state.list_named_since.get_or_insert_with(Instant::now);
+                    super::super::late_release::list_named_add_batch(parent, &added, since);
+                }
             }
             let rp = pins
                 .into_iter()
@@ -642,6 +679,25 @@ pub(in crate::hle::d3d12x) fn note_texture_transitions(list: usize, transitions:
 pub(in crate::hle::d3d12x) fn clear_texture_transitions(list: usize) {
     LISTS.with_if_present(list, |state| {
         state.texture_transitions.clear();
+    });
+}
+
+/// Discard tracked-texture writes when a translated physical list is about to be replayed from
+/// the start (matching `clear_texture_transitions`).
+fn requeue_discarded_owed_writes(writes: &mut Vec<super::super::title_textures::GpuWrite>) {
+    if super::super::vram::any_owed_init() {
+        for w in writes.iter() {
+            if super::super::vram::has_owed_init(w.res) {
+                super::super::title_textures::requeue_materialized(w.res);
+            }
+        }
+    }
+    writes.clear();
+}
+
+pub(in crate::hle::d3d12x) fn clear_texture_writes(list: usize) {
+    LISTS.with_if_present(list, |state| {
+        requeue_discarded_owed_writes(&mut state.texture_writes);
     });
 }
 
@@ -776,6 +832,15 @@ pub(super) struct ListStateRegistry {
     pub(super) shards: [Mutex<Option<HashMap<usize, Arc<ListEntry>>>>; LIST_SHARDS],
 }
 
+fn clear_detached_list_named(key: usize, old: &mut ListState) {
+    let old_named = std::mem::take(&mut old.list_named);
+    old.list_named_since = None;
+    if !old_named.is_empty() {
+        let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+        super::super::late_release::list_named_clear(key, &raws);
+    }
+}
+
 impl ListStateRegistry {
     const fn new() -> Self {
         Self { shards: [const { Mutex::new(None) }; LIST_SHARDS] }
@@ -878,12 +943,24 @@ impl ListStateRegistry {
         };
         LIST_CACHE.with(|cache| cache.borrow_mut().insert(key, &new_entry));
         old.map(|entry| {
-            let mut g = entry.state.lock().unwrap();
-            std::mem::take(&mut *g)
+            let mut state = {
+                let mut g = entry.state.lock().unwrap();
+                std::mem::take(&mut *g)
+            };
+            clear_detached_list_named(key, &mut state);
+            state
         })
     }
 
     pub(super) fn remove(&self, key: usize) -> Option<ListState> {
+        let mut state = self.remove_raw(key)?;
+        clear_detached_list_named(key, &mut state);
+        Some(state)
+    }
+
+    /// Remove `key` WITHOUT clearing `late_release::LIST_NAMED` — used exclusively by
+    /// `move_list_state(from, to)` which re-keys those entries directly to `to`.
+    pub(super) fn remove_raw(&self, key: usize) -> Option<ListState> {
         let removed = {
             let mut shard = self.shards[list_shard_index(key)].lock().unwrap();
             let removed = shard.as_mut().and_then(|m| m.remove(&key));
@@ -1042,6 +1119,7 @@ pub(in crate::hle::d3d12x) unsafe fn on_create_with_backing(list: *mut c_void, a
 /// Clean up all tracked state when a command list is released for good.
 pub(in crate::hle::d3d12x) fn on_release(list: usize) {
     trace_list(list, ListEvent::Released);
+    super::super::sparse::forget_buffer_uses(list);
     clear_pending_direct_console_buf_write(list as *mut c_void);
     super::super::alloc_pool::forget_list(list);
     release_copy_scratch(list);
@@ -1070,12 +1148,13 @@ pub(in crate::hle::d3d12x) fn on_release(list: usize) {
 /// Clear per-recording sync/write tracking on a split segment moved into `title_list`'s spare pool.
 pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
     trace_list(list, ListEvent::Reset);
+    super::super::sparse::forget_buffer_uses(list);
     clear_pending_direct_console_buf_write(list as *mut c_void);
     super::super::real::dispatch_chain::list_reset(list);
     super::super::lut3d::list_reset(list);
     super::super::bind::invalidate_caches_if_present(list as *mut c_void);
     let cur_epoch = real::native_pso_bind_epoch(list as *mut c_void);
-    let Some((old_generations, old_depth_retained, old_castable)) = LISTS.with_if_present(list, |s| {
+    let Some((old_generations, old_depth_retained, old_castable, old_named)) = LISTS.with_if_present(list, |s| {
         s.bound_pso = 0;
         s.depth_bias = None;
         s.native_bias = DepthBias::ZERO;
@@ -1086,10 +1165,15 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.segment_write_producers.clear();
         s.clear_sparse_writes();
         s.clear_sparse_reads();
+        super::super::unbound_write_check::forget_list(list);
         s.clear_write64_signals();
         s.clear_waits();
-        s.texture_writes.clear();
+        requeue_discarded_owed_writes(&mut s.texture_writes);
         s.texture_transitions.clear();
+        s.target_uses.clear();
+        let old_named = std::mem::take(&mut s.list_named);
+        s.list_named_since = None;
+        s.submitted_since_reset = false;
         s.uses_shared_view_heap = false;
         s.cpu_writes.clear();
         s.depth_bounds = None;
@@ -1102,10 +1186,14 @@ pub(in crate::hle::d3d12x) fn clear_segment_state(list: usize) {
         s.castable_state.clear();
         s.castable_pending_splits.clear();
         let old_castable = std::mem::take(&mut s.castable_transitions);
-        (s.take_native_generations(), s.take_depth_uav_retained(), old_castable)
+        (s.take_native_generations(), s.take_depth_uav_retained(), old_castable, old_named)
     }) else {
         return;
     };
+    if !old_named.is_empty() {
+        let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+        super::super::late_release::list_named_clear(list, &raws);
+    }
     drop(old_generations);
     drop(old_depth_retained);
     drop(old_castable);
@@ -1129,8 +1217,17 @@ pub(super) fn note_write(list: usize, producer: WriteProducer, va: u64, size: u6
     LISTS.with(list, |s| s.note_write(producer, va, size));
 }
 
-pub(super) fn note_texture_write(list: usize, res: usize, subresource: u32) {
-    let Some(write) = super::super::title_textures::capture_gpu_write(res, subresource) else { return };
+pub(in crate::hle::d3d12x) fn note_texture_write(list: usize, res: usize, subresource: u32) {
+    note_texture_write_with_whole(list, res, subresource, false);
+}
+
+pub(in crate::hle::d3d12x) fn note_texture_write_with_whole(
+    list: usize,
+    res: usize,
+    subresource: u32,
+    overwrites_whole: bool,
+) {
+    let Some(write) = super::super::title_textures::capture_gpu_write_with_whole(res, subresource, overwrites_whole) else { return };
     LISTS.with(list, |s| s.texture_writes.push(write));
 }
 
@@ -1140,7 +1237,7 @@ pub(super) fn note_texture_write(list: usize, res: usize, subresource: u32) {
 /// (what the GPU writes there is its tiles', and the title reads it at the CPU view): the bytes
 /// come back to the CPU's view after the submit, like the lists' own memory writes.
 pub(super) fn note_copy_into(list: usize, dst: usize, offset: u64, n: u64) {
-    if super::super::memory_report::enabled() {
+    if crate::hle::kernelx::window_use::on() {
         if let Some((p, bytes)) = real::console_buffer(dst) {
             let offset = offset.min(bytes as u64);
             crate::hle::kernelx::window_use::written(p + offset as usize, n.min(bytes as u64 - offset) as usize);
@@ -1175,13 +1272,249 @@ pub(in crate::hle::d3d12x) fn record_sparse_read(list: *mut c_void, at: usize, l
 /// `this` must be a valid adopted `ID3D12GraphicsCommandList` pointer.
 pub unsafe extern "system" fn reset_x(this: *mut c_void, alloc: usize, pso: usize) -> i32 {
     if let Some(w) = super::super::title_list::wrapper_of(this) {
-        return super::super::title_list::reset(w, alloc, pso);
+        let hr = super::super::title_list::reset(w, alloc, pso);
+        if hr >= 0 {
+            super::super::sparse::forget_buffer_uses(this as usize);
+        }
+        return hr;
     }
     let hr = reset_pc(this, alloc, pso);
     if hr >= 0 {
         super::super::capture::list_begin(this as usize, pso);
     }
     hr
+}
+
+/// Record that unsubmitted command list `list` names `raw` with use-reason bitmask `uses`
+/// (`late_release::list_use::*`).
+pub(in crate::hle::d3d12x) fn note_list_named_use(list: usize, raw: usize, uses: u8) {
+    if list == 0 || raw == 0 {
+        return;
+    }
+    LISTS.with_if_present(list, |s| {
+        let changed = match s.list_named.binary_search_by_key(&raw, |&(r, _)| r) {
+            Ok(idx) => {
+                let cur = s.list_named[idx].1;
+                if (cur | uses) != cur {
+                    s.list_named[idx].1 = cur | uses;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(idx) => {
+                s.list_named.insert(idx, (raw, uses));
+                true
+            }
+        };
+        if changed {
+            let since = *s.list_named_since.get_or_insert_with(Instant::now);
+            super::super::late_release::list_named_add(list, raw, since, uses);
+        }
+    });
+}
+
+/// Record multiple raw resource pointers named by `list` with `uses` under one lock pair.
+pub(in crate::hle::d3d12x) fn note_list_named_many_use(list: usize, raws: &[usize], uses: u8) {
+    if list == 0 || raws.is_empty() {
+        return;
+    }
+    LISTS.with_if_present(list, |s| {
+        let mut added = [(0usize, 0u8); 16];
+        let mut n = 0usize;
+        let mut overflow = Vec::new();
+        for &raw in raws {
+            if raw == 0 {
+                continue;
+            }
+            let changed = match s.list_named.binary_search_by_key(&raw, |&(r, _)| r) {
+                Ok(idx) => {
+                    let cur = s.list_named[idx].1;
+                    if (cur | uses) != cur {
+                        s.list_named[idx].1 = cur | uses;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Err(idx) => {
+                    s.list_named.insert(idx, (raw, uses));
+                    true
+                }
+            };
+            if changed {
+                if n < added.len() {
+                    added[n] = (raw, uses);
+                    n += 1;
+                } else {
+                    overflow.push((raw, uses));
+                }
+            }
+        }
+        if n > 0 {
+            let since = *s.list_named_since.get_or_insert_with(Instant::now);
+            if overflow.is_empty() {
+                super::super::late_release::list_named_add_batch(list, &added[..n], since);
+            } else {
+                overflow.extend_from_slice(&added[..n]);
+                super::super::late_release::list_named_add_batch(list, &overflow, since);
+            }
+        }
+    });
+}
+
+/// Clear all resources held in `late_release::LIST_NAMED` by `list`.
+pub(in crate::hle::d3d12x) fn clear_list_named_resources(list: usize) {
+    if list == 0 {
+        return;
+    }
+    let Some(old_named) = LISTS.with_if_present(list, |s| {
+        s.list_named_since = None;
+        std::mem::take(&mut s.list_named)
+    }) else {
+        return;
+    };
+    if !old_named.is_empty() {
+        let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+        super::super::late_release::list_named_clear(list, &raws);
+    }
+}
+
+/// Called strictly AFTER native `ExecuteCommandLists` returns (or enqueues FIFO into `deferred_queue`).
+/// Clears active list-use holds and counts any list submitted again without an intervening `Reset`.
+pub(in crate::hle::d3d12x) fn on_lists_submitted(lists: &[*mut c_void]) {
+    for &list in lists {
+        let key = list as usize;
+        if key == 0 {
+            continue;
+        }
+        let Some((old_named, resub, list_ty, target_uses_len, has_rt)) = LISTS.with_if_present(key, |s| {
+            let resub = s.submitted_since_reset;
+            let list_ty = s.list_type.map_or(-1, |t| t.0);
+            let target_uses_len = s.target_uses.len();
+            let has_rt = s.bindings.render_targets.is_some();
+            s.submitted_since_reset = true;
+            s.list_named_since = None;
+            (std::mem::take(&mut s.list_named), resub, list_ty, target_uses_len, has_rt)
+        }) else {
+            continue;
+        };
+        if resub {
+            super::super::late_release::note_list_resubmit_without_reset();
+            static RESUB_LOG: AtomicU64 = AtomicU64::new(0);
+            let n = RESUB_LOG.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 8 {
+                crate::xlog_info!(
+                    "D3D12.X: late-release resubmit-without-reset (#{n}/8): type={list_ty}, named={}, target_uses={target_uses_len}, has_rt={has_rt}",
+                    old_named.len(),
+                );
+            }
+        }
+        if !old_named.is_empty() {
+            super::super::late_release::note_list_named_at_submit();
+            let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+            super::super::late_release::list_named_clear(key, &raws);
+        }
+    }
+}
+
+/// Record one canonical resource touched by `list` (kept sorted & deduped; cleared on list Reset).
+pub(in crate::hle::d3d12x) fn record_target_use(list: usize, res: usize) {
+    record_target_use_with_kind(list, res, 0);
+}
+
+/// Record one canonical resource touched by `list` with optional `late_release::list_use` bits.
+pub(in crate::hle::d3d12x) fn record_target_use_with_kind(list: usize, res: usize, uses: u8) {
+    if list == 0 || res == 0 {
+        return;
+    }
+    LISTS.with_if_present(list, |s| {
+        if let Err(idx) = s.target_uses.binary_search(&res) {
+            s.target_uses.insert(idx, res);
+        }
+        let changed = match s.list_named.binary_search_by_key(&res, |&(r, _)| r) {
+            Ok(idx) => {
+                let cur = s.list_named[idx].1;
+                if (cur | uses) != cur {
+                    s.list_named[idx].1 = cur | uses;
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(idx) => {
+                s.list_named.insert(idx, (res, uses));
+                true
+            }
+        };
+        if changed {
+            let since = *s.list_named_since.get_or_insert_with(Instant::now);
+            super::super::late_release::list_named_add(list, res, since, uses);
+        }
+    });
+}
+
+/// Record multiple canonical resources touched by `list` under one lock acquisition (sorted & deduped).
+pub(in crate::hle::d3d12x) fn record_target_uses(list: usize, resources: &[usize]) {
+    record_target_uses_with_kind(list, resources, 0);
+}
+
+/// Record multiple canonical resources touched by `list` with optional `late_release::list_use` bits.
+pub(in crate::hle::d3d12x) fn record_target_uses_with_kind(list: usize, resources: &[usize], uses: u8) {
+    if list == 0 || resources.is_empty() {
+        return;
+    }
+    LISTS.with_if_present(list, |s| {
+        let mut added = Vec::new();
+        for &res in resources {
+            if res != 0 {
+                if let Err(idx) = s.target_uses.binary_search(&res) {
+                    s.target_uses.insert(idx, res);
+                }
+                let changed = match s.list_named.binary_search_by_key(&res, |&(r, _)| r) {
+                    Ok(idx) => {
+                        let cur = s.list_named[idx].1;
+                        if (cur | uses) != cur {
+                            s.list_named[idx].1 = cur | uses;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Err(idx) => {
+                        s.list_named.insert(idx, (res, uses));
+                        true
+                    }
+                };
+                if changed {
+                    added.push((res, uses));
+                }
+            }
+        }
+        if !added.is_empty() {
+            let since = *s.list_named_since.get_or_insert_with(Instant::now);
+            super::super::late_release::list_named_add_batch(list, &added, since);
+        }
+    });
+}
+
+/// Append `list`'s recorded target keys into `out` without clearing them (lists may re-execute).
+pub(in crate::hle::d3d12x) fn collect_target_uses_into(list: usize, out: &mut Vec<usize>) {
+    if list == 0 {
+        return;
+    }
+    LISTS.with_if_present(list, |s| {
+        if !s.target_uses.is_empty() {
+            out.extend_from_slice(&s.target_uses);
+        }
+    });
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn clear_target_uses_for_test(list: usize) {
+    LISTS.with_if_present(list, |s| {
+        s.target_uses.clear();
+    });
 }
 
 /// Reset of the PC list `this` (allocator, initial pipeline): updates allocator/pipeline and
@@ -1223,11 +1556,12 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
     }
     trace_list(this as usize, ListEvent::Reset);
     clear_pending_direct_console_buf_write(this);
+    super::super::sparse::forget_buffer_uses(this as usize);
 
     reset_copy_scratch(this);
     reset_own_alloc(this);
     let cur_epoch = real::native_pso_bind_epoch(this);
-    let (is_bundle, old_generations, old_depth_retained, old_castable) = LISTS.with(this as usize, |s| {
+    let (is_bundle, old_generations, old_depth_retained, old_castable, old_named) = LISTS.with(this as usize, |s| {
         s.allocator = alloc;
         s.bound_pso = pso;
         s.poisoned = false;
@@ -1242,10 +1576,15 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         s.segment_write_producers.clear();
         s.clear_sparse_writes();
         s.clear_sparse_reads();
+        super::super::unbound_write_check::forget_list(this as usize);
         s.clear_write64_signals();
         s.clear_waits();
-        s.texture_writes.clear();
+        requeue_discarded_owed_writes(&mut s.texture_writes);
         s.texture_transitions.clear();
+        s.target_uses.clear();
+        let old_named = std::mem::take(&mut s.list_named);
+        s.list_named_since = None;
+        s.submitted_since_reset = false;
         s.uses_shared_view_heap = false;
         s.cpu_writes.clear();
         let old_generations = s.take_native_generations();
@@ -1258,8 +1597,12 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         s.castable_state.clear();
         s.castable_pending_splits.clear();
         let old_castable = std::mem::take(&mut s.castable_transitions);
-        (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations, old_depth_retained, old_castable)
+        (s.list_type == Some(D3D12_COMMAND_LIST_TYPE_BUNDLE), old_generations, old_depth_retained, old_castable, old_named)
     });
+    if !old_named.is_empty() {
+        let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+        super::super::late_release::list_named_clear(this as usize, &raws);
+    }
     drop(old_generations);
     drop(old_depth_retained);
     drop(old_castable);
@@ -1284,4 +1627,45 @@ pub(super) unsafe fn reset_pc_inner(this: *mut c_void, alloc: usize, pso: usize)
         }
     }
     hr
+}
+
+/// Strictly non-blocking check counting how many live recorded command lists still reference
+/// `title_key` or `real_raw` in `texture_writes` or `texture_transitions`.
+/// Returns `(matched_lists, skipped_contended_shards_or_lists)`.
+pub(in crate::hle::d3d12x) fn try_count_recorded_lists_referencing(
+    title_key: usize,
+    real_raw: usize,
+) -> (usize, usize) {
+    if title_key == 0 && real_raw == 0 {
+        return (0, 0);
+    }
+    let matches_key = |res: usize| res != 0 && (res == title_key || res == real_raw);
+    let mut matched = 0usize;
+    let mut skipped = 0usize;
+    for shard in &LISTS.shards {
+        let Ok(g) = shard.try_lock() else {
+            skipped += 1;
+            continue;
+        };
+        let entries: Vec<Arc<ListEntry>> = match g.as_ref() {
+            Some(m) if !m.is_empty() => m.values().cloned().collect(),
+            _ => continue,
+        };
+        drop(g);
+        for entry in entries {
+            let Ok(state) = entry.state.try_lock() else {
+                skipped += 1;
+                continue;
+            };
+            if !entry.live.load(Ordering::Acquire) {
+                continue;
+            }
+            if state.texture_writes.iter().any(|w| matches_key(w.res))
+                || state.texture_transitions.iter().any(|t| matches_key(t.res))
+            {
+                matched += 1;
+            }
+        }
+    }
+    (matched, skipped)
 }

@@ -81,7 +81,7 @@ pub(super) fn split_reset_write_watch_for(env: Option<&str>, under_wine: bool) -
 /// stalls. Querying with flags `0` and calling `ResetWriteWatch` only on contiguous runs of
 /// reported dirty pages avoids touching clean pages while keeping tracking lossless because UCL
 /// copies/uploads reported pages strictly after `ResetWriteWatch` re-arms them.
-fn split_reset_write_watch() -> bool {
+pub(super) fn split_reset_write_watch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         split_reset_write_watch_for(
@@ -239,6 +239,9 @@ pub(super) unsafe fn take_written_with_options(
         dirty.extend(buf[..n].iter().map(|&p| p as usize));
         if n > 0 && crate::ram_telemetry::idle_dup::is_active() {
             crate::ram_telemetry::idle_dup::note_cpu_write_pages(&dirty[before_len..]);
+        }
+        if n > 0 && crate::hle::kernelx::window_use::told_of_stores() {
+            crate::hle::kernelx::window_use::cpu_pages(&dirty[before_len..]);
         }
         if n == 0 || n < capacity {
             break;

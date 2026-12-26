@@ -37,6 +37,7 @@ fn committed_sampled_bytes_follow_device_shadowing_and_release() {
         written_call: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut table = Table::new();
     table.insert(1, entry(7, 0x10_0000, 3 * M, false));

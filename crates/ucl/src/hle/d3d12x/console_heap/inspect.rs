@@ -2,6 +2,15 @@
 
 use super::*;
 
+/// Monotonic counter bumped on every `console_heap::inspect::write` so cached table scans
+/// invalidate cheaply when any descriptor slot is rewritten through UCL.
+static VIEW_WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+pub(in crate::hle::d3d12x) fn view_write_gen() -> u64 {
+    VIEW_WRITE_GEN.load(Ordering::Acquire)
+}
+
 /// view slot address → the resource its view names (`UCL_TRACE_FRAME`, `UCL_DUMP_TARGETS`)
 static RES: Mutex<Option<std::collections::HashMap<usize, usize>>> = Mutex::new(None);
 
@@ -17,6 +26,39 @@ fn copy_resource_if_observed(dst: &Slot, read: impl FnOnce() -> usize) {
     if observed_resource_slot(dst) {
         note_resource(dst, read());
     }
+}
+
+/// For a crash report: where the view heaps lie and whether the GPU's results were ever copied
+/// into them (titles keep lists of free slots in the slots themselves). With
+/// `UCL_CRASH_HEAPS=1` the largest one's slots also go to `file`, the first eight bytes of each.
+pub fn crash_report(file: &std::path::Path) {
+    let Ok(heaps) = HEAPS.try_read() else {
+        crate::xlog_error!("console descriptor heaps: busy");
+        return;
+    };
+    let views = || heaps.iter().filter(|h| !h.sampler);
+    for h in views() {
+        let len = h.n as usize * SLOT as usize;
+        let landed = crate::hle::kernelx::page_log::gpu_landed_in(h.shadow, len);
+        if h.n >= 0x1_0000 || landed.is_some_and(|l| l.0 != 0) {
+            crate::xlog_error!("console view heap {:#x}: {} slots at {:#x}; GPU results copied into it (pages, copies, ms since the last): {landed:?}", h.obj, h.n, h.shadow);
+        }
+    }
+    if !std::env::var("UCL_CRASH_HEAPS").is_ok_and(|v| v.trim() == "1") {
+        return;
+    }
+    let Some(h) = views().max_by_key(|h| h.n) else { return };
+    let mut out = Vec::with_capacity(h.n as usize * 8);
+    let mut page = [0u8; 0x1000];
+    for at in (h.shadow..h.shadow + h.n as usize * SLOT as usize).step_by(page.len()) {
+        if !unsafe { crate::hle::dstorage::read_own(at, page.as_mut_ptr(), page.len()) } {
+            page.fill(0xFF);
+        }
+        for slot in page.chunks_exact(SLOT as usize) {
+            out.extend_from_slice(&slot[..8]);
+        }
+    }
+    crate::xlog_error!("console view heap {:#x}: its slots' first words written to a file: {:?}", h.obj, std::fs::write(file, out).map_err(|e| e.kind()));
 }
 
 /// The view in slot `s` names `res` (0: none).
@@ -56,6 +98,9 @@ fn tag_image(s: &Slot, words: &mut [u32; 8]) {
 fn write_words(s: &Slot, words: &[u32]) {
     let n = words.len().min(if s.sampler { 4 } else { 8 });
     unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), s.at as *mut u32, n) };
+    if !s.sampler {
+        VIEW_WRITE_GEN.fetch_add(1, Ordering::Release);
+    }
     // Shader-visible console descriptor heaps live in sparse window 0 (write-watched).
     // Keep the written slot's hot block seeded so `UCL_WATCH_HOT=1` uploads newly written
     // T#/V#/S# descriptors on the very next submit even after a heap block cooled off.

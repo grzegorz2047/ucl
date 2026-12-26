@@ -892,13 +892,14 @@ fn base_pso_retains_shader_bytecode_after_title_buffer_changes() {
     let base2 = BASES.get(pso_key2).expect("second base PSO recorded");
     assert!(Arc::ptr_eq(base.shader_blobs[0].as_ref().unwrap(), base2.shader_blobs[0].as_ref().unwrap()));
     assert!(Arc::ptr_eq(base.shader_blobs[1].as_ref().unwrap(), base2.shader_blobs[1].as_ref().unwrap()));
-    let derived = base.desc_with_owned_shaders();
+    let (derived, shaders) = base.desc_with_owned_shaders().unwrap();
     let (vp, vn) = (rd64(&derived.0, STAGES[0]) as *const u8, rd64(&derived.0, STAGES[0] + 8) as usize);
     let (pp, pn) = (rd64(&derived.0, STAGES[1]) as *const u8, rd64(&derived.0, STAGES[1] + 8) as usize);
     assert_eq!(unsafe { std::slice::from_raw_parts(vp, vn) }, orig_vs.as_slice());
     assert_eq!(unsafe { std::slice::from_raw_parts(pp, pn) }, orig_ps.as_slice());
     assert_eq!(rd64(&derived.0, STAGES[2]), 0);
     let weak_vs = Arc::downgrade(base.shader_blobs[0].as_ref().unwrap());
+    drop(shaders);
     drop(base);
     drop(base2);
     forget_base(pso_key);
@@ -1076,7 +1077,7 @@ fn shared_shader_blob_base_owns_bytes_after_title_and_worker_release() {
     drop(guest);
     drop(worker);
     assert!(weak.upgrade().is_some());
-    let derived = base.desc_with_owned_shaders();
+    let (derived, shaders) = base.desc_with_owned_shaders().unwrap();
     for o in [STAGES[0], STAGES[1]] {
         let p = rd64(&derived.0, o) as *const u8;
         let n = rd64(&derived.0, o + 8) as usize;
@@ -1084,6 +1085,29 @@ fn shared_shader_blob_base_owns_bytes_after_title_and_worker_release() {
         assert_eq!(n, worker_input.len());
         assert_eq!(unsafe { std::slice::from_raw_parts(p, n) }, worker_input.as_slice());
     }
+    drop(shaders);
     drop(base);
     assert!(weak.upgrade().is_none());
+}
+
+#[test]
+fn a_base_gives_its_shaders_back_from_the_heap_or_the_shelf() {
+    // (`UCL_SHADER_SHELF=1` in the environment tests the shelf)
+    let mut code = b"DXBC/base-on-the-shelf/".repeat(400);
+    let expected = code.clone();
+    let mut raw = GfxDesc([0u8; GFX_DESC]);
+    raw.0[STAGES[1]..STAGES[1] + 8].copy_from_slice(&(code.as_ptr() as u64).to_le_bytes());
+    raw.0[STAGES[1] + 8..STAGES[1] + 16].copy_from_slice(&(code.len() as u64).to_le_bytes());
+    let mut tag = 0u8;
+    let handle = std::ptr::addr_of_mut!(tag).cast::<c_void>();
+    unsafe { note_base(handle, raw.0.as_ptr().cast(), false) };
+    code.fill(0);
+    let base = BASES.get(handle as usize).expect("tracked base");
+    forget_base(handle as usize);
+    let on = std::env::var("UCL_SHADER_SHELF").is_ok_and(|v| v == "1");
+    assert_eq!((base.shelved[1].is_some(), base.shader_blobs[1].is_some()), (on, !on));
+    let (derived, _shaders) = base.desc_with_owned_shaders().unwrap();
+    let (p, n) = (rd64(&derived.0, STAGES[1]) as *const u8, rd64(&derived.0, STAGES[1] + 8) as usize);
+    assert_eq!(unsafe { std::slice::from_raw_parts(p, n) }, expected.as_slice());
+    assert_eq!((rd64(&derived.0, STAGES[0]), rd64(&derived.0, STAGES[0] + 8)), (0, 0));
 }

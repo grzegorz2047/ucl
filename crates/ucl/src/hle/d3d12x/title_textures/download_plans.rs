@@ -231,6 +231,9 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_texture_download(
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(format as i32), Width: sub.footprint.width, Height: sub.footprint.height, Depth: sub.footprint.depth, RowPitch: sub.footprint.row_pitch as u32 },
         } } };
         let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(source), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub.subresource } };
+        if super::super::vram::check_deferred_placeholder_enabled() {
+            super::super::vram::check_pc_resource_not_placeholder("download_plans", queue_type.0, "src", source.as_raw() as usize);
+        }
         graphics.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
         if sub.state != D3D12_RESOURCE_STATE_COPY_SOURCE {
             graphics.ResourceBarrier(&[barrier(sub.subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, sub.state)]);

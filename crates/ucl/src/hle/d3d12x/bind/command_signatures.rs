@@ -60,6 +60,16 @@ impl IndirectSignatureInfo {
     pub(in crate::hle::d3d12x) fn raw_records(self) -> bool { self.flags & Self::RAW_RECORDS != 0 }
     pub(in crate::hle::d3d12x) fn arg_types(self) -> u16 { self.arg_types }
     pub(in crate::hle::d3d12x) fn address_args(self) -> bool { self.arg_types & Self::ADDRESS_MASK != 0 }
+    /// Whether the records are known to hold no GPU address: draws, dispatches (also of meshes) and
+    /// root constants only. Not a signature never noted, nor a type nobody knows (bit 15).
+    pub(super) fn free_of_addresses(self) -> bool {
+        const PLAIN: u16 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 10);
+        self.arg_types != 0 && self.arg_types & !PLAIN == 0 && !self.raw_records()
+    }
+    /// Whether an ExecuteIndirect may go to the GPU. With view windows mapped in `parts` it reads
+    /// addresses in the records where nobody can look whether the memory is mapped. `internal`:
+    /// the commands and the signature are UCL's own.
+    pub(super) fn allowed(self, parts: bool, internal: bool) -> bool { !parts || internal || self.free_of_addresses() }
     pub(super) fn record_stride(self) -> u32 { self.record_stride }
     pub(super) fn dispatch_only(self) -> Option<u32> { (self.flags & Self::DISPATCH_ONLY != 0).then_some(self.record_stride) }
 }

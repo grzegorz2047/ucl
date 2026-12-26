@@ -631,6 +631,10 @@ struct State {
     /// others do not try to make a heap again (each tried, and logged it), and the refused ones
     /// wait
     no_memory: Option<std::time::Instant>,
+    /// pool tiles kept for what the GPU writes single values into (`imm_tile`), with parts only
+    imm_reserve: Vec<(u32, u32)>,
+    /// The tiles that the submit under way has the GPU write single values into (`owed_uses`).
+    imm_due: Vec<usize>,
     /// tiles listed with no video memory (`LAZY`) whose CPU bytes found none at an upload
     /// (`upload_dirty`): all that is committed there goes up at a submit once there is some
     starved: Vec<usize>,
@@ -642,6 +646,8 @@ struct State {
     retry_pages: Vec<usize>,
     /// Wine/fake page-view lifecycle state (`None` when page views are off).
     page_views: Option<PageViews>,
+    /// View windows mapped in parts (`UCL_VIEW_PARTS`; None: every window is mapped as a whole).
+    parts: Option<Arc<super::view_parts::ViewParts>>,
     /// Test-only record of `(gpu_va, is_unmap)` mappings queued by `map_tiles` / `unmap_tiles`
     /// since the last `signal()`, forwarded to `ViewMaker::mapping_queued`.
     #[cfg(test)]
@@ -999,12 +1005,15 @@ unsafe fn new_state(dev: &ID3D12Device, windows: Vec<(usize, ID3D12Resource)>) -
         },
         refused: FxHashSet::default(),
         no_memory: None,
+        imm_reserve: Vec::new(),
+        imm_due: Vec::new(),
         starved: Vec::new(),
         counts: MirrorCounts::default(),
         diag: ViewDiag { keep: view_switches().keep, stats: view_switches().stats, ..Default::default() },
         poison: None,
         retry_pages: Vec::new(),
         page_views: None,
+        parts: super::view_parts::global().cloned(),
         #[cfg(test)]
         sent_tiles: std::cell::RefCell::new(Vec::new()),
         ring_remaps: Default::default(),
@@ -1051,6 +1060,15 @@ static WINDOW_CREATE: Mutex<()> = Mutex::new(());
 /// Bitmask of window indices (`0..MAX_HEAP_WINDOWS`) whose on-demand `CreateReservedResource`
 /// failed on the current device, cleared by `init`.
 static WINDOW_FAILED: AtomicU32 = AtomicU32::new(0);
+/// `create_window_resource`: the kernel had no memory for the window's first part. It may have
+/// some later, so this alone does not close the window for good (`HRESULT_FROM_WIN32(ERROR_RETRY)`).
+const NO_MEMORY_NOW: windows::core::HRESULT = windows::core::HRESULT(0x8007_04D5_u32 as i32);
+
+/// Whether `UCL_VIEW_KEEP` or `UCL_VIEW_POISON` is set (`view_parts::global`).
+pub(super) fn view_keep_or_poison() -> bool {
+    let sw = view_switches();
+    sw.keep || sw.poison.is_some()
+}
 
 fn parse_lazy_windows(env: Option<&str>, under_wine: bool) -> bool {
     match env.map(str::trim) {
@@ -1098,6 +1116,18 @@ fn managed_window_mask_for_range(u: &crate::gpu::uma::Uma, a: usize, n: usize) -
 }
 
 unsafe fn create_window_resource(dev: &ID3D12Device, u: &crate::gpu::uma::Uma, k: usize) -> windows::core::Result<ID3D12Resource> {
+    let guarded = crate::gpu::recomp::pso::mem_windows() & crate::gpu::recomp::PART_GUARD != 0;
+    create_window_resource_in(dev, u, k, super::view_parts::global().map(|p| &**p), guarded)
+}
+
+/// `create_window_resource` with a view window mapped in parts by `parts`.
+unsafe fn create_window_resource_in(
+    dev: &ID3D12Device,
+    u: &crate::gpu::uma::Uma,
+    k: usize,
+    parts: Option<&super::view_parts::ViewParts>,
+    guarded: bool,
+) -> windows::core::Result<ID3D12Resource> {
     let size = u.buffer_size(k);
     let mut r: Option<ID3D12Resource> = None;
     // Create the internal window buffer inside `own_work` so an already-adopted device's
@@ -1109,6 +1139,18 @@ unsafe fn create_window_resource(dev: &ID3D12Device, u: &crate::gpu::uma::Uma, k
     let r = r.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_OUTOFMEMORY))?;
     // (a name for what a device removal reports about an address, `real::log_device_removed`)
     let _ = r.SetName(&windows::core::HSTRING::from(format!("ucl memory window {k}{}", if u.is_view_window(k) { " (GPU views)" } else { "" })));
+    if let Some(parts) = parts.filter(|_| u.is_view_window(k)) {
+        // (nobody else has seen the buffer yet, and `r` keeps it alive meanwhile)
+        if parts.take(k, u.window(k).0, size, &r, guarded) == super::view_parts::Taken::Unusable {
+            return Err(windows::Win32::Foundation::E_FAIL.into());
+        }
+        // (its first part before anyone sees it: a guarded access anywhere in the window may read
+        // there)
+        if let Err(lasting) = parts.open_first(k, u.window(k).0) {
+            parts.give_back(k, &r);
+            return Err(if lasting { windows::Win32::Foundation::E_FAIL } else { NO_MEMORY_NOW }.into());
+        }
+    }
     Ok(r)
 }
 
@@ -1248,7 +1290,9 @@ pub(super) unsafe fn ensure_window(k: usize) -> bool {
     let r = match create_window_resource(&dev, u, k) {
         Ok(r) => r,
         Err(e) => {
-            WINDOW_FAILED.fetch_or(bit, Ordering::AcqRel);
+            if e.code() != NO_MEMORY_NOW {
+                WINDOW_FAILED.fetch_or(bit, Ordering::AcqRel);
+            }
             crate::xlog_warn!("sparse window {k} (on demand): CreateReservedResource: {e}");
             return false;
         }
@@ -1259,6 +1303,7 @@ pub(super) unsafe fn ensure_window(k: usize) -> bool {
         match g.as_mut() {
             Some(s) if s.dev.as_raw() == dev.as_raw() => {
                 if s.window_index(base).is_some() {
+                    give_window_back(k, &r);
                     return true;
                 }
                 if s.poison.is_some() {
@@ -1274,6 +1319,7 @@ pub(super) unsafe fn ensure_window(k: usize) -> bool {
         }
     };
     if !installed {
+        give_window_back(k, &r);
         return false;
     }
     let gpu_va = r.GetGPUVirtualAddress();
@@ -1315,6 +1361,53 @@ unsafe fn ensure_windows_in_range(a: usize, n: usize) {
     }
 }
 
+/// This thread's submits find no free tile until then.
+#[cfg(test)]
+pub(super) fn no_tiles_until(t: std::time::Instant) {
+    tests::NO_TILES_UNTIL.with(|c| c.set(Some(t)));
+}
+
+#[cfg(test)]
+pub(super) fn device_for_view_parts_test() -> ID3D12Device {
+    unsafe { tests::test_device() }
+}
+
+/// The GPU is to use `[a, a + n)`: when that lies in view windows mapped in parts (`view_parts`),
+/// their buffers are made and those parts mapped now. False: some could not be. Must not be
+/// called while holding `STATE`.
+pub(super) fn open_view_range(a: usize, n: usize) -> bool {
+    let Some(parts) = super::view_parts::global() else { return true };
+    let Some(u) = crate::gpu::uma::get() else { return false };
+    unsafe { ensure_windows_in_range(a, n) };
+    // (a window whose buffer could not be made is not known to `parts`)
+    let there = |at: usize| {
+        u.window_of(at).map(|k| {
+            let (base, bytes) = u.window(k);
+            (base, bytes, if super::real::uma_window_va(k).is_some() { u.buffer_size(k) } else { 0 })
+        })
+    };
+    let ready = parts.ensure(a, n);
+    super::view_parts::covered(a, n, there) && ready
+}
+
+/// `open_view_range` for one address the GPU gets with a length it goes by itself (a constant
+/// buffer of the title's own PC shader): `[a, a + n)` has to lie in one window's buffer too, as
+/// the next window's is somewhere else. Always true without `UCL_VIEW_PARTS`.
+pub(super) fn open_view_buffer(a: usize, n: usize) -> bool {
+    if super::view_parts::global().is_none() {
+        return true;
+    }
+    let Some(u) = crate::gpu::uma::get() else { return false };
+    super::view_parts::in_one_buffer(a, n, |at| u.window_of(at).map(|k| (u.window(k).0, u.buffer_size(k)))) && open_view_range(a, n)
+}
+
+/// The buffer of view window `k` that `create_window_resource` made is not used after all.
+fn give_window_back(k: usize, r: &ID3D12Resource) {
+    if let Some(parts) = super::view_parts::global() {
+        parts.give_back(k, r);
+    }
+}
+
 /// The sparse windows' buffers on `dev`: `(window_index, buffer_raw, gpu_va)` for each
 /// sparse window in `gpu::uma` and each view window, made the same way (empty: no sparse
 /// windows). Nothing of a view window is mapped here: its tiles get video memory when asked for.
@@ -1350,6 +1443,7 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
             Err(e) => {
                 crate::xlog_warn!("sparse window {k}: CreateReservedResource: {e}");
                 // `created` drops here and releases every COM resource created so far.
+                created.iter().for_each(|(k, _, r)| give_window_back(*k, r));
                 return Vec::new();
             }
         };
@@ -1444,12 +1538,20 @@ pub unsafe fn init(dev: &ID3D12Device) -> Vec<(usize, usize, u64)> {
         }
         Err(e) => {
             crate::xlog_warn!("sparse windows: {e}");
+            created.iter().for_each(|(k, _, r)| give_window_back(*k, r));
             Vec::new()
         }
     }
 }
 
 impl State {
+    /// Whether window tile `t` may have memory: always but in a window mapped in parts, whose
+    /// part is mapped now if it was not. False: the kernel had no memory for it, ask again later.
+    #[inline]
+    fn tile_open(&self, t: usize) -> bool {
+        self.parts.as_ref().is_none_or(|p| p.ensure(t, TILE))
+    }
+
     #[inline]
     fn window_index(&self, a: usize) -> Option<usize> {
         self.windows.iter().enumerate().position(|(i, (b, _))| {
@@ -1615,6 +1717,115 @@ pub unsafe fn free(p: usize) -> bool {
 /// After `queue.ExecuteCommandLists`: copy GPU-written sparse ranges (e.g. `Write32/64`,
 /// `FillMemoryWith32BitValueX`, `CopyMemoryToMemoryX`) back to their CPU view so CPU reads
 /// and spin-waits see the GPU writes without clobbering `sent` hashes.
+/// Result of checking a 64 KiB sparse/GPU-view tile for committed write backing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::hle::d3d12x) enum TileBoundState {
+    Bound,
+    Unmapped,
+    Lazy,
+    NoSource,
+    PartialHoles(u16),
+    PartNotReady,
+}
+
+impl TileBoundState {
+    pub(in crate::hle::d3d12x) fn as_str(self) -> String {
+        match self {
+            Self::Bound => "bound".to_string(),
+            Self::Unmapped => "unmapped".to_string(),
+            Self::Lazy => "lazy".to_string(),
+            Self::NoSource => "no_source".to_string(),
+            Self::PartialHoles(h) => format!("holes({h:#06x})"),
+            Self::PartNotReady => "part_not_ready".to_string(),
+        }
+    }
+}
+
+/// Check each 64 KiB tile of `ranges` (`(va, len)`) under a single `STATE` lock, invoking
+/// `on_unbound(range_idx, tile_start, tile_end, state, first_tile_bound)` for each coalesced run
+/// of unbound tiles inside sparse or GPU-view windows. Non-sparse/coherent addresses are skipped.
+pub(in crate::hle::d3d12x) fn check_write_tile_runs(
+    ranges: &[(u64, u64)],
+    mut on_unbound: impl FnMut(usize, u64, u64, TileBoundState, bool),
+) {
+    if ranges.is_empty() || state_held_by_current_thread() {
+        return;
+    }
+    let g = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = g.as_ref() else {
+        return;
+    };
+    let mut cached_no_src: Option<usize> = None;
+    for (idx, &(va, len)) in ranges.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        let first_tile = (va as usize) & !(TILE - 1);
+        let end_va = va.saturating_add(len);
+        let end_tile = (end_va.saturating_add(TILE as u64 - 1) as usize) & !(TILE - 1);
+        let mut classify = |w: usize| -> Option<TileBoundState> {
+            s.window_index(w)?;
+            if s.parts.as_ref().is_some_and(|p| !p.is_ready(w, TILE)) {
+                return Some(TileBoundState::PartNotReady);
+            }
+            if let Some(e) = s.mapped.get(&w) {
+                if e.pool == LAZY {
+                    return Some(TileBoundState::Lazy);
+                }
+                if e.holes == 0xFFFF {
+                    return Some(TileBoundState::PartialHoles(0xFFFF));
+                }
+                if e.src != 0 {
+                    let ns = *cached_no_src.get_or_insert_with(no_source);
+                    if e.src == ns {
+                        return Some(TileBoundState::NoSource);
+                    }
+                }
+                if e.holes != 0 {
+                    return Some(TileBoundState::PartialHoles(e.holes));
+                }
+                return Some(TileBoundState::Bound);
+            }
+            if s.page_views.as_ref().is_some_and(|pv| pv.live.contains_key(&w)) {
+                return Some(TileBoundState::Bound);
+            }
+            if s.kept.contains_key(&w) || s.parked.contains_key(&w) {
+                return Some(TileBoundState::Bound);
+            }
+            Some(TileBoundState::Unmapped)
+        };
+        let first_bound = matches!(classify(first_tile), None | Some(TileBoundState::Bound));
+        let mut cur_start: Option<u64> = None;
+        let mut cur_state = TileBoundState::Bound;
+        let mut w = first_tile;
+        while w < end_tile {
+            match classify(w) {
+                None | Some(TileBoundState::Bound) => {
+                    if let Some(st) = cur_start.take() {
+                        on_unbound(idx, st, w as u64, cur_state, first_bound);
+                    }
+                }
+                Some(state) => {
+                    if cur_start.is_none() {
+                        cur_start = Some(w as u64);
+                        cur_state = state;
+                    } else if cur_state != state {
+                        let st = cur_start.unwrap();
+                        on_unbound(idx, st, w as u64, cur_state, first_bound);
+                        cur_start = Some(w as u64);
+                        cur_state = state;
+                    }
+                }
+            }
+            let Some(next) = w.checked_add(TILE) else { break };
+            w = next;
+        }
+        if let Some(st) = cur_start {
+            on_unbound(idx, st, end_tile as u64, cur_state, first_bound);
+        }
+    }
+}
+
 /// Read-only snapshot of CPU-side `(base, len)` ranges backed by live mapped GPU sparse tiles
 /// (`pool != LAZY`), merged into contiguous 64 KiB runs. Never initializes sparse `STATE` or UMA
 /// and avoids self-deadlock if called while the current thread holds `STATE`.
@@ -1726,6 +1937,7 @@ pub(crate) use page_views::{forget_imm_tiles, default_reclaim_hard_cap, reclaim_
 pub(super) use page_views::{shaders_write_pages, imm_naming_enabled, should_name_imm_tile, note_imm_tiles, check_resolve_query_not_view};
 #[cfg(test)]
 pub(super) use page_views::is_imm_tile;
+pub(super) use page_views::{tiles_seen, TileSeen};
 
 mod mirrors;
 use mirrors::*;
@@ -1741,14 +1953,25 @@ pub(super) use upload::note_look;
 
 mod readbacks;
 use readbacks::*;
-pub use readbacks::{readback_after_execute, readbacks_async, settle_readbacks, settle_readbacks_try, settle_readbacks_within, readback_now};
+pub use readbacks::{has_shader_copy_readbacks, readback_after_execute, readbacks_async, settle_readbacks, settle_readbacks_try, settle_readbacks_within, readback_now};
 pub(crate) use readbacks::trim_readback_pool_under_pressure;
 pub(super) use readbacks::{IMM_KEEP_MAX, TrackedWriteGuard, drain_rb_pool, pc_execute};
 
 mod submit;
 use submit::*;
 pub use submit::{place_buffer, forget_buffer};
-pub(super) use submit::{will_write, before_execute, before_execute_with_writes, has_owed_buffers, lock_owed_buffer_lifetime, forget_owed_buffer_locked, pool_heap_bytes, retry_owed_buffers, log_shutdown_telemetry};
+pub(super) use submit::{will_write, shader_will_write, before_execute, before_execute_again, before_execute_with_writes, has_owed_buffers, lock_owed_buffer_lifetime, forget_owed_buffer_locked, pool_heap_bytes, retry_owed_buffers, log_shutdown_telemetry};
+
+mod owed_uses;
+#[cfg(test)]
+use owed_uses::{buffers_lack, wait_in, Uses};
+use owed_uses::IMM_RESERVE;
+#[cfg(test)]
+pub(super) use owed_uses::NAMED;
+pub(super) use owed_uses::{forget_buffer_uses, note_buffer_use, note_bundle_uses, note_tile_write, only_due_for, wait_for_due, wait_for_memory, Due};
+use owed_uses::{due_tiles, has_shader_writes_asked, keep_shader_writes, shader_writes_asked};
+#[cfg(test)]
+pub(super) use owed_uses::{evict_cold, marks, refill, shown_from, name_for_test, names_anything, nothing_named, rechecks_refused, refuse_recheck_until, remap_backlog};
 
 mod metrics;
 use metrics::*;
@@ -1757,7 +1980,7 @@ pub(crate) use metrics::{TILE_FLAG_CPU_WRITTEN, TILE_FLAG_GPU_WRITTEN, TILE_FLAG
 #[cfg(test)]
 pub(crate) use metrics::hold_state_for_test;
 pub(super) use metrics::{
-    LookSample, note_gpu_write_range, note_look_mirrors, note_look_own_uploads_wait,
+    LookSample, note_gpu_write_range, note_tile_write_range, note_look_mirrors, note_look_own_uploads_wait,
     note_look_recheck_ranges, note_look_sample, note_look_texture_upload, note_texture_selection,
     note_watch_sample,
 };

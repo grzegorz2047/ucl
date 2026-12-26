@@ -158,6 +158,23 @@ unsafe impl Sync for D24Convert {}
 impl D24Convert {
     /// Cached conversion pipelines for `dev`, built on first use (`None` if creation fails).
     pub(in crate::hle::d3d12x) unsafe fn of(dev: &ID3D12Device) -> Option<Arc<Self>> {
+        static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *DISABLED.get_or_init(|| {
+            std::env::var("UCL_DISABLE_D24_CONVERT")
+                .map(|v| {
+                    let s = v.trim();
+                    s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+                })
+                .unwrap_or(false)
+        }) {
+            static LOGGED: std::sync::Once = std::sync::Once::new();
+            LOGGED.call_once(|| {
+                crate::xlog_warn!(
+                    "D3D12.X: R24G8 depth UAV conversion pass unavailable (disabled by UCL_DISABLE_D24_CONVERT)"
+                );
+            });
+            return None;
+        }
         static MADE: Mutex<Option<(usize, Option<Arc<D24Convert>>)>> = Mutex::new(None);
         let key = dev.as_raw() as usize;
         let mut g = MADE.lock().unwrap();
@@ -177,11 +194,18 @@ impl D24Convert {
     }
 
     unsafe fn new(dev: &ID3D12Device) -> Result<Self, String> {
+        let use_builtin = super::super::builtin_shaders::use_for_device(dev);
         // 1. Compute unpack pass (plane 0 -> twin)
-        let cs = super::super::real::compile(UNPACK_CS, "cs_5_0");
-        if cs.is_empty() {
-            return Err("d24_convert unpack cs_5_0 compile failed".into());
-        }
+        let cs = if use_builtin {
+            super::super::builtin_shaders::d24_unpack_cs()
+                .map_err(|e| format!("built-in d24_unpack_cs failed: {e}"))?
+        } else {
+            let b = super::super::real::compile(UNPACK_CS, "cs_5_0");
+            if b.is_empty() {
+                return Err("d24_convert unpack cs_5_0 compile failed".into());
+            }
+            b
+        };
         let unpack_params = [
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -211,11 +235,20 @@ impl D24Convert {
             .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
 
         // 2. Hardware SV_Depth fullscreen draw pass (twin -> plane 0, stencil untouched)
-        let vs = super::super::real::compile(WRITE_VS, "vs_5_0");
-        let ps = super::super::real::compile(WRITE_PS, "ps_5_0");
-        if vs.is_empty() || ps.is_empty() {
-            return Err("d24_convert write vs_5_0/ps_5_0 compile failed".into());
-        }
+        let (vs, ps) = if use_builtin {
+            let v = super::super::builtin_shaders::d24_write_vs()
+                .map_err(|e| format!("built-in d24_write_vs failed: {e}"))?;
+            let p = super::super::builtin_shaders::d24_write_ps()
+                .map_err(|e| format!("built-in d24_write_ps failed: {e}"))?;
+            (v, p)
+        } else {
+            let v = super::super::real::compile(WRITE_VS, "vs_5_0");
+            let p = super::super::real::compile(WRITE_PS, "ps_5_0");
+            if v.is_empty() || p.is_empty() {
+                return Err("d24_convert write vs_5_0/ps_5_0 compile failed".into());
+            }
+            (v, p)
+        };
         let write_params = [
             D3D12_ROOT_PARAMETER {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -280,6 +313,11 @@ impl D24Convert {
             .map_err(|e| format!("CreateDescriptorHeap(DSV): {e}"))?;
         let dsv_base = dsv_heap.GetCPUDescriptorHandleForHeapStart().ptr;
         let dsv_inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV) as usize;
+
+        crate::xlog_info!(
+            "D3D12.X: R24G8 depth UAV conversion pass ready ({})",
+            if use_builtin { "built-in SM 6.6 DXIL" } else { "FXC SM 5.0" }
+        );
 
         Ok(Self {
             unpack_rs,
@@ -661,6 +699,226 @@ mod tests {
             rb_twin.Unmap(0, None);
             rb_rt.Unmap(0, None);
             rb_stencil.Unmap(0, None);
+        }
+    }
+
+    #[test]
+    fn gpu_d24_r16_all_65536_values_and_r32_round_trip() {
+        let Ok(dev) = crate::gpu::recomp::runner::device() else {
+            crate::gpu::recomp::runner::skip_test("no SM 6.6 GPU");
+            return;
+        };
+        unsafe {
+            let pass = D24Convert::of(&dev).expect("D24Convert::of must succeed on SM 6.6 device");
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+
+            let (w, h) = (256u32, 256u32);
+            let make_res = |heap: D3D12_HEAP_TYPE, desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES| -> ID3D12Resource {
+                let mut r: Option<ID3D12Resource> = None;
+                dev.CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() }, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut r)
+                    .unwrap();
+                r.unwrap()
+            };
+            let buf_desc = |bytes: u64, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let tex2d_desc = |fmt: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS| D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: w as u64,
+                Height: h,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: fmt,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: flags,
+                ..Default::default()
+            };
+            let tr = |res: &ID3D12Resource, sub: u32, before: D3D12_RESOURCE_STATES, after: D3D12_RESOURCE_STATES| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                        Subresource: sub,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let barrier = |list: &ID3D12GraphicsCommandList, mut bs: Vec<D3D12_RESOURCE_BARRIER>| {
+                list.ResourceBarrier(&bs);
+                for b in &mut bs {
+                    std::mem::ManuallyDrop::drop(&mut b.Anonymous.Transition);
+                }
+            };
+            let placed_loc = |res: &ID3D12Resource, off: u64, fmt: DXGI_FORMAT, pitch: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: off,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: fmt, Width: w, Height: h, Depth: 1, RowPitch: pitch },
+                    },
+                },
+            };
+            let sub_loc = |res: &ID3D12Resource, sub: u32| D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(res.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            let copy_tex = |list: &ID3D12GraphicsCommandList, mut dst: D3D12_TEXTURE_COPY_LOCATION, mut src: D3D12_TEXTURE_COPY_LOCATION| {
+                list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                std::mem::ManuallyDrop::drop(&mut dst.pResource);
+                std::mem::ManuallyDrop::drop(&mut src.pResource);
+            };
+
+            // Part 1: ALL 65,536 u16 values (256x256) through R16 to_plane -> stencil check -> to_twin
+            let (plane_pitch, twin_pitch, twin_off, total_bytes) = d24_staging_layout(w, h, true);
+            let depth = make_res(D3D12_HEAP_TYPE_DEFAULT, &tex2d_desc(DXGI_FORMAT_R24G8_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            let through = make_res(D3D12_HEAP_TYPE_DEFAULT, &buf_desc(total_bytes, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COPY_DEST);
+            let upload16 = make_res(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(twin_pitch as u64 * h as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ);
+            let rb16 = make_res(D3D12_HEAP_TYPE_READBACK, &buf_desc(twin_pitch as u64 * h as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+            let rb_stencil = make_res(D3D12_HEAP_TYPE_READBACK, &buf_desc(256 * h as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut up_ptr = std::ptr::null_mut();
+            upload16.Map(0, None, Some(&mut up_ptr)).unwrap();
+            for y in 0..h {
+                let row = (up_ptr as *mut u8).add((y * twin_pitch) as usize) as *mut u16;
+                for x in 0..w {
+                    *row.add(x as usize) = (y * 256 + x) as u16;
+                }
+            }
+            upload16.Unmap(0, None);
+
+            let dsv_handle = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.create_dsv_slot(&dev, depth.as_raw() as usize, 0, 1, 1) };
+            let vp = D3D12_VIEWPORT { TopLeftX: 0.0, TopLeftY: 0.0, Width: w as f32, Height: h as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+            let sc = windows::Win32::Foundation::RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
+            list.ClearDepthStencilView(dsv_handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0, 0xA5, None);
+            list.CopyBufferRegion(&through, twin_off, &upload16, 0, twin_pitch as u64 * h as u64);
+            barrier(&list, vec![tr(&through, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            let wc16 = [twin_pitch, 1u32];
+            list.SetGraphicsRootSignature(&pass.write_rs);
+            list.SetPipelineState(&pass.write_pso);
+            list.SetGraphicsRoot32BitConstants(0, 2, wc16.as_ptr() as *const c_void, 0);
+            list.SetGraphicsRootShaderResourceView(1, through.GetGPUVirtualAddress() + twin_off);
+            list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            list.RSSetViewports(&[vp]);
+            list.RSSetScissorRects(&[sc]);
+            list.OMSetRenderTargets(0, None, false, Some(&dsv_handle));
+            list.DrawInstanced(3, 1, 0, 0);
+            barrier(&list, vec![
+                tr(&depth, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                tr(&through, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            copy_tex(&list, placed_loc(&rb_stencil, 0, DXGI_FORMAT_R8_TYPELESS, 256), sub_loc(&depth, 1));
+            copy_tex(&list, placed_loc(&through, 0, DXGI_FORMAT_R32_TYPELESS, plane_pitch), sub_loc(&depth, 0));
+            barrier(&list, vec![tr(&through, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            let uc16 = [w, h, plane_pitch, twin_pitch, 0u32, twin_off as u32, UnpackMode::D24ToR16 as u32];
+            let (gx16, gy16) = UnpackMode::D24ToR16.groups(w, h);
+            list.SetComputeRootSignature(&pass.unpack_rs);
+            list.SetPipelineState(&pass.unpack_pso);
+            list.SetComputeRoot32BitConstants(0, uc16.len() as u32, uc16.as_ptr() as *const c_void, 0);
+            list.SetComputeRootUnorderedAccessView(1, through.GetGPUVirtualAddress());
+            list.Dispatch(gx16, gy16, 1);
+            barrier(&list, vec![tr(&through, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&rb16, 0, &through, twin_off, twin_pitch as u64 * h as u64);
+
+            // Part 2: D24ToR32 round-trip on 256x256 grid
+            let (pp32, tp32, off32, tot32) = d24_staging_layout(w, h, false);
+            let depth32 = make_res(D3D12_HEAP_TYPE_DEFAULT, &tex2d_desc(DXGI_FORMAT_R24G8_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+            let through32 = make_res(D3D12_HEAP_TYPE_DEFAULT, &buf_desc(tot32, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS), D3D12_RESOURCE_STATE_COPY_DEST);
+            let upload32 = make_res(D3D12_HEAP_TYPE_UPLOAD, &buf_desc(tp32 as u64 * h as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_GENERIC_READ);
+            let rb32 = make_res(D3D12_HEAP_TYPE_READBACK, &buf_desc(tp32 as u64 * h as u64, D3D12_RESOURCE_FLAG_NONE), D3D12_RESOURCE_STATE_COPY_DEST);
+            let mut up32_ptr = std::ptr::null_mut();
+            upload32.Map(0, None, Some(&mut up32_ptr)).unwrap();
+            for y in 0..h {
+                let row = (up32_ptr as *mut u8).add((y * tp32) as usize) as *mut f32;
+                for x in 0..w {
+                    let k = y * 256 + x;
+                    *row.add(x as usize) = (k as f32) / 65_535.0;
+                }
+            }
+            upload32.Unmap(0, None);
+            let dsv32 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.create_dsv_slot(&dev, depth32.as_raw() as usize, 0, 1, 1) };
+            list.ClearDepthStencilView(dsv32, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0.0, 0x5A, None);
+            list.CopyBufferRegion(&through32, off32, &upload32, 0, tp32 as u64 * h as u64);
+            barrier(&list, vec![tr(&through32, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)]);
+            let wc32 = [tp32, 0u32];
+            list.SetGraphicsRootSignature(&pass.write_rs);
+            list.SetPipelineState(&pass.write_pso);
+            list.SetGraphicsRoot32BitConstants(0, 2, wc32.as_ptr() as *const c_void, 0);
+            list.SetGraphicsRootShaderResourceView(1, through32.GetGPUVirtualAddress() + off32);
+            list.OMSetRenderTargets(0, None, false, Some(&dsv32));
+            list.DrawInstanced(3, 1, 0, 0);
+            barrier(&list, vec![
+                tr(&depth32, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                tr(&through32, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+            ]);
+            copy_tex(&list, placed_loc(&through32, 0, DXGI_FORMAT_R32_TYPELESS, pp32), sub_loc(&depth32, 0));
+            barrier(&list, vec![tr(&through32, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            let uc32 = [w, h, pp32, tp32, 0u32, off32 as u32, UnpackMode::D24ToR32 as u32];
+            let (gx32, gy32) = UnpackMode::D24ToR32.groups(w, h);
+            list.SetComputeRootSignature(&pass.unpack_rs);
+            list.SetPipelineState(&pass.unpack_pso);
+            list.SetComputeRoot32BitConstants(0, uc32.len() as u32, uc32.as_ptr() as *const c_void, 0);
+            list.SetComputeRootUnorderedAccessView(1, through32.GetGPUVirtualAddress());
+            list.Dispatch(gx32, gy32, 1);
+            barrier(&list, vec![tr(&through32, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.CopyBufferRegion(&rb32, 0, &through32, off32, tp32 as u64 * h as u64);
+
+            list.Close().unwrap();
+            let cl: ID3D12CommandList = list.cast().unwrap();
+            queue.ExecuteCommandLists(&[Some(cl)]);
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            queue.Signal(&fence, 1).unwrap();
+            crate::gpu::fence::wait(&fence, 1, &dev, None, 5000).unwrap();
+
+            let mut p16 = std::ptr::null_mut();
+            rb16.Map(0, None, Some(&mut p16)).unwrap();
+            let mut ps = std::ptr::null_mut();
+            rb_stencil.Map(0, None, Some(&mut ps)).unwrap();
+            let mut mismatches16 = 0u32;
+            for y in 0..h {
+                for x in 0..w {
+                    let want = (y * 256 + x) as u16;
+                    let got = *((p16 as *const u8).add((y * twin_pitch) as usize) as *const u16).add(x as usize);
+                    if got != want {
+                        mismatches16 += 1;
+                    }
+                    let st = *(ps as *const u8).add((y * 256 + x) as usize);
+                    assert_eq!(st, 0xA5, "stencil clobbered at ({x},{y})");
+                }
+            }
+            rb_stencil.Unmap(0, None);
+            rb16.Unmap(0, None);
+            assert_eq!(mismatches16, 0, "R16 65536-value GPU round-trip had {mismatches16} mismatches");
+
+            let mut p32 = std::ptr::null_mut();
+            rb32.Map(0, None, Some(&mut p32)).unwrap();
+            let mut max_err32 = 0.0f32;
+            for y in 0..h {
+                for x in 0..w {
+                    let want = ((y * 256 + x) as f32) / 65_535.0;
+                    let got = *((p32 as *const u8).add((y * tp32) as usize) as *const f32).add(x as usize);
+                    let err = (got - want).abs();
+                    if err > max_err32 {
+                        max_err32 = err;
+                    }
+                }
+            }
+            rb32.Unmap(0, None);
+            assert!(max_err32 <= 2.0 / 16_777_215.0, "R32 round-trip max_err={max_err32}");
         }
     }
 }

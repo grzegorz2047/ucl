@@ -192,6 +192,8 @@ pub struct ZeroScanReport {
     /// those zeros by what was named there, all and of each of `coherent_top_allocs`
     pub coherent_use: window_use::ZeroUse,
     pub coherent_top_use: Vec<window_use::ZeroUse>,
+    /// `window_use::measure`
+    pub coherent_unwritten: Vec<String>,
 }
 
 impl ZeroScanReport {
@@ -346,6 +348,7 @@ impl ZeroScanReport {
         for (a, u) in self.coherent_top_allocs.iter().zip(&self.coherent_top_use).filter(|(a, _)| a.zero_total >= 16 << 20) {
             lines.push(format!("memory zero-scan (#{scan_num}) coherent use at {:#x}: {u}", a.base));
         }
+        lines.extend(self.coherent_unwritten.iter().map(|l| format!("memory zero-scan (#{scan_num}) {l}")));
         lines
     }
 }
@@ -884,6 +887,11 @@ pub fn scan_zero_memory_snapshot(window_only: bool) -> ZeroScanReport {
 
     let (coherent_zero_rt_ds_uav, coherent_zero_sampled, coherent_zero_tail, coherent_top_allocs) =
         attribute_coherent_zeros(&coherent_allocs, &coherent_zero_runs, &placed_gpu_owned, &placed_sampled);
+    let coherent_unwritten = window_use::measure(
+        &coherent_title_ranges,
+        &coherent_zero_runs,
+        &merge_ranges(&placed_gpu_owned.iter().chain(&placed_sampled).copied().collect::<Vec<_>>()),
+    );
     let coherent_use = window_use::split(&coherent_zero_runs, &live_buffers);
     let use_at = |a: &CoherentAllocZero| window_use::split(&intersect_ranges(&coherent_zero_runs, &[(a.base, a.size as usize)]), &live_buffers);
     let coherent_top_use = coherent_top_allocs.iter().map(use_at).collect();
@@ -912,5 +920,6 @@ pub fn scan_zero_memory_snapshot(window_only: bool) -> ZeroScanReport {
         coherent_top_allocs,
         coherent_use,
         coherent_top_use,
+        coherent_unwritten,
     }
 }

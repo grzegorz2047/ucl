@@ -21,6 +21,13 @@ use windows_sys::Win32::System::Memory::{
 use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
 const TOP_UNKNOWN_LIMIT: usize = 20;
+/// Unknown blocks smaller than this are not read by `content_line`.
+const MIN_CONTENT_BYTES: u64 = 12 << 20;
+/// How finely `content_line` looks: what one page of the title's memory is.
+const CONTENT_PIECE: usize = 64 << 10;
+/// Where `content_line` stops: bytes, and time.
+const MAX_CONTENT_BYTES: usize = 512 << 20;
+const MAX_CONTENT_TIME: std::time::Duration = std::time::Duration::from_millis(500);
 const TOP_MAPPED_LIMIT: usize = 5;
 const MIN_REPORTED_MAPPED_BYTES: u64 = 16 << 20;
 
@@ -46,6 +53,9 @@ pub struct AllocationBaseSummary {
     pub regions: u32,
     pub dominant_protect: u32,
     pub is_heap_root: bool,
+    /// The unknown bytes' range, when they are one whole region that starts at the base (no
+    /// reserve before it, no part of it known to be something else).
+    pub whole: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -162,6 +172,7 @@ struct BaseAccumulator {
     regions: u32,
     largest_slice: u64,
     dominant_protect: u32,
+    whole: Option<(usize, usize)>,
 }
 
 impl BaseAccumulator {
@@ -268,10 +279,9 @@ pub(super) fn classify_va_regions(
                 if unknown_bytes > 0 {
                     sweep.unknown_private = sweep.unknown_private.saturating_add(unknown_bytes);
                     add_unknown_priv_by_prot(&mut sweep, reg.protect, unknown_bytes);
-                    unknown_by_base
-                        .entry(reg.alloc_base)
-                        .or_default()
-                        .add_committed(unknown_bytes, reg.protect);
+                    let acc = unknown_by_base.entry(reg.alloc_base).or_default();
+                    acc.add_committed(unknown_bytes, reg.protect);
+                    acc.whole = (acc.regions == 1 && reg.base == reg.alloc_base && rem == [(reg.base, end)]).then_some((reg.base, end));
                 }
             }
             MEM_MAPPED => {
@@ -300,6 +310,7 @@ pub(super) fn classify_va_regions(
             regions: acc.regions,
             dominant_protect: acc.dominant_protect,
             is_heap_root: heap_roots.contains(&alloc_base),
+            whole: acc.whole,
         })
         .collect();
     top_unknown.sort_unstable_by(|a, b| {
@@ -321,6 +332,7 @@ pub(super) fn classify_va_regions(
             regions: acc.regions,
             dominant_protect: acc.dominant_protect,
             is_heap_root: false,
+            whole: None,
         })
         .collect();
     top_mapped.sort_unstable_by(|a, b| {
@@ -651,6 +663,92 @@ impl OtherMemorySweep {
     }
 }
 
+/// What a block of memory holds, in pieces of `CONTENT_PIECE`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct BlockContent {
+    /// all zero bytes
+    pub(crate) zero: u32,
+    /// one 8-byte value other than zero, repeated
+    pub(crate) filled: u32,
+    /// anything else
+    pub(crate) mixed: u32,
+    /// could not be read (gone, or not readable)
+    pub(crate) unread: u32,
+    /// Bytes tried (unreadable ones too), and bytes left when the budget ran out.
+    pub(crate) scanned: usize,
+    pub(crate) skipped: usize,
+    /// Offsets of the first and the last piece that is not zero. None: no such piece was read.
+    pub(crate) nonzero: Option<(usize, usize)>,
+}
+
+/// Read `[start, end)` through `mem`, at most `max_bytes` of it and for about `max_time`.
+pub(crate) fn block_content(
+    mem: &impl crate::gpu::nv_shader_heap::Mem,
+    (start, end): (usize, usize),
+    max_bytes: usize,
+    max_time: std::time::Duration,
+) -> BlockContent {
+    let began = std::time::Instant::now();
+    let len = end.saturating_sub(start);
+    let limit = len.min(max_bytes);
+    let mut c = BlockContent::default();
+    let mut buf = vec![0u8; CONTENT_PIECE];
+    while c.scanned < limit && began.elapsed() < max_time {
+        let off = c.scanned;
+        let buf = &mut buf[..CONTENT_PIECE.min(limit - off)];
+        c.scanned += buf.len();
+        if !mem.read(start + off, buf) {
+            c.unread += 1;
+            continue;
+        }
+        if buf.iter().all(|&b| b == 0) {
+            c.zero += 1;
+            continue;
+        }
+        if buf.len() > 8 && buf[8..] == buf[..buf.len() - 8] {
+            c.filled += 1;
+        } else {
+            c.mixed += 1;
+        }
+        c.nonzero = Some((c.nonzero.map_or(off, |(first, _)| first), off));
+    }
+    c.skipped = len - c.scanned;
+    c
+}
+
+/// `UCL_OTHER_MEM_SWEEP_CONTENT=1`: the first scheduled sweep also reads the largest unknown
+/// block. Off by default: on Windows, reading a page nobody touched yet brings it into the
+/// working set.
+pub(crate) fn content_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_OTHER_MEM_SWEEP_CONTENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+impl OtherMemorySweep {
+    /// The largest unknown block `content_line` may read: writable, one whole region
+    /// (`AllocationBaseSummary::whole`), and not small.
+    pub(crate) fn content_block(&self) -> Option<(usize, &AllocationBaseSummary, (usize, usize))> {
+        self.top_unknown_bases
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.committed >= MIN_CONTENT_BYTES && b.dominant_protect == PAGE_READWRITE)
+            .find_map(|(i, b)| b.whole.map(|w| (i, b, w)))
+    }
+
+    /// What that block holds, as counts only. Zeros do not say that nobody needs the block. Takes
+    /// up to `MAX_CONTENT_TIME`: log the sweep's own lines first, and not from the governor.
+    pub fn content_line(&self, tag: &str) -> Option<String> {
+        let (i, b, range) = self.content_block()?;
+        let began = std::time::Instant::now();
+        let c = block_content(&crate::gpu::nv_shader_heap::Rpm, range, MAX_CONTENT_BYTES, MAX_CONTENT_TIME);
+        let nonzero = c.nonzero.map_or_else(|| "none".to_string(), |(first, last)| format!("+{first:#x}..+{last:#x}"));
+        Some(format!(
+            "other-mem sweep ({tag}) content #{}: base={:#x} 64K pieces zero={} filled={} mixed={} unread={} nonzero_pieces={nonzero} scanned={} KiB skipped={} KiB elapsed_ms={}",
+            i + 1, b.alloc_base, c.zero, c.filled, c.mixed, c.unread, c.scanned >> 10, c.skipped >> 10, began.elapsed().as_millis(),
+        ))
+    }
+}
+
 /// Elapsed seconds before recording the baseline `other` commit (aligned with the scheduled 300 s sweep).
 pub(crate) const GROWTH_BASELINE_SECS: u64 = 300;
 /// `other` commit growth above the 300 s baseline that triggers an automatic late-run attribution sweep.
@@ -793,8 +891,7 @@ fn current_other_commit_bytes(
         .map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
     let (_, _, _, sparse_commit, _, _) = super::super::sparse::memory_bytes_for(device);
     let (uma_non_local, uma_local) = super::super::real::uma_dxgi_bytes_for(device);
-    let uma_dxgi_shared = uma_non_local.saturating_add(uma_local);
-    let heaps = super::heap_charge(local, non_local, uma_dxgi_shared);
+    let heaps = super::heap_charge(local, non_local, uma_non_local, uma_local);
     let counted = uma
         .saturating_add(u64::try_from(sparse_commit).unwrap_or(u64::MAX))
         .saturating_add(heaps);
@@ -995,7 +1092,7 @@ pub(in crate::hle::d3d12x) fn maybe_run_pressure_sweep(
     let sweep = capture();
     let tag = decision.tag();
     crate::hle::kernelx::log_physical_frees();
-    for line in sweep.format_lines(&tag) {
+    for line in sweep.format_lines(&tag).into_iter().chain(crate::alloc_guard::sites::lines(40)) {
         crate::xlog_info!("{line}");
     }
     true

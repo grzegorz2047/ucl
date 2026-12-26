@@ -9,6 +9,70 @@ pub(super) static MIRROR_ASKED: super::super::sharded::Sharded<()> = super::supe
 /// whoever remembers having asked (`gpu_view_demand`'s threads) asks again.
 pub(super) static MIRROR_FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 
+/// How far into each view window the title's asks reach, counted before the window's buffer cap
+/// (`UCL_VIEW_WINDOW_MB`) leaves any out. Only tiles with a CPU page behind them count. For the
+/// log; nothing is decided from it.
+pub(super) struct ViewDemand {
+    /// Highest end of an asked tile, from the window's start.
+    end: [AtomicU64; crate::gpu::uma::MAX_HEAP_WINDOWS],
+    /// Asks past the cap. Such a tile may be asked for again and is counted each time.
+    past_cap: [AtomicU64; crate::gpu::uma::MAX_HEAP_WINDOWS],
+    /// The 2 MiB blocks an asked tile lay in, one bit each: what a window mapped only where the
+    /// title uses it would take in page tables.
+    blocks: [[AtomicU64; BLOCK_WORDS]; crate::gpu::uma::MAX_HEAP_WINDOWS],
+}
+
+/// What one CPU page table of the PS5 maps.
+const BLOCK: usize = 2 << 20;
+const BLOCK_WORDS: usize = crate::gpu::uma::WINDOW / BLOCK / 64;
+
+pub(super) static VIEW_DEMAND: ViewDemand = ViewDemand::new();
+
+impl ViewDemand {
+    pub(super) const fn new() -> Self {
+        ViewDemand {
+            end: [const { AtomicU64::new(0) }; crate::gpu::uma::MAX_HEAP_WINDOWS],
+            past_cap: [const { AtomicU64::new(0) }; crate::gpu::uma::MAX_HEAP_WINDOWS],
+            blocks: [const { [const { AtomicU64::new(0) }; BLOCK_WORDS] }; crate::gpu::uma::MAX_HEAP_WINDOWS],
+        }
+    }
+
+    /// The title asked for the tile `off` bytes into view window `k`, whose buffer has `cap` bytes.
+    pub(super) fn note(&self, k: usize, off: usize, cap: usize) {
+        self.end[k].fetch_max((off + TILE) as u64, Ordering::Relaxed);
+        let block = off / BLOCK;
+        self.blocks[k][block / 64].fetch_or(1 << (block % 64), Ordering::Relaxed);
+        if off >= cap {
+            self.past_cap[k].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The memory report's line: the windows asked for so far. None: none was.
+    pub(super) fn line(&self, cap: impl Fn(usize) -> usize) -> Option<String> {
+        let windows: Vec<String> = (0..self.end.len())
+            .filter_map(|k| {
+                let end = self.end[k].load(Ordering::Relaxed);
+                let past = self.past_cap[k].load(Ordering::Relaxed);
+                // (a word of the bits is 128 MiB, half a word 64 MiB)
+                let (mut blocks, mut parts) = (0, 0);
+                for word in &self.blocks[k] {
+                    let word = word.load(Ordering::Relaxed);
+                    blocks += word.count_ones();
+                    parts += u32::from(word as u32 != 0) + u32::from(word >> 32 != 0);
+                }
+                (end != 0).then(|| {
+                    format!(
+                        "v{k} asked_end={}M/{}M past_cap={past} blocks_2M={blocks} parts_64M={parts}",
+                        end.div_ceil(1 << 20),
+                        cap(k) >> 20
+                    )
+                })
+            })
+            .collect();
+        (!windows.is_empty()).then(|| format!("sparse view demand: {}", windows.join(", ")))
+    }
+}
+
 /// Counts up whenever a tile that was asked for may be asked for again (`map_mirror` would
 /// queue it): a caller that keeps what it asked for forgets it when this changes.
 pub fn mirror_asks_forgotten() -> u64 {
@@ -155,12 +219,43 @@ fn mirror_source_tile(g: usize) -> Option<usize> {
 /// 64 KiB of UCL's own, reserved and never committed: the source of a tile that shows nothing but
 /// keeps its video memory, as a placed buffer maps its tiles once (`buffer_tiles`,
 /// `remap_mirrors`). Its pages are always holes: nothing scans it, and no copy back lands there.
+/// 0: there was no address space for it, and nothing may be linked to it.
 pub(super) fn no_source() -> usize {
-    static AT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AT.get_or_init(|| {
+    #[cfg(test)]
+    if tests::NO_SOURCE_FAILS.with(|c| c.get()) {
+        return 0;
+    }
+    static AT: ReservedOnce = ReservedOnce::new();
+    AT.get(|| {
         use windows_sys::Win32::System::Memory::MEM_RESERVE;
         unsafe { VirtualAlloc(std::ptr::null(), TILE, MEM_RESERVE, PAGE_NOACCESS) as usize }
     })
+}
+
+/// An address reserved once and kept. A try that fails (0) is not: the next one may find room.
+pub(super) struct ReservedOnce {
+    at: AtomicUsize,
+    trying: Mutex<()>,
+}
+
+impl ReservedOnce {
+    pub(super) const fn new() -> Self {
+        Self { at: AtomicUsize::new(0), trying: Mutex::new(()) }
+    }
+
+    pub(super) fn get(&self, reserve: impl FnOnce() -> usize) -> usize {
+        let at = self.at.load(Ordering::Acquire);
+        if at != 0 {
+            return at;
+        }
+        let _one = self.trying.lock().unwrap_or_else(|e| e.into_inner());
+        let mut at = self.at.load(Ordering::Acquire);
+        if at == 0 {
+            at = reserve();
+            self.at.store(at, Ordering::Release);
+        }
+        at
+    }
 }
 
 /// Window tiles whose page the queue's page mappings changed (`remapped`), for the next submit to
@@ -639,6 +734,12 @@ impl State {
     /// Acquire a pool tile for GPU-view tile `w` without inserting it into `mapped` or unmapping
     /// any live view yet (`new_mirror` / `buffer_tiles`).
     pub(super) unsafe fn take_mirror_tile(&mut self, w: usize, force: MirrorForce) -> Option<MirrorTileChoice> {
+        if !self.tile_open(w) {
+            if !self.in_live_or_again(w) && self.refused.insert(w) {
+                self.counts.refused += 1;
+            }
+            return None;
+        }
         let reuse_existing = self
             .parked
             .get(&w)
@@ -934,11 +1035,19 @@ impl State {
         asks.sort_unstable();
         asks.dedup();
         let mut want: Vec<(usize, usize)> = Vec::new();
+        let uma = crate::gpu::uma::existing();
         for g in asks {
             if self.mirror_src.contains_key(&g) {
                 continue;
             }
             let under = if !self.mapped.contains_key(&g) && self.window_index(g).is_some() { tile_shows(g) } else { Under::NoView };
+            if let Some((u, k)) = uma.and_then(|u| Some((u, u.window_of(g).filter(|&k| u.is_view_window(k))?))) {
+                // (`NoView` is also a tile past the cap or in a window with no buffer: look again)
+                let shown = if under == Under::NoView { tile_shows(g) } else { under };
+                if matches!(shown, Under::Cpu(_)) {
+                    VIEW_DEMAND.note(k, g - u.window(k).0, u.buffer_size(k));
+                }
+            }
             match under {
                 Under::Cpu(c) => want.push((g, c)),
                 // (it stays asked for: a page mapped there later links it, `remapped`)
@@ -1040,12 +1149,20 @@ impl State {
     /// that shows nothing is given back – but a placed buffer's, which keeps its video memory
     /// cleared over `no_source` – and stays asked for. Called after the finished copies back land
     /// (a copy back recorded for the old link finds a new gen) and before `map_mirrors`.
+    /// The tiles this submit writes single values into (`imm_due`) are looked at in any case: one
+    /// still over the page it showed before would lose the value when its turn comes.
     pub(super) unsafe fn remap_mirrors(&mut self) {
-        if self.remaps.is_empty() {
+        if self.remaps.is_empty() && self.imm_due.is_empty() {
             return;
         }
         let n = self.remaps.len().min(MIRROR_ASKS_MAX);
         let mut tiles: Vec<usize> = self.remaps.drain(..n).collect();
+        if !self.imm_due.is_empty() {
+            self.remaps.retain(|w| !self.imm_due.contains(w));
+            // (one nothing was linked for yet is `give_imm_tiles`' to link)
+            let known = |w: &&usize| self.mirror_src.contains_key(w) || self.mapped.contains_key(w);
+            tiles.extend(self.imm_due.iter().filter(known));
+        }
         tiles.sort_unstable();
         tiles.dedup();
         let budget_active = super::super::vram::local_budget_enabled();

@@ -1579,7 +1579,7 @@ fn gpu_kickoff_guarded_prepare_and_in_turn_verifiers_cover_prior_split_and_curre
 
             let gen_before = super::super::super::real::current_sparse_remap_gen();
             let state_lock = Mutex::new(Some(s));
-            let (guarded_kickoff, outcome) =
+            let (mut guarded_kickoff, outcome) =
                 super::super::super::real::begin_guarded_title_submission_with(tq_raw, || {
                     let (mut uploads, mut timing) = UploadGateTiming::acquire(false);
                     let mut look = None;
@@ -1672,7 +1672,23 @@ fn gpu_kickoff_guarded_prepare_and_in_turn_verifiers_cover_prior_split_and_curre
             assert_eq!(prior_execs, 1);
             assert_eq!(current_execs, 1);
 
+            // Waiting for memory between two pieces: the gate is free, the tracked writes are not.
+            let (sparse_gate, readbacks) = {
+                let mut g = state_lock.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                guarded_kickoff.track(s.register_in_flight_writes(&[(va_a, 8)], s.link_epoch));
+                (s.handoff_gate(), Arc::clone(&s.readbacks))
+            };
+            let tracked = || readbacks.lock().unwrap().in_flight_writes.values().any(|(tiles, _)| tiles.contains(&va_a));
+            assert!(sparse_gate.try_snapshot().is_none() && tracked());
+            guarded_kickoff.outside_handoff(tq_raw, || {
+                assert!(sparse_gate.try_snapshot().is_some(), "compaction may start");
+                assert!(!super::super::super::real::in_sparse_submit_handoff());
+                assert!(tracked(), "what the submit writes stays where it is");
+            });
+            assert!(super::super::super::real::in_sparse_submit_handoff() && tracked());
             drop(guarded_kickoff);
+            assert!(!super::super::super::real::in_sparse_submit_handoff() && !tracked());
             RAN_BEHIND.lock().unwrap().remove(&tq_raw);
             super::super::super::queue_submit::release(tq_raw, || 0);
             let mut s = state_lock.lock().unwrap().take().unwrap();

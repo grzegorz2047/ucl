@@ -545,6 +545,7 @@ fn refused_remap_if_unmapped_retries_on_note_use_and_post_reclaim() {
                     texels: None,
                     recycle: None,
                     touch_mask: 0,
+                    upload_skipped_while_unmapped: false,
                 },
             );
             g.insert(dev_key, Some(p))
@@ -738,6 +739,7 @@ fn gpu_owned_remap_if_unmapped_never_refuses_under_local_budget() {
                     texels: None,
                     recycle: None,
                     touch_mask: 0,
+                    upload_skipped_while_unmapped: false,
                 },
             );
             g.insert(dev_key, Some(p))
@@ -846,6 +848,7 @@ fn placements_map_again_dekker_inline_retry_catches_worker_finishing_early() {
                     texels: None,
                     recycle: None,
                     touch_mask: 0,
+                    upload_skipped_while_unmapped: false,
                 },
             );
             g.insert(dev_key, Some(p))
@@ -972,6 +975,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1072,6 +1076,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                     texels: None,
                     recycle: None,
                     touch_mask: 0,
+                    upload_skipped_while_unmapped: false,
                 },
             );
         }
@@ -1142,6 +1147,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1206,6 +1212,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1412,6 +1419,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1472,6 +1480,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1542,6 +1551,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1635,6 +1645,7 @@ fn title_textures_forget_refused_remap_retries_on_reclaim_edge() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -1791,6 +1802,7 @@ fn pending_remaps_recover_via_worker_timer_without_new_refusal() {
                         texels: None,
                         recycle: None,
                         touch_mask: 0,
+                        upload_skipped_while_unmapped: false,
                     },
                 );
             }
@@ -2301,6 +2313,7 @@ fn pending_remaps_recover_via_worker_timer_on_non_local_drop() {
                     texels: None,
                     recycle: None,
                     touch_mask: 0,
+                    upload_skipped_while_unmapped: false,
                 },
             );
             g.insert(dev_key, Some(p))

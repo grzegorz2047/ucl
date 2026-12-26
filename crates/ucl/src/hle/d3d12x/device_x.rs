@@ -381,6 +381,8 @@ struct GfxDesc([u8; GFX_DESC]);
 struct Base {
     desc: GfxDesc,
     shader_blobs: [Option<Arc<[u8]>>; 5],
+    /// The stages whose bytecode is on the shader shelf and not in `shader_blobs`.
+    shelved: [Option<real::ShelfRef>; 5],
     /// Whether this PSO was created with `D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS`.
     dynamic_depth_bias: bool,
     /// Original static `RasterizerState.{DepthBias, DepthBiasClamp, SlopeScaledDepthBias}`.
@@ -394,12 +396,18 @@ unsafe impl Send for Base {}
 unsafe impl Sync for Base {}
 
 impl Base {
-    /// Clone the pipeline description with stage shader pointers bound to `self.shader_blobs`
-    /// (valid for the lifetime of `&self`).
-    fn desc_with_owned_shaders(&self) -> GfxDesc {
+    /// Clone the pipeline description with stage shader pointers bound to the blobs returned with
+    /// it. None when a shader on the shelf cannot be read back.
+    fn desc_with_owned_shaders(&self) -> Option<(GfxDesc, [Option<Arc<[u8]>>; 5])> {
         let mut d = self.desc;
+        let mut blobs = self.shader_blobs.clone();
+        for (blob, shelved) in blobs.iter_mut().zip(&self.shelved) {
+            if let Some(r) = shelved {
+                *blob = Some(real::unshelve_shader(r)?);
+            }
+        }
         for (k, &o) in STAGES.iter().enumerate() {
-            match &self.shader_blobs[k] {
+            match &blobs[k] {
                 Some(blob) => {
                     d.0[o..o + 8].copy_from_slice(&(blob.as_ptr() as u64).to_le_bytes());
                     d.0[o + 8..o + 16].copy_from_slice(&(blob.len() as u64).to_le_bytes());
@@ -407,7 +415,7 @@ impl Base {
                 None => d.0[o..o + 16].fill(0),
             }
         }
-        d
+        Some((d, blobs))
     }
 }
 
@@ -436,19 +444,25 @@ fn rd64(d: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(d[o..o + 8].try_into().unwrap())
 }
 
-/// Intern each non-empty stage's shader bytecode; None when one is not readable.
-unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<[Option<Arc<[u8]>>; 5]> {
+/// Shelve or intern each non-empty stage's shader bytecode; None when one is not readable.
+#[allow(clippy::type_complexity)]
+unsafe fn stage_blobs(d: &[u8; GFX_DESC]) -> Option<([Option<Arc<[u8]>>; 5], [Option<real::ShelfRef>; 5])> {
     let mut blobs: [Option<Arc<[u8]>>; 5] = Default::default();
+    let mut shelved = [None; 5];
     for (k, &o) in STAGES.iter().enumerate() {
         let (p, n) = (rd64(d, o) as usize, rd64(d, o + 8) as usize);
         if p != 0 && n != 0 {
             if !crate::gpu::shader::readable(p, n) {
                 return None;
             }
-            blobs[k] = Some(real::shader_blob_for_base(std::slice::from_raw_parts(p as *const u8, n)));
+            let bytes = std::slice::from_raw_parts(p as *const u8, n);
+            shelved[k] = real::shelve_shader(bytes);
+            if shelved[k].is_none() {
+                blobs[k] = Some(real::shader_blob_for_base(bytes));
+            }
         }
     }
-    Some(blobs)
+    Some((blobs, shelved))
 }
 
 /// Remember a title graphics pipeline's description (not with stream output).
@@ -460,7 +474,7 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     if rd32(&d.0, SO_ENTRIES) != 0 {
         return;
     }
-    let Some(shader_blobs) = stage_blobs(&d.0) else { return };
+    let Some((shader_blobs, shelved)) = stage_blobs(&d.0) else { return };
     for &o in &STAGES {
         d.0[o..o + 16].fill(0);
     }
@@ -484,7 +498,7 @@ unsafe fn note_base(pso: *mut c_void, desc: *const c_void, dynamic_depth_bias: b
     let at = if elems.is_empty() { 0 } else { elems.as_ptr() as u64 };
     d.0[INPUT_LAYOUT..INPUT_LAYOUT + 8].copy_from_slice(&at.to_le_bytes());
     d.0[CACHED_PSO..CACHED_PSO + 16].fill(0);
-    let base = Arc::new(Base { desc: d, shader_blobs, dynamic_depth_bias, static_bias, _elems: elems, _names: names });
+    let base = Arc::new(Base { desc: d, shader_blobs, shelved, dynamic_depth_bias, static_bias, _elems: elems, _names: names });
     BASES.insert(pso as usize, base);
 }
 
@@ -570,6 +584,7 @@ pub(super) fn register_test_base(pso: usize, dynamic_depth_bias: bool, static_bi
     let base = Arc::new(Base {
         desc: GfxDesc([0u8; GFX_DESC]),
         shader_blobs: Default::default(),
+        shelved: [None; 5],
         dynamic_depth_bias,
         static_bias,
         _elems: Vec::new(),
@@ -662,7 +677,7 @@ pub(super) unsafe fn depth_bias_pso(dev: *mut c_void, base: usize, bias: DepthBi
         return Some(cached);
     }
     let b = BASES.get(base)?;
-    let mut d = b.desc_with_owned_shaders();
+    let (mut d, _shaders) = b.desc_with_owned_shaders()?;
     clear_dynamic_depth_bias(&mut d.0);
     bias.patch_desc(&mut d.0);
     let _raw_recipe = if super::pso_recipes::enabled() {
@@ -723,7 +738,7 @@ pub(super) unsafe extern "system" fn create_derived_pso_x(this: *mut c_void, bas
     if n > 64 || (n > 0 && (patches.is_null() || !crate::gpu::shader::readable(patches as usize, n * PATCH))) {
         return E_INVALIDARG;
     }
-    let mut d = b.desc_with_owned_shaders();
+    let Some((mut d, _shaders)) = b.desc_with_owned_shaders() else { return E_FAIL };
     for i in 0..n {
         let patch = &*(patches.add(i * PATCH) as *const [u8; PATCH]);
         match apply_patch(&mut d.0, patch) {
@@ -1724,9 +1739,11 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                     hr = try_commit(&default_heap, &mut used_castable);
                 }
                 if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
-                    super::vram::reclaim_under_pressure_for(this);
                     used_l0 = false;
-                    hr = try_commit(&default_heap, &mut used_castable);
+                    let again = || try_commit(&default_heap, &mut used_castable);
+                    if let Some(h) = super::vram::reclaim_and_retry_for(this, again, |h| *h >= 0) {
+                        hr = h;
+                    }
                 }
                 if hr >= 0 && !(*ppv).is_null() {
                     if let (Some((fmts, pc_state, overridden)), Some(d_ref), Some(r_ref)) = (
@@ -2119,6 +2136,9 @@ pub(super) unsafe extern "system" fn create_command_signature_x(this: *mut c_voi
             .with_raw_records(raw_records)
             .with_arg_types(arg_types_mask(&list));
         super::bind::note_indirect_signature(*ppv as usize, info);
+        if info.arg_types() & (1 << D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW.0) != 0 {
+            crate::hle::kernelx::window_use::writing_signature();
+        }
         if super::dred::dred_ei() {
             let slots = argument_layout(&list);
             let offsets = if info.address_args() { address_field_offsets(&slots) } else { Vec::new() };

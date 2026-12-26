@@ -401,3 +401,47 @@ fn remap_tables_keep_distinct_bindings_and_fresh_reads() {
     let args = [0u32, 8, 128].into_iter().flat_map(u32::to_le_bytes).collect::<Vec<_>>();
     assert_eq!(remap_trace(&layout, &args).0, [(128, 96)]);
 }
+
+#[test]
+fn uav_tables_visit_only_declared_uav_ranges_with_real_slot_base() {
+    let blob = build_rts0_with_tables(2, &[
+        &[(0, 4, 0), (1, 2, 4), (0, 3, u32::MAX), (1, 1, u32::MAX)],
+        &[(0, 8, 0)],
+    ]);
+    let layout = layout_from_blob(&blob).unwrap();
+    let args = [1024u32.to_le_bytes(), 2048u32.to_le_bytes()].concat();
+    let mut visited = Vec::new();
+    let mut reads = Vec::new();
+    layout.scan_uav_tables(
+        &args,
+        |offset, dst| {
+            reads.push((offset, dst.len()));
+            dst.fill(0);
+        },
+        |slot_base, slice| {
+            visited.push((slot_base, slice.len() / 32));
+        },
+    );
+    assert_eq!(reads, vec![(1024 + 4 * 32, 6 * 32)], "must read only spanning UAV range");
+    assert_eq!(visited, vec![(4, 2), (9, 1)], "must visit ONLY declared kind==1 UAV slots with real slot base");
+}
+
+#[test]
+fn close_failure_detail_records_first_case_and_counts_all() {
+    let _guard = super::super::list_x::CLOSE_FAILURE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let prev = super::super::list_x::snapshot_close_failures_for_test();
+    super::super::list_x::restore_close_failures_for_test((0, None));
+    let n1 = super::super::list_x::note_close_failure_detail("console_list", 0x1234, 0, 0x8007_0057u32 as i32);
+    let n2 = super::super::list_x::note_close_failure_detail("dma_list", 0x5678, 3, 0x8000_4005u32 as i32);
+    assert_eq!(n1, 1);
+    assert_eq!(n2, 2);
+    assert_eq!(super::super::list_x::close_failures(), 2);
+    let first = super::super::list_x::first_close_failure().expect("first close failure recorded");
+    assert!(first.contains("console_list"), "{first}");
+    assert!(first.contains("0x1234"), "{first}");
+    assert!(first.contains("type=0"), "{first}");
+    assert!(first.contains("0x80070057"), "{first}");
+    super::super::list_x::restore_close_failures_for_test(prev);
+}

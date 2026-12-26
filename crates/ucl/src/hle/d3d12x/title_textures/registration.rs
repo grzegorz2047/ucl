@@ -54,6 +54,7 @@ unsafe fn committed_allocation_bytes(device: *mut c_void, resource: *mut c_void,
 pub(super) fn update_lengths(t: &Table) {
     TEXTURES_LEN.store(t.by_res.len(), Ordering::Relaxed);
     CPU_TEXTURES_LEN.store(t.cpu_backed, Ordering::Relaxed);
+    SHADOWED_REVIVED.store(t.revived_shadowed_res.len(), Ordering::Release);
     STALE_PENDING_REMAPS_LEN.store(t.stale_pending_remaps.len(), Ordering::Release);
 }
 
@@ -156,6 +157,7 @@ pub(in crate::hle::d3d12x) unsafe fn register_with_reason(
         generation: 0,
         known: Default::default(),
         target: u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()) & 0x7 != 0,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let (hot_src, hot_bytes) = (e.src, e.tex.size() as usize);
     let to_unmap = {
@@ -246,6 +248,7 @@ pub(in crate::hle::d3d12x) unsafe fn register_gpu_owned(
         written_call: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let to_unmap = {
         let mut t = super::super::texture_cost::within(super::super::texture_cost::Part::TableWait, || TEXTURES.lock().unwrap());

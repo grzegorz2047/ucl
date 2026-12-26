@@ -50,3 +50,72 @@ fn marks_keep_to_their_window() {
     // a root view at an address with no buffer, with one, and outside the windows
     assert!(loose(&m, W + 3 * MB) && !loose(&m, W + 64 * MB + 5) && !loose(&m, W + 20 * MB));
 }
+
+thread_local! {
+    pub(super) static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[test]
+fn memory_nothing_is_known_to_have_written() {
+    let m = [Marks::new(W, 16 * MB)];
+    let title = [(W, 12 * MB)];
+    // zeros but for the last 4 MB
+    let zeros = [(W, 8 * MB)];
+    let size = |bytes: usize, pieces: usize| Size { bytes: bytes as u64, pieces: pieces as u64 };
+    let f = find(&m, &title, &zeros);
+    assert_eq!((f.spare, f.unknown), (size(8 * MB, 8 * MB), vec![(W + 8 * MB, 4 * MB)]));
+    mark(&m, W, 2 * MB, BUFFER);
+    mark(&m, W + 2 * MB, 2 * MB, BUFFER | WRITABLE);
+    mark(&m, W + 4 * MB, 1, CPU);
+    mark(&m, W + 8 * MB, MB, CPU);
+    mark(&m, W + 9 * MB, MB, WRITTEN);
+    mark(&m, W + 10 * MB, MB, BUFFER | WRITABLE);
+    mark(&m, W + 11 * MB, PAGE, BUFFER);
+    let f = find(&m, &title, &zeros);
+    assert_eq!(f.spare, size(6 * MB - PAGE, 4 * MB));
+    assert_eq!((f.spare_buffer, f.zero_writable, f.by_view), (size(2 * MB, 2 * MB), size(2 * MB, 2 * MB), size(MB, 0)));
+    assert_eq!(f.unknown, vec![(W + 11 * MB, MB)], "a buffer for reading does not explain what is there");
+}
+
+/// A new block that is zero already is not taken for one the CPU wrote, and what the CPU does write
+/// is seen before and after a look takes it from the write watch.
+#[test]
+fn the_write_watch_tells_a_new_block_from_a_written_one() {
+    use crate::hle::d3d12x::title_textures::{note_known_write, written_still};
+    let Some(u) = crate::gpu::uma::get() else { return crate::gpu::recomp::runner::skip_test("no unified memory") };
+    MEASURING.with(|m| m.set(true));
+    unsafe {
+        let p = u.alloc(4 * PAGE, PAGE).expect("block");
+        let at = p as usize;
+        note_known_write(at, 4 * PAGE);
+        std::ptr::write_bytes(p, 0, 4 * PAGE);
+        note_known_write(at, 4 * PAGE);
+        if written_still(at, 4 * PAGE).is_none_or(|w| !w.is_empty()) {
+            MEASURING.with(|m| m.set(false));
+            u.free(at);
+            return crate::gpu::recomp::runner::skip_test("no write watch, or looks run meanwhile");
+        }
+        zero(p, 4 * PAGE);
+        assert_eq!(written_still(at, 4 * PAGE), Some(vec![]), "zero already: not written");
+        *p.add(PAGE + 5) = 1;
+        assert_eq!(written_still(at, 4 * PAGE), Some(vec![at + PAGE]));
+        zero(p, 4 * PAGE);
+        assert!(std::slice::from_raw_parts(p, 4 * PAGE).iter().all(|&b| b == 0));
+        MEASURING.with(|m| m.set(false));
+        assert!(u.free(at));
+    }
+}
+
+#[test]
+fn the_map_has_marks_and_content() {
+    let m = [Marks::new(W, 4 * PAGE)];
+    mark(&m, W + PAGE, 1, WRITTEN | ROOT);
+    let dir = std::env::temp_dir().join(format!("ucl-zero-map-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::env::set_var("UCL_ZERO_MAP", &dir);
+    save_map(&m, &[(W, 3 * PAGE)], &[(W, PAGE)], &[(W - PAGE, 2 * PAGE)]);
+    std::env::remove_var("UCL_ZERO_MAP");
+    let got = std::fs::read(dir.join(format!("{W:x}-0.bin"))).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(got, [0xc0, 0x74, 0x60, 0]);
+}

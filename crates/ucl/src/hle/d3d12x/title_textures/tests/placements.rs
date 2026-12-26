@@ -29,6 +29,7 @@ fn overlapping_placements_retire_superseded_entries() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut tbl = Table::new();
     // Two adjacent placed 16 KiB textures + one placed 64 KiB texture after them.
@@ -445,6 +446,7 @@ fn gpu_owned_alias_generations_restore_the_previous_address_owner() {
         written_call: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut t = Table::new();
     t.insert(1, entry(true));
@@ -491,6 +493,7 @@ fn the_count_of_cpu_backed_textures_follows_the_table() {
         generation: 0,
         known: Default::default(),
         target: false,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut t = Table::new();
     let (mut x, mut seen) = (0x2545_F491_4F6C_DD1Du64, [0usize; 4]);
@@ -553,6 +556,7 @@ fn gpu_owned_textures_do_not_populate_coarse_watch_or_src_pieces() {
         generation: 0,
         known: Default::default(),
         target: !cpu_backed,
+        dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None,
     };
     let mut t = Table::new();
     let gpu_va = 0x4000_0000usize;
@@ -571,4 +575,465 @@ fn gpu_owned_textures_do_not_populate_coarse_watch_or_src_pieces() {
     let _ = t.remove(0x1002);
     assert!(t.coarse.is_empty());
     assert!(t.touched_by(&[cpu_va]).is_empty());
+}
+
+#[test]
+fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
+    let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+        let Ok(adapter) = factory.EnumAdapters1(0) else {
+            println!("SKIPPED superseded_unmapped_target: no adapter");
+            return;
+        };
+        if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
+            println!("SKIPPED superseded_unmapped_target: software adapter");
+            return;
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev);
+        let Some(dev) = dev else {
+            println!("SKIPPED superseded_unmapped_target: no D3D12 device");
+            return;
+        };
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if dev
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                &mut opts as *mut _ as *mut c_void,
+                std::mem::size_of_val(&opts) as u32,
+            )
+            .is_err()
+            || opts.ResourceHeapTier.0 < 2
+            || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+        {
+            println!("SKIPPED superseded_unmapped_target: tiled tier < 2");
+            return;
+        }
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let Some(uma) = crate::gpu::uma::get() else {
+            println!("SKIPPED superseded_unmapped_target: no UMA");
+            return;
+        };
+        let Some(base) = uma.alloc(4usize << 20, 0x1_0000).map(|p| p as usize) else {
+            println!("SKIPPED superseded_unmapped_target: UMA alloc failed");
+            return;
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let place_tex = |va: usize, desc: &[u8; 0x38]| -> ID3D12Resource {
+            let mut p = std::ptr::null_mut();
+            let hr = super::super::super::device_x::create_placed_resource_x(
+                dev.as_raw(),
+                va as u64,
+                desc.as_ptr(),
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                std::ptr::null(),
+                riid,
+                &mut p,
+            );
+            assert!(hr >= 0 && !p.is_null(), "CreatePlacedResourceX failed: {hr:#x}");
+            ID3D12Resource::from_raw(p)
+        };
+        let write_tiled = |va: usize, desc: &[u8; 0x38], seed: u8| {
+            let tex = xg::Texture::new(desc).unwrap();
+            let s = tex.texels().unwrap();
+            let bytes = std::slice::from_raw_parts_mut(va as *mut u8, tex.size() as usize);
+            bytes.fill(0);
+            for slice in 0..s.array as usize {
+                let dst = &mut bytes[slice * s.chain.slice_bytes..(slice + 1) * s.chain.slice_bytes];
+                for (m, l) in s.chain.levels.iter().enumerate() {
+                    let pat: Vec<u8> = (0..l.width * l.height * s.bpe as usize)
+                        .map(|k| seed.wrapping_add((k * 13) as u8))
+                        .collect();
+                    s.chain.tile_level(dst, m, slice, &pat);
+                }
+            }
+        };
+        let read_sub = |r: &ID3D12Resource, sub: u32| -> Vec<u8> {
+            let rd = r.GetDesc();
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+            dev.GetCopyableFootprints(&rd, sub, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: total,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
+            let rb = rb.unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().unwrap();
+            own_work(|| {
+                super::super::super::vram::before_execute(&queue);
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                texture::wait(&dev, &queue).unwrap();
+            });
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let mut out = Vec::with_capacity(rows as usize * row_bytes as usize);
+            for y in 0..rows as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    (p as *const u8).add(y * fp.Footprint.RowPitch as usize),
+                    row_bytes as usize,
+                ));
+            }
+            rb.Unmap(0, None);
+            out
+        };
+
+        let old_desc = console_desc(3, 256, 256, 1, 1, 28, 0x109); // 256 KiB
+        let old_res = place_tex(base, &old_desc);
+        let old_raw = old_res.as_raw() as usize;
+        write_tiled(base, &old_desc, 0x11);
+        refresh(queue.as_raw());
+        let want_11 = subresources(base, &xg::Texture::new(&old_desc).unwrap()).swap_remove(0).data;
+        assert_eq!(read_sub(&old_res, 0), want_11);
+
+        // Queue new CPU bytes, then unmap `old_res` directly in `vram::Pages` to simulate the
+        // completed `HeldUnmap` race while `old_res` stays live in `TEXTURES::by_res`.
+        write_tiled(base, &old_desc, 0x5A);
+        let want_5a = subresources(base, &xg::Texture::new(&old_desc).unwrap()).swap_remove(0).data;
+        let existed = super::super::super::placements::register_for_test(old_raw, base);
+        let dev_key = dev.as_raw() as usize;
+        super::super::super::vram::force_unmapped_for_test(dev_key, old_raw);
+
+        // Let `refresh` itself hit `upload_rounds` -> `vram::pin_upload_if_mapped(old_raw)`:
+        // must skip (0 bytes uploaded, no blind RETRY push) and record `upload_skipped_while_unmapped`.
+        let retry_before = retry_len_for_test();
+        let bytes_before = uploaded_bytes_for_test();
+        refresh(queue.as_raw());
+        assert_eq!(retry_len_for_test(), retry_before, "unmapped skip must not spin in RETRY");
+        assert_eq!(uploaded_bytes_for_test(), bytes_before, "unmapped skip must upload 0 bytes");
+        assert!(
+            super::super::super::vram::upload_skipped_while_unmapped_for_test(dev_key, old_raw),
+            "refresh must have hit the unmapped skip path in upload_rounds"
+        );
+
+        // Now remap `old_res` — must call `note_vram_tiles_rebound` -> whole re-upload pending.
+        let outcome = super::super::super::vram::remap_if_unmapped(&old_res);
+        assert_eq!(outcome, super::super::super::vram::RemapOutcome::Mapped);
+        assert!(
+            !super::super::super::vram::upload_skipped_while_unmapped_for_test(dev_key, old_raw),
+            "remap must clear upload_skipped_while_unmapped"
+        );
+        let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&old_raw).is_some_and(|e| e.pending);
+        assert!(pending_after_remap, "remap after unmapped skip must queue whole re-upload");
+
+        // First refresh uploads ALL 0x5A bytes once.
+        refresh(queue.as_raw());
+        let bytes_after_first = uploaded_bytes_for_test();
+        assert!(bytes_after_first > bytes_before, "first refresh after remap must upload bytes");
+        assert_eq!(read_sub(&old_res, 0), want_5a, "all bytes must upload after remap");
+        let pending_after_upload = TEXTURES.lock().unwrap().by_res.get(&old_raw).is_some_and(|e| e.pending);
+        assert!(!pending_after_upload, "re-upload must complete in one refresh");
+
+        // Second refresh without CPU writes must NOT re-upload.
+        refresh(queue.as_raw());
+        assert_eq!(
+            uploaded_bytes_for_test(),
+            bytes_after_first,
+            "second refresh without CPU writes must upload 0 extra bytes"
+        );
+
+        super::super::super::placements::unregister_for_test(old_raw, existed);
+        drop(old_res);
+    }
+}
+
+/// Regression for #4155 (`36780e3`): a CPU-backed UAV target (`e.cpu_backed && e.target &&
+/// !e.gpu_written`) whose pixels were written by the GPU (not recorded copies) must survive an
+/// unmap + remap cycle when no CPU upload was skipped while unmapped. When a CPU upload *was*
+/// skipped while unmapped, remap emits `WholeIncludeTarget` so the new CPU bytes still land.
+#[test]
+fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skipped() {
+    let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::Graphics::Dxgi::*;
+    unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
+        let Ok(adapter) = factory.EnumAdapters1(0) else {
+            println!("SKIPPED superseded_uav_target: no adapter");
+            return;
+        };
+        if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
+            println!("SKIPPED superseded_uav_target: software adapter");
+            return;
+        }
+        let mut dev: Option<ID3D12Device> = None;
+        let _ = D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_11_0, &mut dev);
+        let Some(dev) = dev else {
+            println!("SKIPPED superseded_uav_target: no D3D12 device");
+            return;
+        };
+        let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if dev
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS,
+                &mut opts as *mut _ as *mut c_void,
+                std::mem::size_of_val(&opts) as u32,
+            )
+            .is_err()
+            || opts.ResourceHeapTier.0 < 2
+            || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+        {
+            println!("SKIPPED superseded_uav_target: tiled tier < 2");
+            return;
+        }
+        super::super::super::real::adopt(dev.as_raw(), super::super::super::real::Kind::Device);
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let Some(uma) = crate::gpu::uma::get() else {
+            println!("SKIPPED superseded_uav_target: no UMA");
+            return;
+        };
+        let Some(base) = uma.alloc(4usize << 20, 0x1_0000).map(|p| p as usize) else {
+            println!("SKIPPED superseded_uav_target: UMA alloc failed");
+            return;
+        };
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const windows_sys::core::GUID;
+        let mk_uav_desc = |w: u64, h: u32| {
+            let mut d = console_desc(3, w, h, 1, 1, 28, 0x109);
+            d[0x30..0x34].copy_from_slice(&4u32.to_le_bytes()); // ALLOW_UNORDERED_ACCESS
+            d
+        };
+        let place_uav = |va: usize, desc: &[u8; 0x38]| -> ID3D12Resource {
+            let pc: D3D12_RESOURCE_DESC = std::ptr::read_unaligned(
+                super::super::super::device_x::pc_resource_desc(desc).as_ptr() as *const _,
+            );
+            let bytes = xg::Texture::new(desc).unwrap().size();
+            let mut p = std::ptr::null_mut();
+            let hr = super::super::super::vram::place(
+                dev.as_raw(),
+                va,
+                &pc,
+                D3D12_RESOURCE_STATE_COMMON.0 as u32,
+                std::ptr::null(),
+                Some(bytes),
+                riid,
+                &mut p,
+            )
+            .expect("vram::place must accept UAV 2D texture");
+            assert!(hr >= 0 && !p.is_null(), "vram::place failed: {hr:#x}");
+            ID3D12Resource::from_raw(p)
+        };
+        let write_tiled = |va: usize, desc: &[u8; 0x38], seed: u8| {
+            let tex = xg::Texture::new(desc).unwrap();
+            let s = tex.texels().unwrap();
+            let bytes = std::slice::from_raw_parts_mut(va as *mut u8, tex.size() as usize);
+            bytes.fill(0);
+            for slice in 0..s.array as usize {
+                let dst = &mut bytes[slice * s.chain.slice_bytes..(slice + 1) * s.chain.slice_bytes];
+                for (m, l) in s.chain.levels.iter().enumerate() {
+                    let pat: Vec<u8> = (0..l.width * l.height * s.bpe as usize)
+                        .map(|k| seed.wrapping_add((k * 13) as u8))
+                        .collect();
+                    s.chain.tile_level(dst, m, slice, &pat);
+                }
+            }
+        };
+        let read_sub = |r: &ID3D12Resource, sub: u32| -> Vec<u8> {
+            let rd = r.GetDesc();
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+            dev.GetCopyableFootprints(&rd, sub, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: total,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
+            let rb = rb.unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().unwrap();
+            own_work(|| {
+                super::super::super::vram::before_execute(&queue);
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                texture::wait(&dev, &queue).unwrap();
+            });
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let mut out = Vec::with_capacity(rows as usize * row_bytes as usize);
+            for y in 0..rows as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    (p as *const u8).add(y * fp.Footprint.RowPitch as usize),
+                    row_bytes as usize,
+                ));
+            }
+            rb.Unmap(0, None);
+            out
+        };
+
+        let uav_desc = mk_uav_desc(256, 256); // 256 KiB (4 pages)
+        let uav_res = place_uav(base, &uav_desc);
+        let uav_raw = uav_res.as_raw() as usize;
+        register(dev.as_raw(), uav_res.as_raw(), base, &uav_desc, D3D12_RESOURCE_STATE_COMMON)
+            .expect("register small UAV target");
+        {
+            let t = TEXTURES.lock().unwrap();
+            let e = t.by_res.get(&uav_raw).expect("uav registered");
+            assert!(e.cpu_backed && e.target && !e.gpu_written && e.placed);
+        }
+
+        // Initial CPU upload: 0x11.
+        write_tiled(base, &uav_desc, 0x11);
+        refresh(queue.as_raw());
+        let want_11 = subresources(base, &xg::Texture::new(&uav_desc).unwrap()).swap_remove(0).data;
+        assert_eq!(read_sub(&uav_res, 0), want_11);
+
+        // GPU UAV clear (no recorded CopyTextureRegion -> `e.gpu_written` stays false!).
+        let cpu_heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let gpu_heap: ID3D12DescriptorHeap = dev
+            .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })
+            .unwrap();
+        let cpu_h = cpu_heap.GetCPUDescriptorHandleForHeapStart();
+        let gpu_h = gpu_heap.GetGPUDescriptorHandleForHeapStart();
+        dev.CreateUnorderedAccessView(&uav_res, None, None, cpu_h);
+        dev.CreateUnorderedAccessView(&uav_res, None, None, gpu_heap.GetCPUDescriptorHandleForHeapStart());
+        let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+        let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+        let barrier = |before, after| D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                    pResource: std::mem::transmute_copy(&uav_res),
+                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    StateBefore: before,
+                    StateAfter: after,
+                }),
+            },
+            ..Default::default()
+        };
+        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+        list.SetDescriptorHeaps(&[Some(gpu_heap.clone())]);
+        list.ClearUnorderedAccessViewFloat(gpu_h, cpu_h, &uav_res, &[1.0, 0.0, 1.0, 1.0], &[]);
+        list.ResourceBarrier(&[barrier(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON)]);
+        list.Close().unwrap();
+        own_work(|| {
+            super::super::super::vram::before_execute(&queue);
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            texture::wait(&dev, &queue).unwrap();
+        });
+        let want_magenta: Vec<u8> = [0xFFu8, 0x00, 0xFF, 0xFF].repeat(256 * 256);
+        assert_eq!(read_sub(&uav_res, 0), want_magenta, "UAV clear must fill target");
+        {
+            let t = TEXTURES.lock().unwrap();
+            let e = t.by_res.get(&uav_raw).unwrap();
+            assert!(!e.gpu_written && !e.pending);
+        }
+
+        // Overlapping GPU-owned resource keeps the 4 shared physical pages alive across unmap/remap.
+        let holder_desc = mk_uav_desc(512, 256); // 512 KiB
+        let holder_res = place_uav(base, &holder_desc);
+        let existed = super::super::super::placements::register_for_test(uav_raw, base);
+        let dev_key = dev.as_raw() as usize;
+
+        // Case 1: unmap + remap with NO skipped CPU upload -> GPU magenta pattern MUST survive.
+        super::super::super::vram::force_unmapped_for_test(dev_key, uav_raw);
+        assert_eq!(
+            super::super::super::vram::remap_if_unmapped(&uav_res),
+            super::super::super::vram::RemapOutcome::Mapped
+        );
+        let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending);
+        assert!(!pending_after_remap, "remap without skipped CPU upload must not overwrite e.target");
+        refresh(queue.as_raw());
+        assert_eq!(
+            read_sub(&uav_res, 0),
+            want_magenta,
+            "GPU-written UAV target must survive unmap+remap without skipped CPU upload"
+        );
+
+        // Case 2: CPU write + unmapped skip + remap -> WholeIncludeTarget uploads 0x5A.
+        write_tiled(base, &uav_desc, 0x5A);
+        let want_5a = subresources(base, &xg::Texture::new(&uav_desc).unwrap()).swap_remove(0).data;
+        super::super::super::vram::force_unmapped_for_test(dev_key, uav_raw);
+        refresh(queue.as_raw());
+        assert!(super::super::super::vram::upload_skipped_while_unmapped_for_test(dev_key, uav_raw));
+        assert_eq!(
+            super::super::super::vram::remap_if_unmapped(&uav_res),
+            super::super::super::vram::RemapOutcome::Mapped
+        );
+        assert!(
+            TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending),
+            "remap after skipped CPU upload must re-upload e.target"
+        );
+        refresh(queue.as_raw());
+        assert_eq!(read_sub(&uav_res, 0), want_5a);
+
+        super::super::super::placements::unregister_for_test(uav_raw, existed);
+        forget(uav_raw);
+        drop(holder_res);
+        drop(uav_res);
+    }
 }

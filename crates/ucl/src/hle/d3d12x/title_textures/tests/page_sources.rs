@@ -215,7 +215,7 @@ fn a_shadowed_texture_whose_pages_change_is_counted_once_it_is_uncovered() {
     d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
     d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
     let tex = Arc::new(xg::Texture::new(&d).unwrap());
-    let entry = |va: usize| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, in_view: false, paged: true, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
+    let entry = |va: usize| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, in_view: false, paged: true, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None };
     let change = || Some((1, vec![(0, 4096)]));
     for uncovered in [true, false] {
         let (mut t, mut count) = (Table::new(), 0);
@@ -251,7 +251,7 @@ fn an_uncovered_texture_without_a_cpu_side_is_not_pending() {
     d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
     d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
     let tex = Arc::new(xg::Texture::new(&d).unwrap());
-    let entry = |va: usize, cpu_backed: bool| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, in_view: false, paged: false, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed, placed: true, unmapped: false, generation: 0, known: Default::default(), target: false };
+    let entry = |va: usize, cpu_backed: bool| Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va, src: va, in_gpu_view: false, in_view: false, paged: false, tex: tex.clone(), states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed, placed: true, unmapped: false, generation: 0, known: Default::default(), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None };
     for cpu_backed in [true, false] {
         let mut t = Table::new();
         assert_eq!(t.insert(1, entry(VA, cpu_backed)), (0, vec![]));
@@ -291,7 +291,7 @@ fn a_lazily_mapped_page_in_a_gpu_view_is_its_own_source() {
         d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
         d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
         let tex = Arc::new(xg::Texture::new(&d).unwrap());
-        let mut e = Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va: at, src: mirror_source(at), in_gpu_view: true, in_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false };
+        let mut e = Entry { device: 0, committed_bytes: 0, committed_reason: CommittedReason::None, va: at, src: mirror_source(at), in_gpu_view: true, in_view: false, paged: false, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, gpu_writers: Vec::new(), cpu_backed: true, placed: false, unmapped: false, generation: 0, known: Default::default(), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None };
         assert_eq!(e.src, cpu + 0x2_0000);
         assert!(!recheck_source(&mut e), "nothing changed yet");
         assert_eq!(kernelx::MapTitlePhysicalPages(at as *mut c_void, 1, 0, 4, pages.as_mut_ptr()) as usize, at);

@@ -64,7 +64,7 @@ fn format_process_memory_breakdown(
     let local_mb = owner.local.map_or(0, |s| mb(s.usage));
     let non_local_other_mb = owner.non_local.map_or(0, |s| mb(s.usage).saturating_sub(uma_mb));
     format!(
-        "process memory breakdown: priv {} MB, ws {} MB, page_faults +{} ({}/s), avail_phys {} MB, sys_commit {}/{} MB; commit_owners(UMA {} MB [used {} peak {}], sparse_cpu {} MB, d3d12_heaps {} MB [local {}, non_local_other {}], other {} MB); live_psos {} ({:.1} MiB DXIL), retained {} (unused_60f {}, unused_600f {})",
+        "process memory breakdown: priv {} MB, ws {} MB, page_faults +{} ({}/s), avail_phys {} MB, sys_commit {}/{} MB; commit_owners(UMA {} MB [used {} peak {}], sparse_cpu {} MB, d3d12_heaps {} MB [local {}, non_local_other {}], other {} MB); live_psos {} ({:.1} MiB DXIL), retained {} (unused_60f {}, unused_600f {}); ucl_heap_live {} MB",
         mb(proc_mem.private_bytes),
         mb(proc_mem.working_set_bytes),
         fault_delta,
@@ -85,6 +85,7 @@ fn format_process_memory_breakdown(
         retained_reals,
         unused_60_frames,
         unused_600_frames,
+        mb(crate::alloc_guard::sites::live_bytes()),
     )
 }
 
@@ -126,7 +127,56 @@ fn non_console_graphics(graphics: &str) -> Option<&'static str> {
     d3d12x.then_some("null")
 }
 
+struct PeekLog {
+    entries: Vec<(usize, usize)>,
+    last: Vec<Option<Vec<Option<u64>>>>,
+}
+
+impl PeekLog {
+    fn from_env_str(v: &str) -> Self {
+        let entries = crate::hle::kernelx::page_log::parse_peek(v);
+        let last = vec![None; entries.len()];
+        Self { entries, last }
+    }
+
+    fn is_enabled(&self) -> bool {
+        !self.entries.is_empty()
+    }
+
+    fn poll_lines(&mut self, base: usize) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (idx, &(at, n)) in self.entries.iter().enumerate() {
+            let words: Vec<Option<u64>> = (0..n)
+                .map(|i| {
+                    let p = base.checked_add(at)?.checked_add(i.checked_mul(8)?)?;
+                    if crate::gpu::shader::readable(p, 8) {
+                        Some(unsafe { (p as *const u64).read_unaligned() })
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if self.last[idx].as_ref() != Some(&words) {
+                self.last[idx] = Some(words.clone());
+                let formatted = words
+                    .iter()
+                    .map(|w| match w {
+                        Some(v) => format!("{v:x}"),
+                        None => "?".into(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                lines.push(format!("peek (2 s) image+{at:#x}: {formatted}"));
+            }
+        }
+        lines
+    }
+}
+
 pub fn host_main(boot_path: &Path) -> i32 {
+    if std::env::var("UCL_HEAP_SITES").is_ok_and(|v| v.trim() == "1") {
+        crate::alloc_guard::sites::start();
+    }
     let mut boot: Boot = match std::fs::read_to_string(boot_path).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string())) {
         Ok(b) => b,
         Err(e) => {
@@ -172,6 +222,16 @@ pub fn host_main(boot_path: &Path) -> i32 {
     }
     if std::env::var_os("UCL_DIRECT_DXIL").is_none() && !boot.config.direct_dxil.is_empty() {
         std::env::set_var("UCL_DIRECT_DXIL", &boot.config.direct_dxil);
+    }
+    // `UCL_VKD3D_ENV=NAME:value,NAME:value`: settings of vkd3d-proton for a host that hands us only
+    // our own variables (the console's test profile). Before d3d12 loads; what is set already wins.
+    if let Ok(list) = std::env::var("UCL_VKD3D_ENV") {
+        for (name, value) in list.split(',').filter_map(|e| e.trim().split_once(':')) {
+            if name.starts_with("VKD3D_") && std::env::var_os(name).is_none() {
+                std::env::set_var(name, value);
+                crate::xlog_info!("vkd3d-proton: {name}={value}");
+            }
+        }
     }
     if std::env::var_os("VKD3D_FEATURE_LEVEL").is_none() && !boot.config.vkd3d_feature_level.trim().is_empty() {
         let fl = boot.config.vkd3d_feature_level.trim();
@@ -274,7 +334,15 @@ pub fn host_main(boot_path: &Path) -> i32 {
     let view_at = crate::hle::d3d12x::real::view_at_sampler_enabled();
     let watch_u32 = crate::watch_u32::enabled();
     let hard_reclaim = crate::hle::d3d12x::hard_vram_reclaim_enabled();
-    if activity || pressure || local_budget || view_at || watch_u32 || hard_reclaim {
+    let mut peek_log_state = PeekLog::from_env_str(&std::env::var("UCL_PEEK_LOG").unwrap_or_default());
+    let peek_log = peek_log_state.is_enabled();
+    if peek_log {
+        crate::xlog_info!(
+            "UCL_PEEK_LOG: watching {} range(s) every 2 s (logged on change)",
+            peek_log_state.entries.len()
+        );
+    }
+    if activity || pressure || local_budget || view_at || watch_u32 || hard_reclaim || peek_log {
         let name = if activity {
             "ucl-activity"
         } else if pressure {
@@ -285,6 +353,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
             "ucl-view-at"
         } else if watch_u32 {
             "ucl-watch-u32"
+        } else if peek_log {
+            "ucl-peek-log"
         } else {
             "ucl-vram-reclaim"
         };
@@ -298,6 +368,8 @@ pub fn host_main(boot_path: &Path) -> i32 {
             };
             let mut last = activity.then(snap);
             let mut last_looks = activity.then(crate::hle::d3d12x::sparse::look_counters);
+            let mut last_table_targets = crate::hle::d3d12x::bind::table_target_stats_snapshot();
+            let mut last_unknown_copy_size = 0u64;
             let mut pressure_turn = 0u64;
             let pressure_started_at = std::time::Instant::now();
             let mut cost = crate::hle::api_cost::totals();
@@ -307,7 +379,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
             let mut last_mem_queries = crate::hle::kernelx::MemoryQuerySnapshot::default();
             let mut activity_ticks = 0u64;
             let sampler_started_at = std::time::Instant::now();
-            const OTHER_MEM_SWEEP_SECS: [u64; 2] = [60, 300];
+            const OTHER_MEM_SWEEP_SECS: [u64; 5] = [60, 300, 420, 540, 640];
             let mut next_other_sweep_idx = 0usize;
             let mut last_tick = std::time::Instant::now();
             let mut last_breakdown_at = std::time::Instant::now();
@@ -394,6 +466,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
                         crate::xlog_info!("{line}");
                     }
                 }
+                if peek_log {
+                    if let Some(m) = crate::modules::main_module() {
+                        for line in peek_log_state.poll_lines(m.base) {
+                            crate::xlog_info!("{line}");
+                        }
+                    }
+                }
                 if !activity { continue }
                 let now = snap();
                 let d: Vec<u64> = now.iter().zip(last.take().unwrap()).map(|(a, b)| a - b).collect();
@@ -402,11 +481,38 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10]
                 );
                 crate::hle::dstorage::log_destination_trace();
+                crate::hle::dstorage::log_verify();
+                crate::hle::dstorage::log_idle_state();
+                crate::hle::d3d12x::log_readback_check();
                 let looks = crate::hle::d3d12x::sparse::look_counters();
                 crate::xlog_info!("{}", crate::hle::d3d12x::sparse::look_line(
                     crate::hle::d3d12x::sparse::look_delta(looks, last_looks.unwrap()), 2,
                 ));
                 last_looks = Some(looks);
+                let tt = crate::hle::d3d12x::bind::table_target_stats_snapshot();
+                let (dh, dm, dns, dr) = (
+                    tt.0.saturating_sub(last_table_targets.0),
+                    tt.1.saturating_sub(last_table_targets.1),
+                    tt.2.saturating_sub(last_table_targets.2),
+                    tt.3.saturating_sub(last_table_targets.3),
+                );
+                last_table_targets = tt;
+                if dh + dm > 0 {
+                    crate::xlog_info!(
+                        "table targets (2 s): {dh} hits, {dm} misses ({:.2} ms scan), {dr} recorded",
+                        dns as f64 / 1e6
+                    );
+                }
+                if crate::hle::d3d12x::unbound_write_check::on() {
+                    let total_unk = crate::hle::d3d12x::unbound_write_check::unknown_copy_size_skipped();
+                    if total_unk > last_unknown_copy_size {
+                        let delta = total_unk - last_unknown_copy_size;
+                        last_unknown_copy_size = total_unk;
+                        crate::xlog_info!(
+                            "D3D12.X: unbound-write: copy destination size unknown, not VA-checked ({total_unk}, +{delta})"
+                        );
+                    }
+                }
                 // the time the title's threads spent in some of UCL's calls
                 let spent = crate::hle::api_cost::totals();
                 let calls = crate::hle::api_cost::all_threads_summary_parts(&spent, &cost);
@@ -452,6 +558,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     budget_text += &format!("; system commit {} of {} MB", mb(commit), mb(commit_limit));
                     warn_low_commit(commit, commit_limit, private, local);
                 }
+                budget_text += &format!("; ucl_heap_live {} MB", mb(crate::alloc_guard::sites::live_bytes()));
                 crate::xlog_info!(
                     "memory: {} MB committed by the process; video memory {} MB local, {} MB non-local; target pages {} MB (pools {} MB); arenas {} MB in use, {} MB made; sparse pools {} MB ({} MB mapped){budget_text}",
                     mb(private),
@@ -516,7 +623,19 @@ pub fn host_main(boot_path: &Path) -> i32 {
                 }
                 last_mem_queries = mem_queries;
                 activity_ticks = activity_ticks.wrapping_add(1);
+                if activity_ticks % 5 == 0 {
+                    if let Some(sc_line) = crate::hle::d3d12x::vram::small_committed_gauge_line() {
+                        crate::xlog_info!("{sc_line}");
+                    }
+                    if let Some(lh_line) = crate::hle::d3d12x::late_release_list_holds_line() {
+                        crate::xlog_info!("{lh_line}");
+                    }
+                }
                 if activity_ticks % 30 == 0 {
+                    let from = std::time::Instant::now();
+                    if let Some(line) = crate::hle::d3d12x::vram::deferred_memory_census() {
+                        crate::xlog_info!("{line} (counted in {} ms)", from.elapsed().as_millis());
+                    }
                     if let Some(coh_line) = crate::hle::d3d12x::coherent_hot_slices_status_line() {
                         crate::xlog_info!("{coh_line}");
                     }
@@ -555,6 +674,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     if let Some(hist_line) = crate::hle::d3d12x::title_textures::committed_histogram_line() {
                         crate::xlog_info!("{hist_line}");
                     }
+                    if let Some(dead_line) = crate::hle::d3d12x::title_textures::dead_memory_classes_line() {
+                        crate::xlog_info!("{dead_line}");
+                    }
                 }
                 if crate::hle::d3d12x::memory_report::va_sweep::other_mem_sweep_enabled()
                     && next_other_sweep_idx < OTHER_MEM_SWEEP_SECS.len()
@@ -563,8 +685,13 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     let tag = format!("{}s", OTHER_MEM_SWEEP_SECS[next_other_sweep_idx]);
                     next_other_sweep_idx += 1;
                     let sweep = crate::hle::d3d12x::memory_report::va_sweep::capture();
-                    for line in sweep.format_lines(&tag) {
+                    for line in sweep.format_lines(&tag).into_iter().chain(crate::alloc_guard::sites::lines(40)) {
                         crate::xlog_info!("{line}");
+                    }
+                    if next_other_sweep_idx == 1 && crate::hle::d3d12x::memory_report::va_sweep::content_enabled() {
+                        if let Some(line) = sweep.content_line(&tag) {
+                            crate::xlog_info!("{line}");
+                        }
                     }
                 }
                 // past the budget Windows moves the process's video memory off the card and
@@ -580,6 +707,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
             crate::xlog_warn!("D3D12.X: could not start the activity/pressure sampler: {e}");
         }
     }
+    // The title's memory that holds zeros and that nothing uses gives its memory back.
+    crate::hle::kernelx::window_use::idle::start();
+    crate::hle::kernelx::window_use::strangers::start();
     // Background zero-page memory scanner (`UCL_TRACE_ZERO_SCAN=off|window|full`, default `off`).
     // Decoupled from `UCL_ACTIVITY` so performance/diagnostic runs never pay background
     // `ReadProcessMemory` page-fault overhead unless explicitly requested.

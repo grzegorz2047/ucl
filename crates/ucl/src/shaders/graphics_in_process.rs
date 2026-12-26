@@ -13,8 +13,11 @@ pub(super) fn build_graphics_in_process(
 ) -> Result<PhaseSummary, String> {
     use crate::hle::d3d12x::real;
     let (done_before, total_before) = (progress.done.load(Ordering::Relaxed), progress.total.load(Ordering::Relaxed));
+    let (compiled_before, cached_before, waiting_before) = progress.phase_counts();
     progress.done.store(0, Ordering::Relaxed);
     progress.total.store(buildable.len(), Ordering::Relaxed);
+    progress.reset_phase_counts();
+    progress.waiting.store(buildable.len(), Ordering::Relaxed);
     progress.workers.store(1, Ordering::Relaxed);
     progress.graphics.store(true, Ordering::Relaxed);
     let gfx_windows = windows;
@@ -83,6 +86,12 @@ pub(super) fn build_graphics_in_process(
                     if ok {
                         let d = made.fetch_add(1, Ordering::Relaxed) + 1;
                         progress.done.store(d, Ordering::Relaxed);
+                        let v = verified.load(Ordering::Relaxed);
+                        let hits = real::driver_cache_stats().0.saturating_sub(cache_before.0) as usize;
+                        let cached_now = v.saturating_add(hits).min(d);
+                        progress.cached.store(cached_now, Ordering::Relaxed);
+                        progress.compiled.store(d.saturating_sub(cached_now), Ordering::Relaxed);
+                        progress.waiting.store(buildable.len().saturating_sub(d), Ordering::Relaxed);
                     } else {
                         refused.fetch_add(1, Ordering::Relaxed);
                     }
@@ -104,6 +113,9 @@ pub(super) fn build_graphics_in_process(
     progress.workers.store(0, Ordering::Relaxed);
     progress.total.store(total_before, Ordering::Relaxed);
     progress.done.store(done_before, Ordering::Relaxed);
+    progress.compiled.store(compiled_before, Ordering::Relaxed);
+    progress.cached.store(cached_before, Ordering::Relaxed);
+    progress.waiting.store(waiting_before, Ordering::Relaxed);
     let (made, verified) = result?;
     let cache_after = real::driver_cache_stats();
     let from_disk = cache_after.0.saturating_sub(cache_before.0);
@@ -176,6 +188,8 @@ pub(in crate) fn run_graphics_job_in_process(
     let device = real::PreparedDevice::new(pipelines.dev);
     let mut lib_guard = PipelineLibraryGuard(true);
     let device_raw = device.raw();
+    let cache_before = real::driver_cache_stats();
+    let verified = AtomicUsize::new(0);
     let threads = parallel.clamp(1, 32).min(ready.len().max(1));
     let next = AtomicUsize::new(0);
     let made = Mutex::new(0usize);
@@ -204,6 +218,7 @@ pub(in crate) fn run_graphics_job_in_process(
                 })).unwrap_or(false);
                 let ok = if let Some(book) = &book {
                     if !pipeline_library::building() && book.can_defer(key) {
+                        verified.fetch_add(1, Ordering::Relaxed);
                         true
                     } else {
                         let (ok, files) = warm_replay::capture(run);
@@ -214,7 +229,14 @@ pub(in crate) fn run_graphics_job_in_process(
                 if ok {
                     let mut m = made.lock().unwrap();
                     *m += 1;
-                    if let Err(e) = progress.complete_corpus(*m) {
+                    let d = *m;
+                    let v = verified.load(Ordering::Relaxed);
+                    let hits = real::driver_cache_stats().0.saturating_sub(cache_before.0) as usize;
+                    let cached_now = v.saturating_add(hits).min(d);
+                    progress.cached.store(cached_now, Ordering::Relaxed);
+                    progress.compiled.store(d.saturating_sub(cached_now), Ordering::Relaxed);
+                    progress.waiting.store(count.saturating_sub(d), Ordering::Relaxed);
+                    if let Err(e) = progress.complete_corpus(d) {
                         error.lock().unwrap().get_or_insert(e);
                         break;
                     }

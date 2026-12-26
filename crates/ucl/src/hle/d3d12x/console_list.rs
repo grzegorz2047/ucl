@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::core::Interface;
@@ -98,6 +98,9 @@ pub struct Layout {
     /// None retains the full scan for layouts that cannot be narrowed.
     #[doc(hidden)]
     pub remap_tables: Option<Box<[RemapTable]>>,
+    /// Exact declared `D3D12_DESCRIPTOR_RANGE_TYPE_UAV` (`kind == 1`) slots only.
+    #[doc(hidden)]
+    pub uav_tables: Option<Box<[RemapTable]>>,
 }
 
 const CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED: u32 = 0x400;
@@ -276,6 +279,7 @@ pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKin
     let mut kinds = Vec::with_capacity(n);
     let mut table_slots = Vec::with_capacity(n);
     let mut remaps = Vec::new();
+    let mut uav_tables = Vec::new();
     // the parameters go into user SGPRs in order while each fits whole; from the first one
     // that does not, the rest go to the table (packed from its start) – as the console's
     // compiler expects them (HANDOFF: root argument binding). Under FORCE_MEMORY_BASED_ABI every
@@ -314,6 +318,9 @@ pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKin
             if let Some(table) = remap::Table::plan(at, ty, &rts0, version, pay) {
                 remaps.push(table);
             }
+            if let Some(uav_t) = remap::Table::plan_uav(at, ty, &rts0, version, pay) {
+                uav_tables.push(uav_t);
+            }
         }
         l.size = size;
         l.params.push(p);
@@ -326,6 +333,9 @@ pub fn layout_metadata_from_blob(blob: &[u8]) -> Option<(Layout, Vec<RootViewKin
             || remaps.len() != l.params.iter().filter(|p| matches!(p, Param::Table { .. })).count())
     {
         l.remap_tables = Some(remaps.into_boxed_slice());
+    }
+    if !uav_tables.is_empty() {
+        l.uav_tables = Some(uav_tables.into_boxed_slice());
     }
     Some((l, kinds, table_slots))
 }
@@ -754,6 +764,7 @@ unsafe extern "system" fn cl_release(this: *mut c_void) -> u32 {
     if left == 0 {
         super::title_textures::forget_list_closed(obj);
         if let Some(st) = LISTS.lock().unwrap().as_mut().and_then(|m| m.remove(&obj)) {
+            super::list_x::clear_list_named_resources(st.pc);
             free_uma(&st.uma);
             let release: unsafe extern "system" fn(usize) -> u32 = std::mem::transmute(pc_vtable_call(st.pc, 2));
             release(st.pc);
@@ -794,6 +805,7 @@ unsafe extern "system" fn cl_reset(this: *mut c_void, allocator: *mut c_void, ps
         return crate::util::E_FAIL;
     };
     super::title_textures::forget_list_closed(obj);
+    super::list_x::clear_list_named_resources(pc);
     // what the previous recording left in unified memory lives until its allocator resets
     if !blocks.is_empty() {
         PENDING.lock().unwrap().get_or_insert_with(HashMap::new).entry(old_alloc).or_default().extend(blocks);
@@ -866,13 +878,36 @@ unsafe extern "system" fn cl_set_descriptor_heaps(this: *mut c_void, n: u32, hea
 /// #26 ResourceBarrier(n, barriers): D3D12_RESOURCE_BARRIER, 32 bytes each
 unsafe extern "system" fn cl_resource_barrier(this: *mut c_void, n: u32, barriers: *const [u32; 8]) {
     let mut w = vec![TRANSITIONS_MARKER, n];
+    let mut named = Vec::new();
     for k in 0..n as usize {
-        w.extend_from_slice(&*barriers.add(k));
+        let b = *barriers.add(k);
+        match b[0] {
+            0 | 2 => {
+                let r = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                if r != 0 { named.push(r); }
+            }
+            1 => {
+                let r0 = (b[2] as u64 | (b[3] as u64) << 32) as usize;
+                let r1 = (b[4] as u64 | (b[5] as u64) << 32) as usize;
+                if r0 != 0 { named.push(r0); }
+                if r1 != 0 { named.push(r1); }
+            }
+            _ => {}
+        }
+        w.extend_from_slice(&b);
+    }
+    if !named.is_empty() {
+        if let Some(pc) = with_list(this as usize, |st| st.pc) {
+            super::list_x::note_list_named_many_use(pc, &named, super::late_release::list_use::BARRIER);
+        }
     }
     push(this as usize, &w);
 }
 /// #15 CopyBufferRegion(dst, dst offset, src, src offset, bytes)
 unsafe extern "system" fn cl_copy_buffer_region(this: *mut c_void, dst: usize, dst_off: u64, src: usize, src_off: u64, n: u64) {
+    if let Some(pc) = with_list(this as usize, |st| st.pc) {
+        super::list_x::note_list_named_many_use(pc, &[dst, src], super::late_release::list_use::COPY);
+    }
     let mut w = vec![COPY_BUFFER_MARKER];
     for v in [dst as u64, dst_off, src as u64, src_off, n] {
         w.extend([v as u32, (v >> 32) as u32]);
@@ -884,6 +919,9 @@ unsafe extern "system" fn cl_copy_buffer_region(this: *mut c_void, dst: usize, d
 unsafe fn clear_uav(this: *mut c_void, float: bool, gpu: u64, cpu: u64, res: usize, values: *const u32, rects: u32) {
     if rects != 0 {
         crate::xlog_warn!("console list: ClearUnorderedAccessView with {rects} rectangles – clearing the whole view");
+    }
+    if let Some(pc) = with_list(this as usize, |st| st.pc) {
+        super::list_x::note_list_named_use(pc, res, super::late_release::list_use::COPY);
     }
     let mut w = vec![CLEAR_UAV_MARKER, float as u32];
     for v in [gpu, cpu, res as u64] {
@@ -901,10 +939,17 @@ unsafe extern "system" fn cl_clear_uav_float(this: *mut c_void, gpu: u64, cpu: u
 /// #85 CopyTextureRegion(dst location, x, y, z, src location, box) – 48-byte
 /// D3D12_TEXTURE_COPY_LOCATION, 24-byte D3D12_BOX
 unsafe extern "system" fn cl_copy_texture_region(this: *mut c_void, dst: *const [u32; 12], x: u32, y: u32, z: u32, src: *const [u32; 12], bx: *const [u32; 6]) {
+    let dst_w = *dst;
+    let src_w = *src;
+    let dst_res = (dst_w[0] as u64 | (dst_w[1] as u64) << 32) as usize;
+    let src_res = (src_w[0] as u64 | (src_w[1] as u64) << 32) as usize;
+    if let Some(pc) = with_list(this as usize, |st| st.pc) {
+        super::list_x::note_list_named_many_use(pc, &[dst_res, src_res], super::late_release::list_use::COPY);
+    }
     let mut w = vec![COPY_TEXTURE_MARKER];
-    w.extend_from_slice(&*dst);
+    w.extend_from_slice(&dst_w);
     w.extend([x, y, z]);
-    w.extend_from_slice(&*src);
+    w.extend_from_slice(&src_w);
     w.push(!bx.is_null() as u32);
     w.extend_from_slice(&bx.as_ref().copied().unwrap_or([0; 6]));
     push(this as usize, &w);
@@ -1052,6 +1097,55 @@ pub fn recorded_words(obj: *mut c_void) -> Vec<u32> {
     .unwrap_or_default()
 }
 
+/// Counters for `COPY_TEXTURE_MARKER` and `TRANSITIONS_MARKER` deferred-resource resolutions
+/// during `console_list::close()` playback (`rev#4180` (f)).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ConsoleListCopyStats {
+    pub total: u64,
+    pub deferred_any: u64,
+    pub deferred_dst: u64,
+    pub deferred_src: u64,
+    pub deferred_skipped: u64,
+    pub deferred_barriers: u64,
+    pub deferred_barriers_skipped: u64,
+}
+
+static COPY_TOTAL: AtomicU64 = AtomicU64::new(0);
+static COPY_DEFERRED_ANY: AtomicU64 = AtomicU64::new(0);
+static COPY_DEFERRED_DST: AtomicU64 = AtomicU64::new(0);
+static COPY_DEFERRED_SRC: AtomicU64 = AtomicU64::new(0);
+static COPY_DEFERRED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static BARRIER_DEFERRED_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static BARRIER_DEFERRED_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
+pub(in crate::hle::d3d12x) fn copy_stats() -> ConsoleListCopyStats {
+    ConsoleListCopyStats {
+        total: COPY_TOTAL.load(Ordering::Relaxed),
+        deferred_any: COPY_DEFERRED_ANY.load(Ordering::Relaxed),
+        deferred_dst: COPY_DEFERRED_DST.load(Ordering::Relaxed),
+        deferred_src: COPY_DEFERRED_SRC.load(Ordering::Relaxed),
+        deferred_skipped: COPY_DEFERRED_SKIPPED.load(Ordering::Relaxed),
+        deferred_barriers: BARRIER_DEFERRED_RESOLVED.load(Ordering::Relaxed),
+        deferred_barriers_skipped: BARRIER_DEFERRED_SKIPPED.load(Ordering::Relaxed),
+    }
+}
+
+pub(in crate::hle::d3d12x) fn log_shutdown_summary() {
+    let s = copy_stats();
+    if s.total > 0 || s.deferred_barriers > 0 || s.deferred_barriers_skipped > 0 {
+        crate::xlog_info!(
+            "D3D12.X: console_list summary: copies={} (deferred_any={} dst={} src={} skipped={}), deferred_barriers={} (skipped={})",
+            s.total,
+            s.deferred_any,
+            s.deferred_dst,
+            s.deferred_src,
+            s.deferred_skipped,
+            s.deferred_barriers,
+            s.deferred_barriers_skipped
+        );
+    }
+}
+
 /// What `close` produced (for tests and logs).
 #[derive(Debug, Default, Clone)]
 pub struct Translation {
@@ -1135,17 +1229,15 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
     // created with the first translated pipeline (without one every dispatch is skipped)
     let rs = super::real::abi_rs_cached().and_then(|p| ID3D12RootSignature::from_raw_borrowed(&p).cloned());
     let uma_va = super::real::uma_gpu_va();
-    let u = crate::gpu::uma::get().ok_or("no UMA")?;
-    if uma_va == 0 {
-        return Err("the UMA buffer is not open on the GPU".into());
-    }
-    // the whole recording is replayed into the PC list here: its transitions of textures kept
-    // in step are these
+    let u = crate::gpu::uma::get();
+    // the whole recording is replayed into the PC list here: its transitions and writes of
+    // textures kept in step are these
     super::list_x::clear_texture_transitions(st.pc);
+    super::list_x::clear_texture_writes(st.pc);
     super::dred::reset(st.pc as *mut c_void);
     super::submit_markers::begin_list(st.pc as *mut c_void, list.GetType(), super::submit_markers::Origin::Title);
     let windows = super::real::uma_window_vas();
-    let checked_windows = if super::va_checks::on() { u.shader_windows().min(4) } else { 0 };
+    let checked_windows = if super::va_checks::on() { u.map_or(0, |u| u.shader_windows().min(4)) } else { 0 };
     let list_pc = st.pc;
     let va = |p: usize, pso_raw: usize| match super::real::uma_va_of(p) {
         Some(v) => v,
@@ -1238,10 +1330,138 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         super::list_x::note_texture_transitions(st.pc, &t);
                     }
                     for c in b.chunks_exact(4).filter(|c| c[0] as u32 == 0) {
-                        super::placements::note_use(c[1] as usize);
+                        let r = c[1] as usize;
+                        let cr = super::barrier_groups::cached_castable_barrier_info(r).canonical_or(r);
+                        super::list_x::record_target_use_with_kind(st.pc, cr, super::late_release::list_use::BARRIER);
+                        super::placements::note_use(cr);
                     }
-                    list.ResourceBarrier(std::slice::from_raw_parts(b.as_ptr() as *const D3D12_RESOURCE_BARRIER, m));
-                    super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Barrier);
+                    if super::vram::any_deferred() {
+                        // Resolve deferred placeholder handles at playback (not recording); keep
+                        // backing COM refs alive until `ResourceBarrier` returns without touching
+                        // the borrowed `ManuallyDrop` fields inside the raw barrier words.
+                        let mut kept_barriers: Vec<ID3D12Resource> = Vec::new();
+                        let mut emitted: Vec<[u64; 4]> = Vec::with_capacity(m);
+                        for raw in b.chunks_exact(4) {
+                            let mut c = [raw[0], raw[1], raw[2], raw[3]];
+                            let ty = c[0] as u32;
+                            match ty {
+                                0 => {
+                                    let flags = (c[0] >> 32) as u32;
+                                    let r = c[1] as usize;
+                                    let sub = c[2] as u32;
+                                    let before = (c[2] >> 32) as u32;
+                                    let after = c[3] as u32;
+                                    // 5C: leave castable aliases untouched here rather than rewriting
+                                    // to primary without `resource_barrier_x`'s reconcile step.
+                                    // Known gap (console_list is off by default): aliases are copied
+                                    // through the primary while their barriers stay on the placeholder.
+                                    if r != 0
+                                        && super::vram::is_deferred(r)
+                                        && super::vram::castable_alias_primary_format(r).is_none()
+                                    {
+                                        let map_all = (before | after) & super::vram::DEFERRED_WRITE_STATES != 0;
+                                        let why = super::vram::barrier_why(flags, sub, before, after);
+                                        if let Some(real) = super::vram::materialize_deferred(r, map_all, why) {
+                                            super::list_x::note_list_named_use(st.pc, real.as_raw() as usize, super::late_release::list_use::BARRIER);
+                                            c[1] = real.as_raw() as u64;
+                                            kept_barriers.push(real);
+                                            BARRIER_DEFERRED_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                                            emitted.push(c);
+                                        } else {
+                                            BARRIER_DEFERRED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                            out.skipped += 1;
+                                        }
+                                    } else {
+                                        emitted.push(c);
+                                    }
+                                }
+                                1 => {
+                                    let mut ok = true;
+                                    for slot in &mut c[1..3] {
+                                        let r = *slot as usize;
+                                        if r != 0
+                                            && super::vram::is_deferred(r)
+                                            && super::vram::castable_alias_primary_format(r).is_none()
+                                        {
+                                            if let Some(real) = super::vram::materialize_deferred(r, false, super::vram::MaterializeWhy::Barrier) {
+                                                super::list_x::note_list_named_use(st.pc, real.as_raw() as usize, super::late_release::list_use::BARRIER);
+                                                *slot = real.as_raw() as u64;
+                                                kept_barriers.push(real);
+                                                BARRIER_DEFERRED_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                                            } else {
+                                                BARRIER_DEFERRED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                                out.skipped += 1;
+                                                ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if ok {
+                                        emitted.push(c);
+                                    }
+                                }
+                                2 => {
+                                    let r = c[1] as usize;
+                                    if r != 0
+                                        && super::vram::is_deferred(r)
+                                        && super::vram::castable_alias_primary_format(r).is_none()
+                                    {
+                                        if let Some(real) = super::vram::materialize_deferred(r, true, super::vram::MaterializeWhy::Barrier) {
+                                            super::list_x::note_list_named_use(st.pc, real.as_raw() as usize, super::late_release::list_use::BARRIER);
+                                            c[1] = real.as_raw() as u64;
+                                            kept_barriers.push(real);
+                                            BARRIER_DEFERRED_RESOLVED.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            // Downgrade failed UAV barrier to a global UAV barrier.
+                                            c[1] = 0;
+                                            BARRIER_DEFERRED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    emitted.push(c);
+                                }
+                                _ => emitted.push(c),
+                            }
+                        }
+                        if !emitted.is_empty() {
+                            if super::vram::check_deferred_placeholder_enabled() {
+                                let ltype = list.GetType().0;
+                                for c in &emitted {
+                                    match c[0] as u32 {
+                                        0 => super::vram::check_pc_resource_not_placeholder("console_list::transitions_deferred", ltype, "transition", c[1] as usize),
+                                        1 => {
+                                            super::vram::check_pc_resource_not_placeholder("console_list::transitions_deferred", ltype, "alias_before", c[1] as usize);
+                                            super::vram::check_pc_resource_not_placeholder("console_list::transitions_deferred", ltype, "alias_after", c[2] as usize);
+                                        }
+                                        2 => super::vram::check_pc_resource_not_placeholder("console_list::transitions_deferred", ltype, "uav", c[1] as usize),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            list.ResourceBarrier(std::slice::from_raw_parts(
+                                emitted.as_ptr() as *const D3D12_RESOURCE_BARRIER,
+                                emitted.len(),
+                            ));
+                            super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Barrier);
+                        }
+                        drop(kept_barriers);
+                    } else {
+                        if super::vram::check_deferred_placeholder_enabled() {
+                            let ltype = list.GetType().0;
+                            for c in b.chunks_exact(4).take(m) {
+                                match c[0] as u32 {
+                                    0 => super::vram::check_pc_resource_not_placeholder("console_list::transitions", ltype, "transition", c[1] as usize),
+                                    1 => {
+                                        super::vram::check_pc_resource_not_placeholder("console_list::transitions", ltype, "alias_before", c[1] as usize);
+                                        super::vram::check_pc_resource_not_placeholder("console_list::transitions", ltype, "alias_after", c[2] as usize);
+                                    }
+                                    2 => super::vram::check_pc_resource_not_placeholder("console_list::transitions", ltype, "uav", c[1] as usize),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        list.ResourceBarrier(std::slice::from_raw_parts(b.as_ptr() as *const D3D12_RESOURCE_BARRIER, m));
+                        super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Barrier);
+                    }
                 }
                 out.barriers += n as u32;
                 at += 2 + 8 * n;
@@ -1249,7 +1469,10 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 let q = |k: usize| get(1 + 2 * k) as u64 | (get(2 + 2 * k) as u64) << 32;
                 let (dst, src) = (q(0) as *mut c_void, q(2) as *mut c_void);
                 if let (Some(d), Some(s)) = (ID3D12Resource::from_raw_borrowed(&dst), ID3D12Resource::from_raw_borrowed(&src)) {
-                    list.CopyBufferRegion(d, q(1), s, q(3), q(4));
+                    super::list_x::note_list_named_many_use(st.pc, &[dst as usize, src as usize], super::late_release::list_use::COPY);
+                    let dst_off = q(1) + super::real::buffer_delta(dst as usize);
+                    let src_off = q(3) + super::real::buffer_delta(src as usize);
+                    list.CopyBufferRegion(d, dst_off, s, src_off, q(4));
                     super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Copy);
                     out.copies += 1;
                 } else {
@@ -1266,8 +1489,13 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                         // a view of a depth buffer's twin is cleared through the twin (as a direct
                         // list's clear: `list_x::clear_uav`); bit-zero clears on unbacked lazy
                         // twins are elided cleanly.
-                        match super::list_x::uav_clear_target(st.pc, res as usize, Some(g), Some(values), get(1) != 0) {
+                        let orig_res = super::barrier_groups::cached_castable_barrier_info(res as usize).canonical_or(res as usize);
+                        super::target_uses::note_on(st.pc as *mut c_void, orig_res, super::target_uses::By::ConsoleList);
+                        match super::list_x::uav_clear_target(st.pc, orig_res, Some(g), Some(values), get(1) != 0) {
                             super::list_x::UavClearTarget::Resource(target) => {
+                                if target != orig_res {
+                                    super::target_uses::note_on(st.pc as *mut c_void, target, super::target_uses::By::ConsoleList);
+                                }
                                 let t = target as *mut c_void;
                                 if let Some(r) = ID3D12Resource::from_raw_borrowed(&t) {
                                     let (gh, ch) = (D3D12_GPU_DESCRIPTOR_HANDLE { ptr: g.pc_gpu_uav }, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: c.pc_uav as usize });
@@ -1295,6 +1523,7 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 }
                 at += 12;
             } else if w0 == COPY_TEXTURE_MARKER {
+                const _: () = assert!(std::mem::size_of::<D3D12_TEXTURE_COPY_LOCATION>() == 48);
                 // aligned copies of the two 48-byte locations and the box (borrowed pointers)
                 let loc = |from: usize| -> [u64; 6] {
                     let mut b = [0u64; 6];
@@ -1302,20 +1531,201 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                     std::ptr::copy_nonoverlapping(src.as_ptr() as *const u8, b.as_mut_ptr() as *mut u8, 4 * src.len());
                     b
                 };
-                let (dst, src) = (loc(1), loc(16));
+                let (dst_words, src_words) = (loc(1), loc(16));
+                let (dx, dy, dz) = (get(13), get(14), get(15));
+                let has_box = get(28) != 0;
                 let bx: [u32; 6] = [get(29), get(30), get(31), get(32), get(33), get(34)];
-                let (pd, ps) = (dst[0] as *mut c_void, src[0] as *mut c_void);
+                let (pd, ps) = (dst_words[0] as *mut c_void, src_words[0] as *mut c_void);
                 if ID3D12Resource::from_raw_borrowed(&pd).is_some() && ID3D12Resource::from_raw_borrowed(&ps).is_some() {
-                    list.CopyTextureRegion(
-                        dst.as_ptr() as *const D3D12_TEXTURE_COPY_LOCATION,
-                        get(13),
-                        get(14),
-                        get(15),
-                        src.as_ptr() as *const D3D12_TEXTURE_COPY_LOCATION,
-                        if get(28) != 0 { Some(bx.as_ptr() as *const D3D12_BOX) } else { None },
-                    );
-                    super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Copy);
-                    out.copies += 1;
+                    let (orig_dst, orig_src) = (pd as usize, ps as usize);
+                    let mut d: D3D12_TEXTURE_COPY_LOCATION = std::mem::transmute(dst_words);
+                    let mut s: D3D12_TEXTURE_COPY_LOCATION = std::mem::transmute(src_words);
+                    if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                        d.Anonymous.PlacedFootprint.Offset += super::real::buffer_delta(orig_dst);
+                    }
+                    if s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                        s.Anonymous.PlacedFootprint.Offset += super::real::buffer_delta(orig_src);
+                    }
+                    COPY_TOTAL.fetch_add(1, Ordering::Relaxed);
+                    super::target_uses::note_on(st.pc as *mut c_void, orig_dst, super::target_uses::By::ConsoleList);
+                    super::target_uses::note_on(st.pc as *mut c_void, orig_src, super::target_uses::By::ConsoleList);
+                    let dst_canon = super::barrier_groups::cached_castable_barrier_info(orig_dst).canonical_or(orig_dst);
+                    let src_canon = super::barrier_groups::cached_castable_barrier_info(orig_src).canonical_or(orig_src);
+                    super::list_x::record_target_use_with_kind(st.pc, dst_canon, super::late_release::list_use::COPY);
+                    super::list_x::record_target_use_with_kind(st.pc, src_canon, super::late_release::list_use::COPY);
+                    super::placements::note_use(dst_canon);
+                    super::placements::note_use(src_canon);
+
+                    // Resolve deferred placeholder textures at playback (never at recording) so
+                    // placeholder size/format mismatches cannot poison command-list Close().
+                    let mut real_dst: Option<ID3D12Resource> = None;
+                    let mut real_src: Option<ID3D12Resource> = None;
+                    let (mut dst_deferred, mut src_deferred) = (false, false);
+                    let (mut dst_failed, mut src_failed) = (false, false);
+                    let box_opt = has_box.then_some(D3D12_BOX {
+                        left: bx[0],
+                        top: bx[1],
+                        front: bx[2],
+                        right: bx[3],
+                        bottom: bx[4],
+                        back: bx[5],
+                    });
+                    if s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+                        super::vram::note_copy_source_read(orig_src, Some(s.Anonymous.SubresourceIndex));
+                    }
+                    if super::vram::any_deferred()
+                        && s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                        && super::vram::is_deferred(orig_src)
+                    {
+                        src_deferred = true;
+                        let castable_fmt = super::vram::castable_alias_primary_format(orig_src);
+                        match super::vram::materialize_deferred(orig_src, false, super::vram::MaterializeWhy::Copy) {
+                            Some(real) => {
+                                super::list_x::note_list_named_use(st.pc, real.as_raw() as usize, super::late_release::list_use::COPY);
+                                std::ptr::write(&mut s.pResource as *mut _ as *mut usize, real.as_raw() as usize);
+                                real_src = Some(real);
+                                if let Some(pfmt) = castable_fmt {
+                                    if d.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                                        d.Anonymous.PlacedFootprint.Footprint.Format = pfmt;
+                                    }
+                                }
+                            }
+                            None => src_failed = true,
+                        }
+                    }
+                    let dst_desc_opt = if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+                        super::vram::deferred_desc(orig_dst).or_else(|| {
+                            let p = orig_dst as *mut c_void;
+                            ID3D12Resource::from_raw_borrowed(&p).map(|r| r.GetDesc())
+                        })
+                    } else {
+                        None
+                    };
+                    let partial_on_sub = dst_desc_opt.as_ref().map_or(true, |dd| {
+                        super::list_x::copy_texture_region_is_partial(
+                            dd,
+                            d.Anonymous.SubresourceIndex,
+                            dx,
+                            dy,
+                            dz,
+                            &s,
+                            orig_src,
+                            box_opt.as_ref(),
+                        )
+                    });
+                    let dst_multi_sub = dst_desc_opt
+                        .as_ref()
+                        .is_some_and(|dd| super::vram::desc_subresource_count(dd) > 1);
+                    if !src_failed
+                        && super::vram::any_deferred()
+                        && d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                        && super::vram::is_deferred(orig_dst)
+                    {
+                        dst_deferred = true;
+                        let castable_fmt = super::vram::castable_alias_primary_format(orig_dst);
+                        match super::vram::materialize_deferred_gpu_write(orig_dst, partial_on_sub || dst_multi_sub) {
+                            Some(real) => {
+                                super::list_x::note_list_named_use(st.pc, real.as_raw() as usize, super::late_release::list_use::COPY);
+                                std::ptr::write(&mut d.pResource as *mut _ as *mut usize, real.as_raw() as usize);
+                                real_dst = Some(real);
+                                if let Some(pfmt) = castable_fmt {
+                                    if s.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                                        s.Anonymous.PlacedFootprint.Footprint.Format = pfmt;
+                                    }
+                                }
+                            }
+                            None => dst_failed = true,
+                        }
+                    }
+                    if dst_deferred {
+                        COPY_DEFERRED_DST.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if src_deferred {
+                        COPY_DEFERRED_SRC.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if dst_deferred || src_deferred {
+                        COPY_DEFERRED_ANY.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if dst_failed || src_failed {
+                        COPY_DEFERRED_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                        out.skipped += 1;
+                        static SKIP_LOG: AtomicU32 = AtomicU32::new(0);
+                        if SKIP_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                            crate::xlog_warn!(
+                                "console list: skipped CopyTextureRegion with unresolved deferred resource (dst={orig_dst:#x} failed={dst_failed}, src={orig_src:#x} failed={src_failed})"
+                            );
+                        }
+                    } else {
+                        if dst_deferred || src_deferred {
+                            static DEFER_LOG: AtomicU32 = AtomicU32::new(0);
+                            if DEFER_LOG.fetch_add(1, Ordering::Relaxed) < 8 {
+                                let fmt_loc = |l: &D3D12_TEXTURE_COPY_LOCATION, orig: usize| -> String {
+                                    let p: *mut c_void = std::mem::transmute_copy(&l.pResource);
+                                    let va = super::title_textures::address(orig);
+                                    if l.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
+                                        let fp = l.Anonymous.PlacedFootprint;
+                                        format!(
+                                            "fp(orig={orig:#x} real={p:p} va={va:?} off={:#x} {}x{}x{} fmt={} pitch={})",
+                                            fp.Offset, fp.Footprint.Width, fp.Footprint.Height, fp.Footprint.Depth, fp.Footprint.Format.0, fp.Footprint.RowPitch
+                                        )
+                                    } else {
+                                        let desc = ID3D12Resource::from_raw_borrowed(&p).map(|r| r.GetDesc());
+                                        let shape = desc.map_or_else(
+                                            || "?".into(),
+                                            |desc| format!("{}x{}x{} mips={} fmt={}", desc.Width, desc.Height, desc.DepthOrArraySize, desc.MipLevels, desc.Format.0),
+                                        );
+                                        format!("sub{}(orig={orig:#x} real={p:p} va={va:?} {shape})", l.Anonymous.SubresourceIndex)
+                                    }
+                                };
+                                crate::xlog_info!(
+                                    "console list: deferred CopyTextureRegion (dst_def={dst_deferred} src_def={src_deferred}): dst={} <- src={} at=({dx},{dy},{dz}) box={:?}",
+                                    fmt_loc(&d, orig_dst),
+                                    fmt_loc(&s, orig_src),
+                                    has_box.then_some(bx)
+                                );
+                            }
+                        }
+                        let dst_ptr: usize = std::mem::transmute_copy(&d.pResource);
+                        let src_ptr: usize = std::mem::transmute_copy(&s.pResource);
+                        let src_origin = if has_box { (bx[0], bx[1], bx[2]) } else { (0, 0, 0) };
+                        let identity_self_copy = d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                            && s.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX
+                            && dst_ptr != 0
+                            && dst_ptr == src_ptr
+                            && d.Anonymous.SubresourceIndex == s.Anonymous.SubresourceIndex
+                            && (dx, dy, dz) == src_origin;
+                        if !identity_self_copy {
+                            if d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX {
+                                let overwrites_whole =
+                                    d.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX && !partial_on_sub;
+                                super::list_x::note_texture_write_with_whole(
+                                    st.pc,
+                                    orig_dst,
+                                    d.Anonymous.SubresourceIndex,
+                                    overwrites_whole,
+                                );
+                            }
+                            if super::vram::check_deferred_placeholder_enabled() {
+                                let ltype = list.GetType().0;
+                                super::vram::check_pc_resource_not_placeholder("console_list::copy_texture_region", ltype, "dst", dst_ptr);
+                                super::vram::check_pc_resource_not_placeholder("console_list::copy_texture_region", ltype, "src", src_ptr);
+                            }
+                            let bx_ptr = if has_box { bx.as_ptr() as *const D3D12_BOX } else { std::ptr::null() };
+                            if !super::list_x::copy_texture_region_realigned(list_pc as *mut c_void, &d, dx, dy, dz, &s, bx_ptr) {
+                                list.CopyTextureRegion(
+                                    &d,
+                                    dx,
+                                    dy,
+                                    dz,
+                                    &s,
+                                    if has_box { Some(bx_ptr) } else { None },
+                                );
+                            }
+                            super::submit_markers::note_op(list_pc as *mut c_void, super::submit_markers::OpKind::Copy);
+                            out.copies += 1;
+                        }
+                    }
+                    drop((real_dst, real_src));
                 } else {
                     out.skipped += 1;
                 }
@@ -1336,6 +1746,10 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
                 at += 4;
                 match pso {
                     Some(p) if (*p).translated => {
+                        let u = u.ok_or("no UMA")?;
+                        if uma_va == 0 {
+                            return Err("the UMA buffer is not open on the GPU".into());
+                        }
                         // a pipeline still being built in the background is waited for; if
                         // the background translation failed, skip instead of binding UCL's
                         // ABI root signature onto the stand-in
@@ -1473,7 +1887,12 @@ pub unsafe fn close(obj: *mut c_void) -> Result<Translation, String> {
         crate::xlog_warn!("console list: unknown record {w:#010x} (word {at}) – rest skipped");
     }
     super::submit_markers::end_list(list.as_raw());
-    list.Close().map_err(|e| format!("Close: {e}"))?;
+    if let Err(e) = list.Close() {
+        if !super::real::is_adopted(list_pc as *mut c_void) {
+            super::list_x::note_close_failure_detail("console_list", list_pc, list.GetType().0, e.code().0);
+        }
+        return Err(format!("Close: {e}"));
+    }
     super::title_textures::note_list_closed(obj);
     Ok(out)
 }

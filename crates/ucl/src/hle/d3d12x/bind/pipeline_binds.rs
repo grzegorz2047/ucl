@@ -60,6 +60,7 @@ fn install_tracked_pipeline_state(
         std::mem::replace(&mut s.resolution, resolution)
     });
     drop(old_resolution);
+    super::super::unbound_write_check::stamp_pso(this as usize, pso);
 }
 
 /// The native pipeline a SetPipelineState of `pso` binds now from its retained `resolution`

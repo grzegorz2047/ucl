@@ -1441,6 +1441,11 @@ unsafe fn classify_backing(dev_raw: *mut c_void, res: usize) -> (BackingKind, u6
     if let Some(bytes) = super::super::super::small_tex::placed_bytes_of(res) {
         return (BackingKind::SmallTex, bytes);
     }
+    if super::super::super::vram::is_small_tex_deferred(res) {
+        let bytes = super::super::super::vram::deferred_materialized_backing_of(res)
+            .map_or(0, |(_, b)| b);
+        return (BackingKind::SmallTex, bytes);
+    }
     if super::super::super::vram::is_deferred(res) {
         if let Some((committed, bytes)) = super::super::super::vram::deferred_materialized_backing_of(res) {
             return (
@@ -1500,6 +1505,8 @@ pub(super) unsafe fn resource_at_pinned(
         match reg.lookup_hit_untracked(&key) {
             LookupHit::Hit(r) => {
                 HITS.fetch_add(1, Ordering::Relaxed);
+                drop(made);
+                super::super::super::title_textures::revive_on_view_at_hit(r, &x);
                 return ViewAtLease { res: r, leased: false };
             }
             LookupHit::CachedFailure => {
@@ -1518,6 +1525,8 @@ pub(super) unsafe fn resource_at_pinned(
         match reg.lookup_hit(&key, now, idle, take_lease, pin_on_hit) {
             LookupHit::Hit(r) => {
                 HITS.fetch_add(1, Ordering::Relaxed);
+                drop(made);
+                super::super::super::title_textures::revive_on_view_at_hit(r, &x);
                 return ViewAtLease { res: r, leased: take_lease };
             }
             LookupHit::CachedFailure => {

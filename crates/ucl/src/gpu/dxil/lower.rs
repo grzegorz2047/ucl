@@ -423,6 +423,10 @@ pub struct Lw {
     pub cur_img_ssamp_nonuniform: bool,
     /// Heap windows read without a branch (`recomp::HEAP_FLAT`; compute and two-pass mesh programs).
     pub heap_flat: bool,
+    /// Accesses into the view windows look at the ready mask (`recomp::PART_GUARD`).
+    pub part_guard: bool,
+    /// The ready mask, loaded once in the entry block.
+    pub part_mask: Option<[Value; 4]>,
     pub res: Option<RawUav>,
     /// the buffer format table (`FMT_INFO`), created on first use
     pub fmt_table: Option<Value>,

@@ -146,7 +146,7 @@ impl Names {
 }
 
 /// Exact number of live shared-heap descriptor slots currently naming `res` (O(1) sharded lookup).
-pub(super) fn live_name_count(res: usize) -> usize {
+pub(in crate::hle::d3d12x) fn live_name_count(res: usize) -> usize {
     NAMES.get().map_or(0, |n| n.live_count(res))
 }
 
@@ -236,6 +236,11 @@ pub(super) fn names() -> &'static Names {
     NAMES.get_or_init(|| Names::new(GLOBAL_MAX as usize))
 }
 
+/// What the descriptor at index `i` of the shared heap names (0: nothing).
+pub(in crate::hle::d3d12x) fn name_at(i: u32) -> usize {
+    NAMES.get().map_or(0, |n| n.name(i))
+}
+
 /// The PC resource `res` is destroyed next: every descriptor of the shared heap that still names
 /// it becomes the null view of its kind (SRV at even indexes, UAV at odd). The number of them.
 /// When no capture is in flight and `res` has no candidates in `NAMES`, exits with a single atomic
@@ -243,6 +248,14 @@ pub(super) fn names() -> &'static Names {
 /// before taking `candidates` so even a final zero sweep leaves a retirement marker for in-flight
 /// captures, and fetches `global_null_target()` only when candidates are non-empty.
 pub fn resource_gone(res: usize) -> usize {
+    resource_gone_ended(res, None)
+}
+
+/// Like [`resource_gone`], except when `magenta_srv_res` is `Some(mag)` (opt-in
+/// `UCL_DEAD_TEX_MARKERS=1` for dead-texture endings, `rev#4223`), even SRV slots receive a
+/// `TEXTURE2D R8G8B8A8_UNORM` SRV of the 1x1x6 magenta marker texture while odd UAV slots still
+/// receive normal null UAV views.
+pub fn resource_gone_ended(res: usize, magenta_srv_res: Option<&ID3D12Resource>) -> usize {
     if res == 0 {
         return 0;
     }
@@ -267,16 +280,65 @@ pub fn resource_gone(res: usize) -> usize {
         if nulled > 1 {
             claimed.sort_unstable();
         }
-        let mut k = 0usize;
-        while k < nulled {
-            let run_start = claimed[k];
-            let mut run_end = run_start + 1;
-            k += 1;
-            while k < nulled && claimed[k] == run_end {
-                run_end += 1;
-                k += 1;
+        if let Some(mag) = magenta_srv_res {
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                },
+            };
+            let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            let raw = dev.as_raw();
+            let adopted = unsafe { super::super::real::is_adopted(raw) };
+            let mut mag_written = 0u64;
+            for &idx in &claimed {
+                let at = cpu + idx as u64 * inc as u64;
+                if idx % 2 == 0 {
+                    if adopted {
+                        unsafe {
+                            let create_srv: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_SHADER_RESOURCE_VIEW_DESC, u64) =
+                                std::mem::transmute(super::super::real::orig_fn(raw, 18));
+                            create_srv(raw, mag.as_raw(), &srv, at);
+                        }
+                    } else {
+                        unsafe {
+                            dev.CreateShaderResourceView(Some(mag), Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at as usize });
+                        }
+                    }
+                    mag_written += 1;
+                } else if adopted {
+                    unsafe {
+                        let create_uav: unsafe extern "system" fn(*mut std::ffi::c_void, *mut std::ffi::c_void, *mut std::ffi::c_void, *const D3D12_UNORDERED_ACCESS_VIEW_DESC, u64) =
+                            std::mem::transmute(super::super::real::orig_fn(raw, 19));
+                        create_uav(raw, std::ptr::null_mut(), std::ptr::null_mut(), &uav, at);
+                    }
+                } else {
+                    unsafe {
+                        dev.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&uav), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: at as usize });
+                    }
+                }
             }
-            unsafe { fill_or_write_nulls(&dev, cpu, inc, run_start, run_end, nulls_at) };
+            if mag_written > 0 {
+                super::super::vram::dead_textures::note_marker_magenta_writes(mag_written);
+            }
+        } else {
+            let mut k = 0usize;
+            while k < nulled {
+                let run_start = claimed[k];
+                let mut run_end = run_start + 1;
+                k += 1;
+                while k < nulled && claimed[k] == run_end {
+                    run_end += 1;
+                    k += 1;
+                }
+                unsafe { fill_or_write_nulls(&dev, cpu, inc, run_start, run_end, nulls_at) };
+            }
         }
         (nulled, dev, nulls.map(|(h, _)| h))
     };

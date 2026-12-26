@@ -15,10 +15,334 @@
 //! its own object only, and of that only when it must (`hold`). Another thread closes the batches.
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
+
+/// Bitmask of why an unsubmitted command list named a resource (`rev#4244` Point 5).
+pub(super) mod list_use {
+    pub(in crate::hle::d3d12x) const RTV: u8 = 1 << 0;
+    pub(in crate::hle::d3d12x) const DSV: u8 = 1 << 1;
+    pub(in crate::hle::d3d12x) const COPY: u8 = 1 << 2;
+    pub(in crate::hle::d3d12x) const BARRIER: u8 = 1 << 3;
+}
+
+/// Strict leaf map of resource raw pointers currently named by at least one recorded or
+/// closed-but-unsubmitted command list: `res_raw -> Vec<(list_id, list_first_named_at, uses_mask)>`.
+/// Lock ordering invariant: `LISTS -> LIST_NAMED` and `LATE.held -> LIST_NAMED`.
+/// `LIST_NAMED` never acquires any other lock or calls D3D12.
+static LIST_NAMED: LazyLock<Mutex<HashMap<usize, Vec<(usize, Instant, u8)>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Number of entries currently sitting in `Held::held_for_lists` (`SeqCst` paired with
+/// `LIST_NAMED` mutations so `list_named_clear` skips locking `LATE.held` when empty).
+static LIST_HELD_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Cumulative items placed into `Held::held_for_lists`.
+static LIST_HOLD_TOTAL: AtomicU64 = AtomicU64::new(0);
+/// Cumulative items placed into `Held::held_for_lists`, split by kind:
+/// `[0]` resource, `[1]` deferred_backing, `[2]` unmap, `[3]` owned_resource.
+static LIST_HOLD_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Cumulative items placed into `Held::held_for_lists`, split by use-reason bit:
+/// `[0]` RTV, `[1]` DSV, `[2]` copy, `[3]` barrier (an item with multiple bits increments each).
+static LIST_HOLD_BY_USE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Longest time (ms) any item has spent in `Held::held_for_lists` (completed items).
+static LIST_HOLD_LONGEST_MS: AtomicU64 = AtomicU64::new(0);
+/// Longest time (ms) any `Dead::Heap` waited in `finished` ONLY because of a list-held blocker.
+static HEAP_LIST_BLOCKED_LONGEST_MS: AtomicU64 = AtomicU64::new(0);
+/// Number of `held_for_lists` entries moved to `open` by the `seal_tick_with` safety-net sweep
+/// (should stay 0).
+static LIST_HOLD_SWEEP_MOVED: AtomicU64 = AtomicU64::new(0);
+/// Number of times a command list was submitted again without an intervening `Reset`.
+static LIST_RESUBMIT_NO_RESET: AtomicU64 = AtomicU64::new(0);
+/// Counter for logging the first 8 items held for unsubmitted lists.
+static LIST_HOLD_FIRST8: AtomicU64 = AtomicU64::new(0);
+/// Cumulative `(list, raw)` name bindings added to `LIST_NAMED` (liveness proof, `rev#4247`).
+static LIST_NAMES_ADDED: AtomicU64 = AtomicU64::new(0);
+/// Cumulative command-list submissions that had at least one name in `list_named` (`rev#4247`).
+static LISTS_NAMED_AT_SUBMIT: AtomicU64 = AtomicU64::new(0);
+/// Cumulative `late_release` items checked against `LIST_NAMED`, split by kind:
+/// `[0]` resource, `[1]` deferred_backing, `[2]` unmap, `[3]` owned_resource (`rev#4247`).
+static LIST_HOLD_CHECKED_BY_KIND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+pub(super) fn note_list_named_at_submit() {
+    LISTS_NAMED_AT_SUBMIT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// `KickoffX` branch identifiers for 10-second `list-holds` telemetry (`rev#4245` Point 1).
+pub(super) mod kickoff_branch {
+    pub(in crate::hle::d3d12x) const SAME: usize = 0;
+    pub(in crate::hle::d3d12x) const PRIMARY: usize = 1;
+    pub(in crate::hle::d3d12x) const STANDBY: usize = 2;
+}
+
+/// Cumulative `KickoffX` counts split by branch (`[0]` same, `[1]` primary, `[2]` standby).
+static KICKOFF_BRANCH_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(super) fn note_kickoff_branch(branch: usize) {
+    if branch < KICKOFF_BRANCH_COUNTS.len() {
+        KICKOFF_BRANCH_COUNTS[branch].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+pub(super) fn kickoff_branch_counts() -> [u64; 3] {
+    [
+        KICKOFF_BRANCH_COUNTS[0].load(Ordering::Relaxed),
+        KICKOFF_BRANCH_COUNTS[1].load(Ordering::Relaxed),
+        KICKOFF_BRANCH_COUNTS[2].load(Ordering::Relaxed),
+    ]
+}
+
+#[cfg(test)]
+pub(super) fn list_resubmit_without_reset_count() -> u64 {
+    LIST_RESUBMIT_NO_RESET.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+static TEST_BEFORE_STAGE2_ENQUEUE: Mutex<Option<Box<dyn FnOnce(usize) + Send + 'static>>> =
+    Mutex::new(None);
+
+#[cfg(test)]
+pub(super) fn set_test_before_stage2_enqueue(hook: impl FnOnce(usize) + Send + 'static) {
+    *TEST_BEFORE_STAGE2_ENQUEUE.lock().unwrap() = Some(Box::new(hook));
+}
+
+pub(super) fn note_list_resubmit_without_reset() {
+    LIST_RESUBMIT_NO_RESET.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(super) fn list_hold_sweep_moved() -> u64 {
+    LIST_HOLD_SWEEP_MOVED.load(Ordering::Relaxed)
+}
+
+fn dead_kind_index(dead: Dead) -> Option<usize> {
+    match dead {
+        Dead::Resource { backing: None, .. } => Some(0),
+        Dead::Resource { backing: Some(_), .. } => Some(1),
+        Dead::Unmap(_) => Some(2),
+        Dead::OwnedResource(_) => Some(3),
+        Dead::Pipeline(_) | Dead::Heap(_) | Dead::Object(..) => None,
+    }
+}
+
+fn format_uses(uses: u8) -> String {
+    let mut parts: [&str; 4] = [""; 4];
+    let mut n = 0usize;
+    if uses & list_use::RTV != 0 { parts[n] = "rtv"; n += 1; }
+    if uses & list_use::DSV != 0 { parts[n] = "dsv"; n += 1; }
+    if uses & list_use::COPY != 0 { parts[n] = "copy"; n += 1; }
+    if uses & list_use::BARRIER != 0 { parts[n] = "bar"; n += 1; }
+    if n == 0 { "none".to_string() } else { parts[..n].join("|") }
+}
+
+fn note_list_hold_counters(dead: Dead, uses: u8) {
+    LIST_HOLD_TOTAL.fetch_add(1, Ordering::Relaxed);
+    if let Some(k) = dead_kind_index(dead) {
+        LIST_HOLD_BY_KIND[k].fetch_add(1, Ordering::Relaxed);
+    }
+    for bit in 0..4 {
+        if uses & (1 << bit) != 0 {
+            LIST_HOLD_BY_USE[bit].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Conservative bytes-per-texel estimate from `DXGI_FORMAT` for Commit B telemetry when an entry
+/// has no pre-tracked charge (zero extra driver calls).
+fn dxgi_format_bpp_est(fmt: i32) -> u64 {
+    match fmt {
+        // BC1, BC4 (0.5 B/px) -> round up to 1 via block math below, handled as 1 here for simplicity
+        70..=72 | 79..=81 => 1,
+        // R8 / A8 / BC2 / BC3 / BC5 / BC6H / BC7 (1 B/px)
+        60..=65 | 73..=78 | 82..=84 | 94..=99 => 1,
+        // 16-bit formats (2 B/px)
+        48..=59 | 85..=86 | 115 => 2,
+        // 64-bit formats (8 B/px)
+        9..=14 => 8,
+        // 128-bit formats (16 B/px)
+        1..=4 => 16,
+        // Most common 32-bit formats (RGBA8, BGRA8, R11G11B10, R10G10B10A2, D32F, D24S8, etc.)
+        _ => 4,
+    }
+}
+
+/// Strictly lock-free descriptor snapshot for an item about to be held for an unsubmitted list.
+/// Must be called while the caller still owns the COM reference (before `push` into `held_for_lists`).
+unsafe fn list_hold_desc(dead: Dead) -> (&'static str, String, i32, u64) {
+    let (kind, raw) = match dead {
+        Dead::Resource { res: _, backing: Some(b), .. } => ("deferred_backing", b),
+        Dead::Resource { res, backing: None, .. } => ("resource", res),
+        Dead::Unmap(r) => ("unmap", r),
+        Dead::OwnedResource(r) => ("owned_resource", r),
+        Dead::Pipeline(_) | Dead::Heap(_) | Dead::Object(..) => return ("other", "?".into(), 0, 0),
+    };
+    let raw_ptr = raw as *mut c_void;
+    let Some(r) = ID3D12Resource::from_raw_borrowed(&raw_ptr) else {
+        return (kind, "?".into(), 0, 0);
+    };
+    let d = r.GetDesc();
+    if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+        (kind, format!("{} KiB", d.Width >> 10), 0, d.Width)
+    } else {
+        let mut bytes = d
+            .Width
+            .saturating_mul(d.Height.max(1) as u64)
+            .saturating_mul(d.DepthOrArraySize.max(1) as u64)
+            .saturating_mul(dxgi_format_bpp_est(d.Format.0));
+        if d.MipLevels > 1 {
+            bytes = bytes.saturating_mul(4) / 3;
+        }
+        (kind, format!("{}x{}x{}", d.Width, d.Height, d.DepthOrArraySize), d.Format.0, bytes)
+    }
+}
+
+/// Check `LIST_NAMED` (without `LATE.held`) so we can snapshot `GetDesc()` before releasing ownership
+/// when an entry is likely to enter `held_for_lists`.
+fn list_named_peek(dead: Dead) -> bool {
+    if dead.list_named_keys().iter().all(|&k| k == 0) {
+        return false;
+    }
+    let map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    oldest_list_info_for(&map, dead).is_some()
+}
+
+/// Log one of the first 8 items held for an unsubmitted list (strictly privacy-clean: no pointers/VAs).
+fn log_first_list_hold(kind: &'static str, size: &str, fmt: i32, list_age_ms: u128, uses: u8) {
+    let idx = LIST_HOLD_FIRST8.fetch_add(1, Ordering::Relaxed) + 1;
+    if idx <= 8 {
+        crate::xlog_info!(
+            "D3D12.X: late-release held for unsubmitted list (#{idx}/8): kind={kind}, size={size}, format={fmt}, uses={}, list_age={list_age_ms} ms",
+            format_uses(uses),
+        );
+    }
+}
+
+/// Record that unsubmitted command list `list` names `raw` with use bits `uses`.
+pub(super) fn list_named_add(list: usize, raw: usize, since: Instant, uses: u8) {
+    if list == 0 || raw == 0 {
+        return;
+    }
+    let mut map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = map.entry(raw).or_default();
+    if let Some(entry) = entries.iter_mut().find(|(l, _, _)| *l == list) {
+        entry.2 |= uses;
+    } else {
+        entries.push((list, since, uses));
+        LIST_NAMES_ADDED.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Record that unsubmitted command list `list` names every non-zero `(raw, uses)` pair in `raws`.
+pub(super) fn list_named_add_batch(list: usize, raws: &[(usize, u8)], since: Instant) {
+    if list == 0 || raws.is_empty() {
+        return;
+    }
+    let mut map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(raw, uses) in raws {
+        if raw == 0 {
+            continue;
+        }
+        let entries = map.entry(raw).or_default();
+        if let Some(entry) = entries.iter_mut().find(|(l, _, _)| *l == list) {
+            entry.2 |= uses;
+        } else {
+            entries.push((list, since, uses));
+            LIST_NAMES_ADDED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Stop unsubmitted command list `list` from naming `raws` (called AFTER native submission
+/// returns, or on reset/release). Any `held_for_lists` entry whose last naming list went away
+/// moves into `Held::open` so its queue fence mark is taken strictly after this submission.
+pub(super) fn list_named_clear(list: usize, raws: &[usize]) {
+    if list == 0 || raws.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    let any_held = {
+        let mut map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        for &raw in raws {
+            if raw == 0 {
+                continue;
+            }
+            if let Some(entries) = map.get_mut(&raw) {
+                if let Some(idx) = entries.iter().position(|&(l, _, _)| l == list) {
+                    entries.swap_remove(idx);
+                }
+                if entries.is_empty() {
+                    map.remove(&raw);
+                    freed.push(raw);
+                }
+            }
+        }
+        LIST_HELD_COUNT.load(Ordering::SeqCst) > 0
+    };
+    if !freed.is_empty() && any_held {
+        LATE.release_list_holds(&freed);
+    }
+}
+
+/// Re-key `LIST_NAMED` entries owned by `from` to `to` (used by `move_list_state`, `rev#4245`
+/// Point 2). Preserves the earliest timestamp and merges `uses` bits when `to` already names `raw`.
+pub(super) fn list_named_rekey(
+    from: usize,
+    to: usize,
+    raws: &[(usize, u8)],
+    fallback_since: Option<Instant>,
+) {
+    if from == 0 || to == 0 || from == to || raws.is_empty() {
+        return;
+    }
+    let mut map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    for &(raw, uses) in raws {
+        if raw == 0 {
+            continue;
+        }
+        let entries = map.entry(raw).or_default();
+        let (eff_since, eff_uses) = if let Some(idx) = entries.iter().position(|&(l, _, _)| l == from) {
+            let (_, s, u) = entries.swap_remove(idx);
+            (s, u | uses)
+        } else {
+            (fallback_since.unwrap_or_else(Instant::now), uses)
+        };
+        if let Some(entry) = entries.iter_mut().find(|(l, _, _)| *l == to) {
+            entry.1 = entry.1.min(eff_since);
+            entry.2 |= eff_uses;
+        } else {
+            entries.push((to, eff_since, eff_uses));
+        }
+    }
+}
+
+fn oldest_list_info_for(
+    map: &HashMap<usize, Vec<(usize, Instant, u8)>>,
+    dead: Dead,
+) -> Option<(Instant, u8)> {
+    let mut oldest: Option<Instant> = None;
+    let mut uses_mask = 0u8;
+    for key in dead.list_named_keys() {
+        if key == 0 {
+            continue;
+        }
+        if let Some(entries) = map.get(&key) {
+            for &(_, since, uses) in entries {
+                oldest = Some(oldest.map_or(since, |cur| cur.min(since)));
+                uses_mask |= uses;
+            }
+        }
+    }
+    oldest.map(|since| (since, uses_mask))
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ListHeldEntry {
+    entry: Entry,
+    held_at: Instant,
+    bytes: u64,
+}
 
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::*;
@@ -56,8 +380,7 @@ enum Dead {
     /// a reference of UCL's own to a superseded target, whose tiles then leave the shared pages
     /// (`hold_unmap`)
     Unmap(usize),
-    /// an unadopted resource owned exclusively by UCL (used in unit tests of nested releases)
-    #[cfg(test)]
+    /// an unadopted resource owned exclusively by UCL (`hold_owned_resource`)
     OwnedResource(usize),
     /// GPU objects of UCL's own in a box (`let_go`): a `Box<Box<dyn Send>>`, and what they are
     Object(usize, &'static str),
@@ -83,7 +406,15 @@ impl Dead {
     }
 
     fn blocks_newer_heap(self) -> bool {
-        matches!(self, Self::Resource { .. } | Self::Unmap(_))
+        matches!(self, Self::Resource { .. } | Self::Unmap(_) | Self::OwnedResource(_))
+    }
+
+    fn list_named_keys(self) -> [usize; 2] {
+        match self {
+            Self::Resource { res, backing, .. } => [res, backing.unwrap_or(0)],
+            Self::Unmap(r) | Self::OwnedResource(r) => [r, 0],
+            Self::Pipeline(_) | Self::Heap(_) | Self::Object(..) => [0, 0],
+        }
     }
 
     fn to_stage2(self) -> Option<Self> {
@@ -138,7 +469,6 @@ unsafe fn size_of(dead: Dead) -> Size {
                 Size::Texels(d.Width, d.Height, d.DepthOrArraySize)
             }
         }),
-        #[cfg(test)]
         Dead::OwnedResource(r) => ID3D12Resource::from_raw_borrowed(&(r as *mut c_void)).map_or(Size::Unknown, |r| {
             let d = r.GetDesc();
             if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -220,6 +550,12 @@ struct Held {
     fences: HashMap<usize, (ID3D12Fence, u64)>,
     next_seq: u64,
     open: Vec<Entry>,
+    /// Entries whose resource/backing/unmap/owned_resource is still named by at least one
+    /// recorded or closed-but-unsubmitted command list. Kept strictly separate from `open` so
+    /// an unsubmitted list never delays sealing or releasing unrelated items.
+    held_for_lists: Vec<ListHeldEntry>,
+    /// Start timestamp for each `Dead::Heap` currently blocked in `finished` ONLY by `held_for_lists`.
+    heap_list_wait_since: HashMap<u64, Instant>,
     sealed: VecDeque<Batch>,
     last_seal: Option<Instant>,
     /// a batch is being closed (its signals are made with the lock released)
@@ -255,6 +591,37 @@ impl Held {
         let seq = self.alloc_seq();
         self.open.push(Entry { seq, dead });
         seq
+    }
+
+    /// Unified enqueue for both Stage 1 (`push_open_or_list_held`) and Stage 2 (`NeedsStage2`).
+    /// Holds `LIST_NAMED` continuously across the check, push into `held_for_lists`, and
+    /// `LIST_HELD_COUNT.fetch_add(1, SeqCst)` so `list_named_clear` can never miss a wake-up.
+    fn enqueue_with_seq_or_list_held(
+        &mut self,
+        entry: Entry,
+        now: Instant,
+        bytes_hint: u64,
+    ) -> Option<(Instant, u8)> {
+        if entry.dead.list_named_keys().iter().any(|&k| k != 0) {
+            if let Some(k) = dead_kind_index(entry.dead) {
+                LIST_HOLD_CHECKED_BY_KIND[k].fetch_add(1, Ordering::Relaxed);
+            }
+            let map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((list_since, uses)) = oldest_list_info_for(&map, entry.dead) {
+                self.held_for_lists.push(ListHeldEntry { entry, held_at: now, bytes: bytes_hint });
+                LIST_HELD_COUNT.fetch_add(1, Ordering::SeqCst);
+                note_list_hold_counters(entry.dead, uses);
+                return Some((list_since, uses));
+            }
+        }
+        self.open.push(entry);
+        None
+    }
+
+    fn push_open_or_list_held(&mut self, dead: Dead, now: Instant, bytes_hint: u64) -> (u64, Option<(Instant, u8)>) {
+        let seq = self.alloc_seq();
+        let res = self.enqueue_with_seq_or_list_held(Entry { seq, dead }, now, bytes_hint);
+        (seq, res)
     }
 
     fn push_finished(&mut self, dead: Dead) -> u64 {
@@ -306,14 +673,20 @@ impl Held {
     }
 
     fn is_empty(&self) -> bool {
-        self.open.is_empty() && self.sealed.is_empty() && !self.sealing && self.finished.is_empty() && self.releasing.is_empty()
+        self.open.is_empty()
+            && self.held_for_lists.is_empty()
+            && self.sealed.is_empty()
+            && !self.sealing
+            && self.finished.is_empty()
+            && self.releasing.is_empty()
     }
 
-    /// Whether retirement item `seq` waits for queues (or may: a batch being closed is not here to
-    /// look into). Covers both Stage 1 and Stage 2.
+    /// Whether retirement item `seq` waits for queues or an unsubmitted list (or may: a batch
+    /// being closed is not here to look into). Covers both Stage 1 and Stage 2.
     fn waits_seq(&self, seq: u64) -> bool {
         self.sealing
             || self.open.iter().any(|e| e.seq == seq)
+            || self.held_for_lists.iter().any(|h| h.entry.seq == seq)
             || self.sealed.iter().any(|b| b.dead.iter().any(|e| e.seq == seq))
     }
 
@@ -322,17 +695,20 @@ impl Held {
     fn waits_resource(&self, res: usize) -> bool {
         self.sealing
             || self.open.iter().any(|e| e.dead.matches_resource(res))
+            || self.held_for_lists.iter().any(|h| h.entry.dead.matches_resource(res))
             || self.sealed.iter().any(|b| b.dead.iter().any(|e| e.dead.matches_resource(res)))
             || self.finished.iter().any(|e| e.dead.matches_resource(res))
             || self.releasing.iter().any(|r| r.entry.dead.matches_resource(res))
     }
 
-    /// The `seq` of the oldest resource (Stage 1 or Stage 2) or unmap that is still unfinished. A
-    /// pooled heap may still be mapped by that resource until its final release returns, so a heap
-    /// enqueued after it must wait behind it.
+    /// The `seq` of the oldest resource (Stage 1 or Stage 2), owned resource, or unmap that is
+    /// still unfinished (including items held for unsubmitted command lists). A pooled heap may
+    /// still be mapped by that resource until its final release returns, so a heap enqueued after
+    /// it must wait behind it.
     fn oldest_blocker(&self) -> Option<u64> {
         self.open
             .iter()
+            .chain(self.held_for_lists.iter().map(|h| &h.entry))
             .chain(self.sealed.iter().flat_map(|b| b.dead.iter()))
             .chain(self.finished.iter())
             .chain(self.releasing.iter().map(|r| &r.entry))
@@ -340,6 +716,56 @@ impl Held {
             .map(|e| e.seq)
             .chain(self.sealing_min_blocker_seq)
             .min()
+    }
+
+    /// Track `Dead::Heap` items in `finished` waiting ONLY because of `held_for_lists` blockers.
+    /// Returns `(count, total_bytes, active_longest_ms)`.
+    fn refresh_heap_list_wait(&mut self, now: Instant) -> (usize, u64, u64) {
+        let oldest_list = self
+            .held_for_lists
+            .iter()
+            .filter(|h| h.entry.dead.blocks_newer_heap())
+            .map(|h| h.entry.seq)
+            .min();
+        let oldest_non_list = self
+            .open
+            .iter()
+            .chain(self.sealed.iter().flat_map(|b| b.dead.iter()))
+            .chain(self.finished.iter())
+            .chain(self.releasing.iter().map(|r| &r.entry))
+            .filter(|e| e.dead.blocks_newer_heap())
+            .map(|e| e.seq)
+            .chain(self.sealing_min_blocker_seq)
+            .min();
+        let mut active_seqs = std::collections::HashSet::new();
+        let mut count = 0usize;
+        let mut bytes = 0u64;
+        let mut active_longest_ms = 0u64;
+        for e in &self.finished {
+            if !matches!(e.dead, Dead::Heap(_)) {
+                continue;
+            }
+            let only_list = oldest_list.is_some_and(|ls| ls < e.seq)
+                && oldest_non_list.is_none_or(|nls| nls > e.seq);
+            if only_list {
+                active_seqs.insert(e.seq);
+                let since = *self.heap_list_wait_since.entry(e.seq).or_insert(now);
+                count += 1;
+                if let Some(charges) = self.item_bytes.get(&e.seq) {
+                    bytes = bytes.saturating_add(charges[0].1).saturating_add(charges[1].1);
+                }
+                active_longest_ms = active_longest_ms.max(now.saturating_duration_since(since).as_millis() as u64);
+            }
+        }
+        self.heap_list_wait_since.retain(|seq, since| {
+            if active_seqs.contains(seq) {
+                true
+            } else {
+                HEAP_LIST_BLOCKED_LONGEST_MS.fetch_max(now.saturating_duration_since(*since).as_millis() as u64, Ordering::Relaxed);
+                false
+            }
+        });
+        (count, bytes, active_longest_ms)
     }
 
     /// Pop the oldest finished entry that is allowed to release now (skipping any `Heap` while an
@@ -350,8 +776,16 @@ impl Held {
             return self.finished.pop_front();
         }
         let oldest = self.oldest_blocker();
-        let idx = self.finished.iter().position(|e| !matches!(e.dead, Dead::Heap(_)) || oldest.is_none_or(|s| e.seq < s))?;
-        self.finished.remove(idx)
+        let idx = self.finished.iter().position(|e| !matches!(e.dead, Dead::Heap(_)) || oldest.is_none_or(|s| e.seq < s));
+        let popped = idx.and_then(|i| self.finished.remove(i));
+        if let Some(ref e) = popped {
+            if matches!(e.dead, Dead::Heap(_)) {
+                if let Some(since) = self.heap_list_wait_since.remove(&e.seq) {
+                    HEAP_LIST_BLOCKED_LONGEST_MS.fetch_max(since.elapsed().as_millis() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        popped
     }
 
     /// If `finished` has a waiting `Heap` blocked by an in-flight `releasing` entry on another
@@ -755,14 +1189,111 @@ impl Late {
     }
 
     fn push(&self, dead: Dead) -> u64 {
-        self.held.lock().unwrap().push_open(dead)
+        let now = Instant::now();
+        let desc = if list_named_peek(dead) { Some(unsafe { list_hold_desc(dead) }) } else { None };
+        let bytes_hint = desc.as_ref().map_or(0, |d| d.3);
+        let (seq, info) = self.held.lock().unwrap().push_open_or_list_held(dead, now, bytes_hint);
+        if let Some((since, uses)) = info {
+            if let Some((kind, size, fmt, _)) = desc {
+                log_first_list_hold(kind, &size, fmt, now.saturating_duration_since(since).as_millis(), uses);
+            } else {
+                log_first_list_hold("resource", "?", 0, now.saturating_duration_since(since).as_millis(), uses);
+            }
+        }
+        seq
     }
 
     fn push_bytes(&self, dead: Dead, dev: usize, bytes: u64) -> u64 {
-        let mut held = self.held.lock().unwrap();
-        let seq = held.push_open(dead);
-        held.note_entry_bytes(seq, [(dev, bytes), (0, 0)]);
+        let now = Instant::now();
+        let desc = if list_named_peek(dead) { Some(unsafe { list_hold_desc(dead) }) } else { None };
+        let bytes_hint = if bytes > 0 { bytes } else { desc.as_ref().map_or(0, |d| d.3) };
+        let (seq, info) = {
+            let mut held = self.held.lock().unwrap();
+            let res = held.push_open_or_list_held(dead, now, bytes_hint);
+            held.note_entry_bytes(res.0, [(dev, bytes), (0, 0)]);
+            res
+        };
+        if let Some((since, uses)) = info {
+            if let Some((kind, size, fmt, _)) = desc {
+                log_first_list_hold(kind, &size, fmt, now.saturating_duration_since(since).as_millis(), uses);
+            } else {
+                log_first_list_hold("resource", "?", 0, now.saturating_duration_since(since).as_millis(), uses);
+            }
+        }
         seq
+    }
+
+    /// Move any `held_for_lists` items whose naming lists have all submitted/reset/released into
+    /// `Held::open` so their fence marks are taken strictly after submission.
+    fn release_list_holds(&self, freed: &[usize]) {
+        let mut moved = false;
+        {
+            let mut held = self.held.lock().unwrap();
+            if held.held_for_lists.is_empty() {
+                return;
+            }
+            let map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < held.held_for_lists.len() {
+                let keys = held.held_for_lists[i].entry.dead.list_named_keys();
+                let touched = keys.iter().any(|k| *k != 0 && freed.contains(k));
+                if !touched {
+                    i += 1;
+                    continue;
+                }
+                if oldest_list_info_for(&map, held.held_for_lists[i].entry.dead).is_some() {
+                    i += 1;
+                } else {
+                    let removed = held.held_for_lists.swap_remove(i);
+                    LIST_HELD_COUNT.fetch_sub(1, Ordering::SeqCst);
+                    LIST_HOLD_LONGEST_MS.fetch_max(removed.held_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    held.open.push(removed.entry);
+                    moved = true;
+                }
+            }
+            if moved && !held.heap_list_wait_since.is_empty() {
+                held.refresh_heap_list_wait(Instant::now());
+            }
+        }
+        if moved {
+            self.ended.notify_all();
+            start_thread();
+        }
+    }
+
+    /// Safety-net sweep run from `seal_tick_with`: moves any entry in `held_for_lists` that no
+    /// list names anymore into `Held::open` and counts it (expected to remain 0).
+    fn sweep_stale_list_holds(&self) {
+        if LIST_HELD_COUNT.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut moved = 0u64;
+        {
+            let mut held = self.held.lock().unwrap();
+            if held.held_for_lists.is_empty() {
+                return;
+            }
+            let map = LIST_NAMED.lock().unwrap_or_else(|e| e.into_inner());
+            let mut i = 0;
+            while i < held.held_for_lists.len() {
+                if oldest_list_info_for(&map, held.held_for_lists[i].entry.dead).is_some() {
+                    i += 1;
+                } else {
+                    let removed = held.held_for_lists.swap_remove(i);
+                    LIST_HELD_COUNT.fetch_sub(1, Ordering::SeqCst);
+                    LIST_HOLD_LONGEST_MS.fetch_max(removed.held_at.elapsed().as_millis() as u64, Ordering::Relaxed);
+                    held.open.push(removed.entry);
+                    moved += 1;
+                }
+            }
+            if moved > 0 && !held.heap_list_wait_since.is_empty() {
+                held.refresh_heap_list_wait(Instant::now());
+            }
+        }
+        if moved > 0 {
+            LIST_HOLD_SWEEP_MOVED.fetch_add(moved, Ordering::Relaxed);
+            self.ended.notify_all();
+        }
     }
 
     /// Close the open batch if it is due, taking the queue snapshot after detaching `open` so
@@ -917,14 +1448,26 @@ impl Late {
         queues: impl Fn() -> S,
     ) -> Option<bool> {
         let dead = Dead::resource_with_backing(res, backing);
-        let (seq, in_the_way, note) = {
+        let now = Instant::now();
+        let charge_sum = charges[0].1.saturating_add(charges[1].1);
+        let desc = if list_named_peek(dead) { Some(list_hold_desc(dead)) } else { None };
+        let bytes_hint = if charge_sum > 0 { charge_sum } else { desc.as_ref().map_or(0, |d| d.3) };
+        let (seq, info_opt, in_the_way, note) = {
             let mut held = self.held.lock().unwrap();
-            let seq = held.push_open(dead);
+            let (seq, info) = held.push_open_or_list_held(dead, now, bytes_hint);
             held.note_entry_bytes(seq, charges);
-            let r = held.in_the_way(std::thread::current().id()).filter(|_| pinned);
-            (seq, r.is_some(), r.and_then(|r| r.note("a title's release is left to the thread")))
+            let r = held.in_the_way(std::thread::current().id()).filter(|_| pinned && info.is_none());
+            (seq, info, r.is_some(), r.and_then(|r| r.note("a title's release is left to the thread")))
         };
         say(note);
+        if let Some((since, uses)) = info_opt {
+            if let Some((kind, size, fmt, _)) = desc {
+                log_first_list_hold(kind, &size, fmt, now.saturating_duration_since(since).as_millis(), uses);
+            } else {
+                log_first_list_hold("resource", "?", 0, now.saturating_duration_since(since).as_millis(), uses);
+            }
+            return Some(false);
+        }
         if leaves_to_thread(pinned && !in_the_way, self.busy.is(Instant::now()), in_list_reset()) {
             return Some(false);
         }
@@ -1090,12 +1633,29 @@ impl Late {
             r.size = size;
         }
         let step = self.dispose_step(entry.dead);
+        #[cfg(test)]
+        if step == ReleaseStep::NeedsStage2 {
+            let hook = TEST_BEFORE_STAGE2_ENQUEUE.lock().unwrap().take();
+            if let Some(h) = hook {
+                let target_raw = entry.dead.list_named_keys()[0];
+                h(target_raw);
+            }
+        }
         let mut held = self.held.lock().unwrap();
         let ended = held.releasing.iter().rposition(this).map(|k| held.releasing.remove(k));
         match step {
             ReleaseStep::NeedsStage2 => {
                 let stage2 = entry.dead.to_stage2().expect("only resources defer to Stage 2");
-                held.open.push(Entry { seq: entry.seq, dead: stage2 });
+                let now = Instant::now();
+                let bytes = held
+                    .item_bytes
+                    .get(&entry.seq)
+                    .map_or(0, |c| c[0].1.saturating_add(c[1].1));
+                let _ = held.enqueue_with_seq_or_list_held(
+                    Entry { seq: entry.seq, dead: stage2 },
+                    now,
+                    bytes,
+                );
                 drop(held);
                 self.ended.notify_all();
                 ReleaseOutcome::DeferredStage2
@@ -1136,8 +1696,10 @@ impl Late {
                 let r = ID3D12Resource::from_raw(r as *mut c_void);
                 super::placements::unmap_if_superseded(&r);
             }
-            #[cfg(test)]
-            Dead::OwnedResource(r) => drop(ID3D12Resource::from_raw(r as *mut c_void)),
+            Dead::OwnedResource(r) => {
+                super::small_tex::gone(r);
+                drop(ID3D12Resource::from_raw(r as *mut c_void));
+            }
             Dead::Object(b, _) => drop(Box::from_raw(b as *mut Box<dyn Send>)),
         }
         ReleaseStep::Done
@@ -1274,7 +1836,15 @@ impl Late {
         queues: &impl Fn() -> S,
         mut drain_recycled: impl FnMut(),
     ) -> SealOutcome {
-        let outcome = if !self.held.lock().unwrap().open.is_empty() {
+        self.sweep_stale_list_holds();
+        let has_open = {
+            let mut held = self.held.lock().unwrap();
+            if !held.finished.is_empty() || !held.heap_list_wait_since.is_empty() {
+                held.refresh_heap_list_wait(Instant::now());
+            }
+            !held.open.is_empty()
+        };
+        let outcome = if has_open {
             self.try_seal(queues, false)
         } else {
             SealOutcome::NotDue
@@ -1398,6 +1968,55 @@ pub(super) fn forget_queue(id: super::present::QueueId) {
 pub fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| !std::env::var("UCL_LATE_RELEASE").is_ok_and(|v| v.trim() == "0"))
+}
+
+/// 10-second status line reporting items currently held in `late_release` for unsubmitted
+/// command lists (`held now N/MB, total, longest`, kind/use splits, heaps waiting only on list
+/// holds, safety-net sweep count, and resubmits without reset).
+pub fn list_holds_status_line() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    let now = Instant::now();
+    let (now_count, now_bytes, active_longest_ms, h_cnt, h_bytes, h_active_longest_ms) = {
+        let mut held = LATE.held.lock().unwrap();
+        let count = held.held_for_lists.len();
+        let mut bytes = 0u64;
+        let mut longest = 0u64;
+        for h in &held.held_for_lists {
+            bytes = bytes.saturating_add(h.bytes);
+            longest = longest.max(now.saturating_duration_since(h.held_at).as_millis() as u64);
+        }
+        let (h_cnt, h_bytes, h_longest) = held.refresh_heap_list_wait(now);
+        (count, bytes, longest, h_cnt, h_bytes, h_longest)
+    };
+    let longest_ms = LIST_HOLD_LONGEST_MS.load(Ordering::Relaxed).max(active_longest_ms);
+    let h_longest_ms = HEAP_LIST_BLOCKED_LONGEST_MS.load(Ordering::Relaxed).max(h_active_longest_ms);
+    let total = LIST_HOLD_TOTAL.load(Ordering::Relaxed);
+    let k0 = LIST_HOLD_BY_KIND[0].load(Ordering::Relaxed);
+    let k1 = LIST_HOLD_BY_KIND[1].load(Ordering::Relaxed);
+    let k2 = LIST_HOLD_BY_KIND[2].load(Ordering::Relaxed);
+    let k3 = LIST_HOLD_BY_KIND[3].load(Ordering::Relaxed);
+    let u0 = LIST_HOLD_BY_USE[0].load(Ordering::Relaxed);
+    let u1 = LIST_HOLD_BY_USE[1].load(Ordering::Relaxed);
+    let u2 = LIST_HOLD_BY_USE[2].load(Ordering::Relaxed);
+    let u3 = LIST_HOLD_BY_USE[3].load(Ordering::Relaxed);
+    let sweep = LIST_HOLD_SWEEP_MOVED.load(Ordering::Relaxed);
+    let resub = LIST_RESUBMIT_NO_RESET.load(Ordering::Relaxed);
+    let ks = KICKOFF_BRANCH_COUNTS[kickoff_branch::SAME].load(Ordering::Relaxed);
+    let kp = KICKOFF_BRANCH_COUNTS[kickoff_branch::PRIMARY].load(Ordering::Relaxed);
+    let kb = KICKOFF_BRANCH_COUNTS[kickoff_branch::STANDBY].load(Ordering::Relaxed);
+    let na = LIST_NAMES_ADDED.load(Ordering::Relaxed);
+    let sn = LISTS_NAMED_AT_SUBMIT.load(Ordering::Relaxed);
+    let c0 = LIST_HOLD_CHECKED_BY_KIND[0].load(Ordering::Relaxed);
+    let c1 = LIST_HOLD_CHECKED_BY_KIND[1].load(Ordering::Relaxed);
+    let c2 = LIST_HOLD_CHECKED_BY_KIND[2].load(Ordering::Relaxed);
+    let c3 = LIST_HOLD_CHECKED_BY_KIND[3].load(Ordering::Relaxed);
+    Some(format!(
+        "D3D12.X: late-release list-holds: held now {now_count}/{} MB, total {total}, longest {longest_ms} ms; by_kind(res={k0} def={k1} unmap={k2} owned={k3}); by_use(rtv={u0} dsv={u1} copy={u2} bar={u3}); heaps_wait={h_cnt}/{} MB/{h_longest_ms} ms; sweep={sweep}; resub_no_reset={resub}; kickoff(same={ks} pri={kp} stby={kb}); live(names_add={na} sub_named={sn} chk=res:{c0}/def:{c1}/unmap:{c2}/owned:{c3})",
+        now_bytes >> 20,
+        h_bytes >> 20,
+    ))
 }
 
 /// 2-second status line reporting `ucl-late-seal` consecutive `Busy` streaks and duration, or
@@ -1547,6 +2166,18 @@ pub fn hold_heap_with_bytes(heap: ID3D12Heap, dev: usize, bytes: u64) {
     start_thread();
 }
 
+/// A resource only UCL has a reference to is let go, with no view of it left in the shared heap
+/// (`vram::dead_textures`), once every queue is past a fence value signalled after this.
+/// `UCL_LATE_RELEASE=0`: now.
+pub fn hold_owned_resource(res: ID3D12Resource) {
+    if !enabled() {
+        super::small_tex::gone(res.as_raw() as usize);
+        return drop(res);
+    }
+    LATE.push(Dead::OwnedResource(res.into_raw() as usize));
+    start_thread();
+}
+
 /// A target superseded by a newer placement over its pages (`placements`) leaves the shared pages
 /// once every queue is past a fence value signalled after this: work submitted before may still
 /// draw to it or read it. `UCL_LATE_RELEASE=0`: now.
@@ -1664,6 +2295,37 @@ pub(super) fn held_empty_for_test() -> bool {
     LATE.held.lock().unwrap().is_empty()
 }
 
+#[cfg(test)]
+pub(super) fn is_held_for_lists(res: usize) -> bool {
+    if res == 0 {
+        return false;
+    }
+    LATE.held
+        .lock()
+        .unwrap()
+        .held_for_lists
+        .iter()
+        .any(|h| h.entry.dead.list_named_keys().contains(&res))
+}
+
+#[cfg(test)]
+pub(super) fn is_waited_by_late_release(res: usize) -> bool {
+    if res == 0 {
+        return false;
+    }
+    let held = LATE.held.lock().unwrap();
+    held.open.iter().any(|e| e.dead.list_named_keys().contains(&res))
+        || held.held_for_lists.iter().any(|h| h.entry.dead.list_named_keys().contains(&res))
+        || held.sealed.iter().any(|b| b.dead.iter().any(|e| e.dead.list_named_keys().contains(&res)))
+        || held.finished.iter().any(|e| e.dead.list_named_keys().contains(&res))
+        || held.releasing.iter().any(|r| r.entry.dead.list_named_keys().contains(&res))
+}
+
+#[cfg(test)]
+pub(super) fn list_held_count() -> usize {
+    LATE.held.lock().unwrap().held_for_lists.len()
+}
+
 /// Release everything every queue UCL knows of is past, on this thread, for a caller that needs it
 /// gone. One of these that another thread has in hand is gone too when this returns, unless it stands
 /// there (`STANDS`); what a title's own Release is ending elsewhere is not waited for.
@@ -1702,6 +2364,7 @@ unsafe fn dispose_resource_final(res: usize, backing: Option<usize>) {
         }
     }
     if let Some(b) = backing {
+        super::small_tex::gone(b);
         drop(ID3D12Resource::from_raw(b as *mut c_void));
     }
 }
@@ -1738,6 +2401,31 @@ pub unsafe fn flush_wait_bounded(timeout: Duration, hard_deadline: Instant) {
     if Instant::now() < hard_deadline {
         super::vram::drain_recycled();
         super::depth_uav::sweep_retained();
+    }
+}
+
+#[cfg(test)]
+pub(super) struct TestHeld(Held);
+
+#[cfg(test)]
+impl TestHeld {
+    pub(super) fn new() -> Self {
+        Self(Held::default())
+    }
+
+    pub(super) fn push_owned(&mut self, raw: usize) {
+        self.0.push_open(Dead::OwnedResource(raw));
+    }
+
+    pub(super) unsafe fn drain_owned(&mut self, queues: &[ID3D12CommandQueue]) -> Vec<usize> {
+        self.0
+            .drain(queues, false)
+            .into_iter()
+            .filter_map(|d| match d {
+                Dead::OwnedResource(r) => Some(r),
+                _ => None,
+            })
+            .collect()
     }
 }
 

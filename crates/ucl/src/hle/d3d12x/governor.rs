@@ -215,6 +215,110 @@ pub fn free() -> Option<u32> {
     Some(FREE_MB.load(Ordering::Relaxed)).filter(|&f| f != u32::MAX)
 }
 
+/// Real free direct memory in whole 2 MiB pieces (before the driver's 512 MiB + 5% Wine headroom
+/// subtraction), as reported by Wine's optional `0x50575002` process info class (`None` when
+/// unsupported or not yet sampled).
+static REAL_FREE_MB: AtomicU32 = AtomicU32::new(u32::MAX);
+
+pub fn real_free_mb() -> Option<u32> {
+    Some(REAL_FREE_MB.load(Ordering::Relaxed)).filter(|&f| f != u32::MAX)
+}
+
+const REAL_DMEM_INFO_CLASS: u32 = 0x50575002;
+const REAL_DMEM_MAGIC: u32 = 0x5057444d;
+const REAL_DMEM_VERSION: u32 = 1;
+const REAL_DMEM_BYTES: u32 = std::mem::size_of::<RealDmemSnapshot>() as u32;
+const _: () = assert!(REAL_DMEM_BYTES == 40);
+
+#[repr(C)]
+#[derive(Default, Debug, Clone, Copy)]
+struct RealDmemSnapshot {
+    magic: u32,
+    version: u32,
+    bytes: u32,
+    rc: i32,
+    pieces_bytes: u64,
+    largest_bytes: u64,
+    pool_bytes: u64,
+}
+
+impl RealDmemSnapshot {
+    fn valid(&self, status: i32, len: u32) -> bool {
+        status == 0
+            && len == REAL_DMEM_BYTES
+            && self.magic == REAL_DMEM_MAGIC
+            && self.version == REAL_DMEM_VERSION
+            && self.bytes == REAL_DMEM_BYTES
+            && self.rc == 0
+            && self.pool_bytes > 0
+            && self.pieces_bytes <= self.pool_bytes
+    }
+
+    fn pieces_mb(&self) -> u32 {
+        u32::try_from(self.pieces_bytes >> 20).unwrap_or(u32::MAX)
+    }
+}
+
+type NtQueryInfoProcessFn = unsafe extern "system" fn(isize, u32, *mut std::ffi::c_void, u32, *mut u32) -> i32;
+
+const REAL_DMEM_STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+struct RealDmemProbe {
+    query: Option<NtQueryInfoProcessFn>,
+    last_ok: Option<std::time::Instant>,
+}
+
+impl RealDmemProbe {
+    fn new(ps5: bool) -> Self {
+        let query = if ps5 {
+            use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+            // SAFETY: ntdll remains loaded for the lifetime of the process.
+            unsafe {
+                let module = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+                if module.is_null() {
+                    None
+                } else {
+                    GetProcAddress(module, c"NtQueryInformationProcess".as_ptr().cast())
+                        .map(|f| std::mem::transmute::<_, NtQueryInfoProcessFn>(f))
+                }
+            }
+        } else {
+            None
+        };
+        Self { query, last_ok: None }
+    }
+
+    fn sample(&mut self) -> Option<RealDmemSnapshot> {
+        let query = self.query?;
+        let mut s = RealDmemSnapshot::default();
+        let mut len = 0u32;
+        // SAFETY: -1 is the current process; `s` and `len` are valid for the call.
+        let status = unsafe { query(-1, REAL_DMEM_INFO_CLASS, std::ptr::addr_of_mut!(s).cast(), REAL_DMEM_BYTES, &mut len) };
+        if s.valid(status, len) {
+            return Some(s);
+        }
+        if matches!(status as u32, 0xc0000002 | 0xc0000003 | 0xc00000bb) {
+            self.query = None;
+            crate::xlog_info!("D3D12.X: real dmem free query not supported by this Wine");
+        }
+        None
+    }
+
+    fn poll_at(&mut self, now: std::time::Instant) {
+        if let Some(s) = self.sample() {
+            self.last_ok = Some(now);
+            REAL_FREE_MB.store(s.pieces_mb(), Ordering::Relaxed);
+        } else if self.last_ok.is_some_and(|t| now.duration_since(t) >= REAL_DMEM_STALE_AFTER) {
+            self.last_ok = None;
+            REAL_FREE_MB.store(u32::MAX, Ordering::Relaxed);
+        }
+    }
+
+    fn poll(&mut self) {
+        self.poll_at(std::time::Instant::now());
+    }
+}
+
 /// Start watching when `UCL_DMEM_GOVERNOR` says so for this adapter (`adapter`: its name).
 pub(super) fn start(device: &ID3D12Device, adapter: &str) {
     let ps5 = crate::util::under_wine() && super::vram::adapter_is_ps5(adapter);
@@ -261,6 +365,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3], ps5: bool, 
     };
     let t0 = std::time::Instant::now();
     let mut page_tables = page_tables::Probe::new(ps5, mode);
+    let mut real_dmem = RealDmemProbe::new(ps5);
     let mut tracker = Tracker::new(thresholds);
     let mut time_in = [0u64; 4];
     let (mut last_ms, mut line_ms, mut min_free, mut failed) = (0u64, 0u64, u32::MAX, 0u64);
@@ -275,6 +380,7 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3], ps5: bool, 
         time_in[tracker.level as usize] += now - last_ms;
         last_ms = now;
         page_tables.poll(now);
+        real_dmem.poll();
         let (Some(local), Some(non_local)) = (query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL), query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)) else {
             // (no sample: the level stays where it is)
             failed += 1;
@@ -332,3 +438,92 @@ fn run(luid: windows::Win32::Foundation::LUID, thresholds: [u32; 3], ps5: bool, 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod real_dmem_tests {
+    use super::*;
+
+    fn good() -> RealDmemSnapshot {
+        RealDmemSnapshot {
+            magic: REAL_DMEM_MAGIC,
+            version: REAL_DMEM_VERSION,
+            bytes: REAL_DMEM_BYTES,
+            rc: 0,
+            pieces_bytes: 1472u64 << 20,
+            largest_bytes: 512u64 << 20,
+            pool_bytes: 12u64 << 30,
+        }
+    }
+
+    #[test]
+    fn real_dmem_snapshot_validates_fields_and_converts_mb() {
+        let s = good();
+        assert!(s.valid(0, REAL_DMEM_BYTES));
+        assert_eq!(s.pieces_mb(), 1472);
+        assert!(RealDmemSnapshot { pieces_bytes: 0, ..s }.valid(0, REAL_DMEM_BYTES));
+        assert_eq!(RealDmemSnapshot { pieces_bytes: 0, ..s }.pieces_mb(), 0);
+        assert!(!s.valid(-1, REAL_DMEM_BYTES));
+        assert!(!s.valid(0, REAL_DMEM_BYTES - 1));
+        for bad in [
+            RealDmemSnapshot::default(),
+            RealDmemSnapshot { magic: 0, ..s },
+            RealDmemSnapshot { version: 2, ..s },
+            RealDmemSnapshot { bytes: 32, ..s },
+            RealDmemSnapshot { rc: -1, ..s },
+            RealDmemSnapshot { pool_bytes: 0, ..s },
+            RealDmemSnapshot { pieces_bytes: s.pool_bytes + 1, ..s },
+        ] {
+            assert!(!bad.valid(0, REAL_DMEM_BYTES), "expected invalid: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn real_dmem_probe_disables_itself_on_unsupported_class() {
+        unsafe extern "system" fn unsupported(
+            _: isize,
+            _: u32,
+            _: *mut std::ffi::c_void,
+            _: u32,
+            _: *mut u32,
+        ) -> i32 {
+            0xc0000003u32 as i32
+        }
+        let mut p = RealDmemProbe { query: Some(unsupported), last_ok: None };
+        assert!(p.sample().is_none());
+        assert!(p.query.is_none());
+    }
+
+    #[test]
+    fn real_dmem_probe_resets_after_5s_without_valid_sample() {
+        unsafe extern "system" fn ok(
+            _: isize,
+            _: u32,
+            out: *mut std::ffi::c_void,
+            _: u32,
+            len: *mut u32,
+        ) -> i32 {
+            let s = good();
+            std::ptr::write(out.cast::<RealDmemSnapshot>(), s);
+            *len = REAL_DMEM_BYTES;
+            0
+        }
+        unsafe extern "system" fn fail(
+            _: isize,
+            _: u32,
+            _: *mut std::ffi::c_void,
+            _: u32,
+            _: *mut u32,
+        ) -> i32 {
+            -1
+        }
+        let t0 = std::time::Instant::now();
+        let mut p = RealDmemProbe { query: Some(ok), last_ok: None };
+        p.poll_at(t0);
+        assert_eq!(real_free_mb(), Some(1472));
+        p.query = Some(fail);
+        p.poll_at(t0 + std::time::Duration::from_secs(4));
+        assert_eq!(real_free_mb(), Some(1472), "still fresh under 5 s");
+        p.poll_at(t0 + std::time::Duration::from_secs(5));
+        assert_eq!(real_free_mb(), None, "must reset to unknown at >= 5 s");
+    }
+}

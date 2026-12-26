@@ -1588,7 +1588,7 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void, initial_pso: usize)
     } else {
         DepthBias::ZERO
     };
-    let Some(old_generations) = LISTS.with_if_present(list as usize, |s| {
+    let Some((old_generations, old_named)) = LISTS.with_if_present(list as usize, |s| {
         s.poisoned = false;
         s.bound_pso = initial_pso;
         s.depth_bias = None;
@@ -1602,10 +1602,17 @@ pub(in crate::hle::d3d12x) fn on_pc_reset(list: *mut c_void, initial_pso: usize)
             s.predication = None;
             s.pred_in_state = false;
         }
-        s.take_native_generations()
+        let old_named = std::mem::take(&mut s.list_named);
+        s.list_named_since = None;
+        s.submitted_since_reset = false;
+        (s.take_native_generations(), old_named)
     }) else {
         return;
     };
+    if !old_named.is_empty() {
+        let raws: Vec<usize> = old_named.iter().map(|&(r, _)| r).collect();
+        super::super::late_release::list_named_clear(list as usize, &raws);
+    }
     if !static_bias.is_zero() {
         DEPTH_BIAS_USED.store(true, Ordering::Release);
     }

@@ -414,8 +414,9 @@ struct FakeInner {
     orphaned_offsets: HashSet<i64>,
     /// Currently mapped GPU tile address `at` -> offset.
     mapped_at: HashMap<u64, i64>,
-    /// Every `at` an offset has ever been mapped at (used to reject bogus non-zero guard `at`).
-    ever_mapped_ats: HashMap<i64, HashSet<u64>>,
+    /// Views made and not dropped: id -> (offset, `at`). An id is never given twice.
+    ids: HashMap<u64, (i64, u64)>,
+    last_id: u64,
     /// Queued tile mappings/unmaps awaiting GPU completion at `at`.
     pending_unmaps: HashMap<u64, Vec<PendingMapMark>>,
     /// Per-retired-view fence groups for each offset (`one inner Vec = one retired view`).
@@ -457,7 +458,8 @@ impl FakeInner {
             offset_counts: HashMap::new(),
             orphaned_offsets: HashSet::new(),
             mapped_at: HashMap::new(),
-            ever_mapped_ats: HashMap::new(),
+            ids: HashMap::new(),
+            last_id: 0,
             pending_unmaps: HashMap::new(),
             drop_fences: HashMap::new(),
             read_overrides: HashMap::new(),
@@ -509,11 +511,12 @@ impl FakeInner {
 
     fn view_info(&self) -> ViewInfo {
         ViewInfo {
-            version: 1,
+            version: ABI_VERSION,
             made: self.made_host_pages,
             dropped: self.dropped_host_pages,
             held_bytes: (self.offset_counts.len() * VIEW_TILE) as u64,
             orphaned_bytes: (self.orphaned_offsets.len() * VIEW_TILE) as u64,
+            lost: 0,
         }
     }
 }
@@ -764,15 +767,15 @@ impl ViewMaker for FakeViewMaker {
         Ok(g.view_info())
     }
 
-    fn map(&mut self, reqs: &[MapReq], out_offsets: &mut Vec<i64>) -> Result<(), i32> {
-        out_offsets.clear();
+    fn map(&mut self, reqs: &[MapReq], out_views: &mut Vec<ViewRef>) -> Result<(), i32> {
+        out_views.clear();
         if reqs.is_empty() {
             return Ok(());
         }
         let mut g = self.0.lock().unwrap();
         g.map_calls += 1;
         g.map_requests_total += reqs.len();
-        out_offsets.reserve(reqs.len());
+        out_views.reserve(reqs.len());
 
         for r in reqs {
             assert_eq!(r.bytes, VIEW_TILE, "FakeViewMaker expects 64 KiB tiles, got {}", r.bytes);
@@ -787,18 +790,18 @@ impl ViewMaker for FakeViewMaker {
                 r.at
             );
             if g.refuse_all_maps || g.refuse_cpus.contains(&r.cpu) {
-                out_offsets.push(-1);
+                out_views.push(ViewRef::REFUSED);
                 continue;
             }
             if g.refuse_next_maps > 0 {
                 g.refuse_next_maps -= 1;
-                out_offsets.push(-1);
+                out_views.push(ViewRef::REFUSED);
                 continue;
             }
             let existing = g.cpu_to_offset.get(&r.cpu).copied();
             if let Some(off) = existing {
                 if g.offset_counts.get(&off).copied().unwrap_or(0) >= MAX_VIEWS_PER_PAGE {
-                    out_offsets.push(-1);
+                    out_views.push(ViewRef::REFUSED);
                     continue;
                 }
             }
@@ -819,11 +822,13 @@ impl ViewMaker for FakeViewMaker {
             }
             *g.offset_counts.entry(offset).or_default() += 1;
             g.mapped_at.insert(r.at, offset);
-            g.ever_mapped_ats.entry(offset).or_default().insert(r.at);
+            g.last_id += 1;
+            let id = g.last_id;
+            g.ids.insert(id, (offset, r.at));
             g.made_host_pages += (r.bytes / HOST_PAGE) as u64;
-            out_offsets.push(offset);
+            out_views.push(ViewRef { offset, id });
         }
-        g.maps.extend(reqs.iter().copied().zip(out_offsets.iter().copied()));
+        g.maps.extend(reqs.iter().copied().zip(out_views.iter().map(|v| v.offset)));
         Ok(())
     }
 
@@ -851,45 +856,45 @@ impl ViewMaker for FakeViewMaker {
                 continue;
             }
 
-            // Validate non-zero `guard_at` first so a refused DROP never consumes fence groups.
-            if r.guard_at != 0 {
-                let known_at = g
-                    .ever_mapped_ats
-                    .get(&r.offset)
-                    .is_some_and(|ats| ats.contains(&r.guard_at));
-                assert!(
-                    known_at,
-                    "FakeViewMaker: DROP guard_at {:#x} is neither 0 nor an address offset {:#x} was mapped at",
-                    r.guard_at, r.offset
-                );
-                let _ = g.settle_unmaps_at(r.guard_at);
-                if g.mapped_at.get(&r.guard_at) == Some(&r.offset) {
-                    out_refused.push(true);
-                    refused += 1;
-                    continue;
-                }
+            // As Wine: an id that is unknown or used up, another address than the view's, and a
+            // tile that still shows the page with no other view for it there are refused, and a
+            // refused DROP never consumes fence groups.
+            let offset = r.view.offset;
+            let known = g.ids.get(&r.view.id).copied();
+            let covered = g.ids.iter().any(|(&id, &made)| id != r.view.id && made == (offset, r.guard_at));
+            let settled = g.settle_unmaps_at(r.guard_at);
+            assert!(
+                settled || known != Some((offset, r.guard_at)),
+                "FakeViewMaker: DROP at {:#x} before a queued mapping there has finished",
+                r.guard_at
+            );
+            let shown = g.mapped_at.get(&r.guard_at) == Some(&offset);
+            if known != Some((offset, r.guard_at)) || (shown && !covered) {
+                out_refused.push(true);
+                refused += 1;
+                continue;
             }
 
-            let Some(&cur_cnt) = g.offset_counts.get(&r.offset) else {
+            let Some(&cur_cnt) = g.offset_counts.get(&offset) else {
                 out_refused.push(true);
                 refused += 1;
                 continue;
             };
 
-            // Settle finished unmaps for all addresses currently mapped to `r.offset`, then
+            // Settle finished unmaps for all addresses currently mapped to `offset`, then
             // verify the remaining count covers every still-live address and every unreached
             // retired-view fence group (or pending unmap).
             let ats: Vec<u64> = g
                 .mapped_at
                 .iter()
-                .filter(|&(_, &o)| o == r.offset)
+                .filter(|&(_, &o)| o == offset)
                 .map(|(&at, _)| at)
                 .collect();
             let mut live = 0usize;
             let mut unmapping = 0usize;
             for at in ats {
                 let _ = g.settle_unmaps_at(at);
-                if g.mapped_at.get(&at) == Some(&r.offset) {
+                if g.mapped_at.get(&at) == Some(&offset) {
                     if g.pending_unmaps
                         .get(&at)
                         .is_some_and(|ms| ms.iter().any(|m| m.unmap))
@@ -901,14 +906,14 @@ impl ViewMaker for FakeViewMaker {
                 }
             }
             let mut first_unreached: Option<u64> = None;
-            let open = if let Some(groups) = g.drop_fences.get_mut(&r.offset) {
+            let open = if let Some(groups) = g.drop_fences.get_mut(&offset) {
                 groups.retain(|grp| grp.iter().any(|m| !m.reached()));
                 if let Some(m) = groups.iter().flat_map(|grp| grp.iter()).find(|m| !m.reached()) {
                     first_unreached = Some(m.value);
                 }
                 let len = groups.len();
                 if len == 0 {
-                    g.drop_fences.remove(&r.offset);
+                    g.drop_fences.remove(&offset);
                 }
                 len
             } else {
@@ -920,28 +925,29 @@ impl ViewMaker for FakeViewMaker {
                 if let Some(val) = first_unreached {
                     panic!(
                         "FakeViewMaker: DROP of offset {:#x} before fence reached {} (rem={rem}, live={live}, open={open}, unmapping={unmapping})",
-                        r.offset, val
+                        offset, val
                     );
                 }
                 let shown = live + unmapping;
                 panic!(
                     "FakeViewMaker: DROP of offset {:#x} leaves {rem} views, but it is still mapped at {shown} addresses",
-                    r.offset
+                    offset
                 );
             }
 
-            *g.offset_counts.get_mut(&r.offset).unwrap() = rem;
+            g.ids.remove(&r.view.id);
+            *g.offset_counts.get_mut(&offset).unwrap() = rem;
             g.dropped_host_pages += (r.bytes / HOST_PAGE) as u64;
             if rem == 0 {
-                g.offset_counts.remove(&r.offset);
-                g.orphaned_offsets.remove(&r.offset);
-                if let Some(cpu) = g.offset_cpu.remove(&r.offset) {
-                    if g.cpu_to_offset.get(&cpu) == Some(&r.offset) {
+                g.offset_counts.remove(&offset);
+                g.orphaned_offsets.remove(&offset);
+                if let Some(cpu) = g.offset_cpu.remove(&offset) {
+                    if g.cpu_to_offset.get(&cpu) == Some(&offset) {
                         g.cpu_to_offset.remove(&cpu);
                     }
                 }
                 if let Some(gpu) = g.gpu.as_mut() {
-                    gpu.free_offset_tile(r.offset);
+                    gpu.free_offset_tile(offset);
                 }
             }
             out_refused.push(false);

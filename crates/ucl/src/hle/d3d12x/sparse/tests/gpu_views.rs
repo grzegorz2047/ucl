@@ -131,7 +131,7 @@ fn a_buffer_placed_in_a_gpu_view_shows_its_cpu_view() {
 }
 
 /// The 64 KiB at `at` written with bytes made from `seed`; returns them.
-unsafe fn fill_tile(at: usize, seed: u64) -> Vec<u8> {
+pub(super) unsafe fn fill_tile(at: usize, seed: u64) -> Vec<u8> {
     let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     for i in 0..TILE / 8 {
         *(at as *mut u64).add(i) = next(&mut x);

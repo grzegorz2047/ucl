@@ -345,16 +345,13 @@ impl<'a> Wait<'a> {
                     budget.map(|b| b.as_millis())
                 );
             }
-            let mut step = budget.map(|b| b.saturating_sub(waited));
-            if !build.warned.load(Ordering::Relaxed) {
-                let to_long = LONG_WAIT.saturating_sub(waited);
-                step = Some(step.map_or(to_long, |s| s.min(to_long)));
-            }
+            // Never without an end: the worker for it may not have started, and nobody else would try.
+            start_missing_workers();
+            let to_long = LONG_WAIT.saturating_sub(waited);
+            let look = if to_long.is_zero() { LONG_WAIT } else { to_long };
+            let step = budget.map_or(look, |b| b.saturating_sub(waited).min(look));
             let done = build.done.lock().unwrap();
-            let done = match step {
-                None => build.cv.wait_while(done, |d| !*d).unwrap(),
-                Some(s) => build.cv.wait_timeout_while(done, s, |d| !*d).unwrap().0,
-            };
+            let done = build.cv.wait_timeout_while(done, step, |d| !*d).unwrap().0;
             if *done {
                 return true;
             }
@@ -379,6 +376,10 @@ impl Drop for Wait<'_> {
         }
         let log_long = self.logged || (waited >= LONG_WAIT && !self.p.build.warned.swap(true, Ordering::Relaxed));
         let log_slow = waited_ms >= SLOW_WAIT_LOG_MS;
+        if waited_ms < SLOW_WAIT_LOG_MS && shader_prep_trace_enabled() {
+            let trace = self.sample_trace();
+            record_sub100ms_wait(self.kind(), self.cause, self.generation, waited_us, &trace);
+        }
         if log_long || log_slow {
             let trace = self.sample_trace();
             if log_long {

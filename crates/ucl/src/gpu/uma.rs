@@ -164,7 +164,8 @@ const WINE_SPARSE_WINDOW0_CAP: usize = 1280 << 20;
 const WINE_SPARSE_WINDOW_CAP: usize = 3584 << 20;
 /// Default D3D12 backing buffer cap for GPU-view windows under Wine: full 4 GiB (`WINDOW`) so a
 /// multi-window contiguous GPU view of CPU memory never develops an unmapped hole between slots.
-/// Override for experiments: `UCL_VIEW_WINDOW_MB`.
+/// Override for experiments: `UCL_VIEW_WINDOW_MB`, one size for all of them or a comma-separated
+/// size per view window in order (`3072,2048`). A window the list does not name stays full.
 const WINE_VIEW_WINDOW_CAP: usize = WINDOW;
 /// Alignment for capped window sizes (matches 2 MiB direct-memory / hardware page-table granules).
 const WINDOW_CAP_ALIGN: usize = 2 << 20;
@@ -172,7 +173,7 @@ const WINDOW_CAP_ALIGN: usize = 2 << 20;
 fn parse_window_cap_mb(env: Option<&str>, default: usize, min_bytes: usize) -> usize {
     let raw = env
         .and_then(|s| s.trim().parse::<usize>().ok())
-        .and_then(|mb| mb.checked_shl(20))
+        .and_then(|mb| mb.checked_mul(1 << 20))
         .unwrap_or(default);
     let clamped = raw.clamp(min_bytes, WINDOW);
     if clamped == WINDOW {
@@ -194,9 +195,15 @@ fn sparse_window_cap_for(k: usize, env_w0: Option<&str>, env_other: Option<&str>
     }
 }
 
-fn view_window_cap_for(env: Option<&str>, under_wine: bool) -> usize {
+/// Buffer cap of each view window. One value caps them all; in a list each value caps its own
+/// window, and a window without a (readable) value keeps the default.
+fn view_window_caps_for(env: Option<&str>, under_wine: bool) -> [usize; VIEW_WINDOWS] {
     let default = if under_wine { WINE_VIEW_WINDOW_CAP } else { WINDOW };
-    parse_window_cap_mb(env, default, 256 << 20)
+    let list: Vec<&str> = env.map(|s| s.split(',').collect()).unwrap_or_default();
+    std::array::from_fn(|i| {
+        let own = if list.len() == 1 { Some(list[0]) } else { list.get(i).copied() };
+        parse_window_cap_mb(own, default, 256 << 20)
+    })
 }
 
 fn configured_sparse_window_cap(k: usize) -> usize {
@@ -205,9 +212,9 @@ fn configured_sparse_window_cap(k: usize) -> usize {
     sparse_window_cap_for(k, w0.as_deref(), other.as_deref(), crate::util::under_wine())
 }
 
-fn configured_view_window_cap() -> usize {
+fn configured_view_window_caps() -> [usize; VIEW_WINDOWS] {
     let env = std::env::var("UCL_VIEW_WINDOW_MB").ok();
-    view_window_cap_for(env.as_deref(), crate::util::under_wine())
+    view_window_caps_for(env.as_deref(), crate::util::under_wine())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -443,8 +450,8 @@ impl Uma {
         let coh_wins = coherent_window_sizes(size, coherent, windows).len();
         let sparse_wins = (windows - coh_wins).min(MAX_RUNTIME_SPARSE_WINDOWS);
         let sparse_caps: Vec<usize> = (0..sparse_wins).map(configured_sparse_window_cap).collect();
-        let view_cap = configured_view_window_cap();
-        Self::reserve_runtime_with_caps(size, coherent, windows, &sparse_caps, view_cap)
+        let view_caps = configured_view_window_caps();
+        Self::reserve_runtime_with_caps(size, coherent, windows, &sparse_caps, &view_caps)
     }
 
     fn reserve_runtime_with_caps(
@@ -452,7 +459,7 @@ impl Uma {
         coherent: usize,
         windows: usize,
         sparse_caps: &[usize],
-        view_cap: usize,
+        view_caps: &[usize],
     ) -> Option<Uma> {
         let coh_sizes = coherent_window_sizes(size, coherent, windows);
         let coh_wins = coh_sizes.len();
@@ -463,7 +470,6 @@ impl Uma {
         let all_full_sparse = sparse_caps.iter().all(|&c| c == WINDOW);
         let sparse_len = sparse_wins * WINDOW;
         let view_wins = view_windows(windows);
-        let view_cap = view_cap.clamp(GRAIN, WINDOW);
         let views_at = sparse_wins + coh_wins;
         let whole = view_wins > 0;
         if views_at + view_wins > windows {
@@ -545,7 +551,9 @@ impl Uma {
                 inner.free.insert(k * WINDOW, c_size);
                 kinds[k] = WindowKind::Committed(c_size);
             }
-            kinds[views_at..views_at + view_wins].fill(WindowKind::View(view_cap));
+            for (i, kind) in kinds[views_at..views_at + view_wins].iter_mut().enumerate() {
+                *kind = WindowKind::View(view_caps.get(i).copied().unwrap_or(WINDOW).clamp(GRAIN, WINDOW));
+            }
             let mut sparse_free: (BTreeMap<usize, usize>, BTreeMap<usize, usize>) = Default::default();
             if all_full_sparse {
                 sparse_free.0.insert(base, sparse_len);
@@ -748,10 +756,11 @@ impl Uma {
         let out = single
             .or_else(|| take_sparse_in(&mut g, above_0, end, size, GRAIN, false))
             .or_else(|| take_sparse_in(&mut g, lo, end, size, GRAIN, false));
-        if out.is_none() && self.has_capped_sparse_window() {
+        if out.is_none() {
             crate::xlog_warn!(
-                "UMA: sparse_reserve({} MiB) failed under capped sparse windows (falling back to plain memory)",
-                size >> 20
+                "UMA: sparse_reserve({} MiB) failed (capped={}; falling back to plain memory)",
+                size >> 20,
+                self.has_capped_sparse_window()
             );
         }
         out
@@ -1120,9 +1129,17 @@ impl Uma {
             self.trace(size, Some(p as usize), used);
         }
         if zero {
-            unsafe { std::ptr::write_bytes(p, 0, size) };
+            unsafe { crate::hle::kernelx::window_use::zero(p, size) };
         }
         Some(p)
+    }
+
+    /// The block from `alloc` that `p` lies in (address, bytes).
+    pub fn block_of(&self, p: usize) -> Option<(usize, usize)> {
+        let off = p.checked_sub(self.base)?;
+        let g = self.inner.lock().unwrap();
+        let (&o, &l) = g.used.range(..=off).next_back()?;
+        (off < o + l).then_some((self.base + o, l))
     }
 
     /// The bytes of the block from `alloc` at `p` (None: not one of ours).
@@ -1156,6 +1173,7 @@ impl Uma {
         let off = p - self.base;
         let Some(orig) = g.used.remove(&off) else { return false };
         g.used_bytes = g.used_bytes.saturating_sub(orig);
+        crate::hle::kernelx::window_use::gone(p, orig);
         let (mut start, mut len) = (off, orig);
         // merge with the free neighbours
         if let Some((&o, &l)) = g.free.range(..off).next_back() {
@@ -1577,9 +1595,11 @@ pub fn get() -> Option<&'static Uma> {
                         .map(|k| u.buffer_size(k) >> 20)
                         .collect();
                     let view_n = view_caps.len();
-                    let view_desc = match view_caps.first() {
-                        Some(&cap) if cap < (WINDOW >> 20) => format!("{view_n} view window(s) ({cap} MB buf cap)"),
-                        _ => format!("{view_n} view window(s)"),
+                    let view_desc = if view_caps.iter().any(|&cap| cap < (WINDOW >> 20)) {
+                        let caps: Vec<String> = view_caps.iter().map(|cap| cap.to_string()).collect();
+                        format!("{view_n} view window(s) ({} MB buf cap)", caps.join("+"))
+                    } else {
+                        format!("{view_n} view window(s)")
                     };
                     crate::xlog_info!(
                         "UMA: {} sparse VRAM window(s) ({} MB VA) + {} coherent window(s) ({} MB) + {} for GPU views at {:#x}",

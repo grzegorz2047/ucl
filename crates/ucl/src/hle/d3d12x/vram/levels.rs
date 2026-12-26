@@ -1139,12 +1139,36 @@ static UNTRACKED_SRV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::
 
 /// Mark `resource` as having an untracked SRV escape hatch (fail-closed pin against Layer 4B live
 /// fine-mip eviction). Safe to call from any lock context (`Sharded` is a strict leaf lock).
+#[track_caller]
 pub(super) fn mark_untracked_srv(resource: usize) {
     if resource == 0 || !srv_tracking_enabled() {
         return;
     }
     if UNTRACKED_SRV_RESOURCES.insert(resource, ()).is_none() {
-        UNTRACKED_SRV_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let n = UNTRACKED_SRV_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release) + 1;
+        note_untracked_by(std::panic::Location::caller(), n as u64);
+    }
+}
+
+/// Which places pin textures as untracked: a pinned one never gives fine levels back, so this says
+/// what holds the memory the live mip eviction cannot get.
+fn note_untracked_by(at: &'static std::panic::Location<'static>, live: u64) {
+    static BY: std::sync::Mutex<std::collections::BTreeMap<(&'static str, u32), u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    static MARKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut by = BY.lock().unwrap_or_else(|e| e.into_inner());
+    *by.entry((at.file(), at.line())).or_default() += 1;
+    let n = MARKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n >= 64 && (n.is_power_of_two() || n % 4096 == 0) {
+        let each: Vec<String> = by
+            .iter()
+            .map(|((f, l), c)| format!("{}:{l} {c}", f.rsplit(['/', '\\']).next().unwrap_or(f)))
+            .collect();
+        let (queued, tex, tiles, rejected) = live_mip_evict_stats_snapshot();
+        crate::xlog_info!(
+            "D3D12.X: textures no longer able to give fine levels back: {n} so far, {live} live; by place: {}; live mip eviction: queued {queued}, unmapped {tex} ({tiles} tiles), rejected {rejected}",
+            each.join(", ")
+        );
     }
 }
 
@@ -1198,6 +1222,9 @@ pub(super) struct Target {
     pub(super) recycle: Option<ReservedKey>,
     /// bitmask of `TOUCH_*` operations observed on this resource while `UCL_ACTIVITY=1` is enabled
     pub(super) touch_mask: u8,
+    /// Set if an upload was skipped while `!mapped`; triggers whole re-upload if a `HeldUnmap`
+    /// is cancelled during `remap_if_unmapped_inner`.
+    pub(super) upload_skipped_while_unmapped: bool,
 }
 
 impl Target {
@@ -2349,7 +2376,7 @@ pub(in crate::hle::d3d12x) fn prepare_and_note_srv_for_mip_trim_status(
                     0
                 };
                 let clamp = if dim_pclamp > 0 {
-                    deferred_pressure_clamp(&entry.desc, entry.prefer_committed, dim_pclamp)
+                    deferred_pressure_clamp(&entry.desc, entry.prefer_committed || entry.prefer_small_tex, dim_pclamp)
                 } else {
                     0
                 };
@@ -2624,6 +2651,17 @@ pub(in crate::hle::d3d12x) fn note_copy_source_read(resource: usize, subresource
     }
 }
 
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn target_min_srv_mip_for_test(target_key: usize) -> Option<u32> {
+    let g = lock_pages();
+    for pages in g.values().flatten() {
+        if let Some(t) = pages.targets.get(&target_key) {
+            return t.levels.as_ref().and_then(|lv| lv.min_srv_mip);
+        }
+    }
+    None
+}
+
 /// Layer 4B Phase 2: poll queued `PendingLiveMipUnmap` entries whose GPU `CoolingFence` has
 /// completed and unmap their evicted fine mip groups (`0..target_cutoff`) via `UpdateTileMappings`
 /// (`NULL` or `zero_heap`), strictly preserving the coarsest resident mip group 100% resident.
@@ -2689,6 +2727,10 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_bounded(
                 let Some(r) = leased_adopted.get(&entry.key) else { continue };
                 r
             } else {
+                // (gone from the targets it may be a freed object: `dead_textures` ends them)
+                if !pages.targets.contains_key(&entry.key) {
+                    continue;
+                }
                 let raw = entry.key as *mut c_void;
                 let Some(r) = ID3D12Resource::from_raw_borrowed(&raw).cloned() else { continue };
                 leased_unadopted.push(r);
@@ -2701,8 +2743,14 @@ pub(super) unsafe fn poll_live_fine_mip_eviction_bounded(
                 || lv.residency_gen != entry.residency_gen
                 || lv.gpu_written
                 || lv.owed != 0
+                || upload_pins::is_upload_busy(entry.key)
                 || is_untracked_srv_target(entry.key, entry.placement_key, lv);
             if stale_or_unsafe {
+                if upload_pins::is_upload_busy(entry.key) {
+                    upload_pins::note_unmap_put_off_once();
+                    deferred_back.push(entry);
+                    continue;
+                }
                 if lv.pending_evict_cutoff == entry.target_cutoff {
                     lv.pending_evict_cutoff = 0;
                     if let Some(fm) = lv.finest_mapped_mip() {
@@ -3160,7 +3208,9 @@ unsafe fn begin_live_fine_mip_eviction_inner(
                                 Some(&desc),
                                 m.heap.pc_srv,
                             );
-                            super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource);
+                            if super::super::console_heap::republish_leased_srv(m.heap, m.entry.resource) {
+                                super::dead_textures::note_view_restored();
+                            }
                         }
                         clamped_pks.insert(pk);
                     }
@@ -3498,6 +3548,10 @@ unsafe fn run_pass1_pass2_mip_trim_bounded(
                     if !t.mapped {
                         continue;
                     }
+                    if upload_pins::is_upload_busy(*key) {
+                        upload_pins::note_unmap_put_off_once();
+                        continue;
+                    }
                     let Some(lv) = t.levels.as_mut() else { continue };
                     let dim_pclamp = if hard_active {
                         live_pressure_clamp_for_dims(u64::from(lv.width), lv.height)
@@ -3748,6 +3802,7 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
     };
     let res = deferred_real.as_ref().unwrap_or(res);
     let key = res.as_raw() as usize;
+    let mut owed_for_gpu_write: Option<(usize, u32, u32)> = None;
     let (fresh, refused_budget, unmapped_coarse, coarsest_tiles, pending_prio, refused_rewrite_key, refused_decreased) = {
         let mut g = lock_pages();
         let mut result: Option<(Vec<u32>, bool, bool, usize, Option<(ID3D12Device, Vec<(ID3D12Heap, super::super::residency_priority::ResidencyTier)>)>, Option<usize>, bool)> = None;
@@ -3768,6 +3823,10 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             let mut refused_changed = false;
             let mut refused_decreased = false;
             if levels.is_none() {
+                let lv_mips = t.levels.as_ref().map_or(1, |lv| lv.mips.max(1));
+                let total_subs = res.GetDesc().DepthOrArraySize.max(1) as u32;
+                let arr = if res.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { total_subs };
+                owed_for_gpu_write = Some((placement_key, lv_mips, arr));
                 // (all of it before a GPU write: what the GPU writes is not in the title's memory)
                 if let Some(lv) = t.levels.as_mut() {
                     lv.gpu_written = true;
@@ -4025,8 +4084,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                             let (textures, stand, mapped, _) = level_stats();
                             let (zero_ref, zero_delta) = LEVEL_LOG_ZERO_REFUSALS_TRACKER
                                 .snapshot_for(ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed));
+                            let (put_off, longest_ms) = upload_pins::unmap_put_off_stats();
                             crate::xlog_info!(
-                                "D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far, zero_mapped_refusals={zero_ref} (+{zero_delta}))",
+                                "D3D12.X: level pages: {textures} textures standing for {} MB have pages for {} MB ({groups} levels given pages so far, zero_mapped_refusals={zero_ref} (+{zero_delta}); unmaps put off={put_off} (max {longest_ms} ms))",
                                 stand >> 4,
                                 mapped >> 4,
                             );
@@ -4039,6 +4099,9 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
                 fresh.extend(levels);
             }
             fresh.sort_unstable();
+            if !fresh.is_empty() {
+                upload_pins::cancel_pending_levels(key, &fresh);
+            }
             let mut unmapped_coarse = false;
             let mut coarsest_tiles = 0usize;
             if !target_gone {
@@ -4127,6 +4190,11 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
             enqueue_pending_deferred_rewrite(rewrite_key);
         }
     }
+    if let Some((owed_key, lv_mips, arr)) = owed_for_gpu_write {
+        if !fresh.is_empty() {
+            mark_owed_levels(owed_key, lv_mips, arr, &fresh);
+        }
+    }
     MapLevelsOutcome { fresh, refused_budget, unmapped_coarse, coarsest_tiles, refused_unclamp_key }
 }
 
@@ -4138,11 +4206,27 @@ pub(in crate::hle::d3d12x) unsafe fn map_levels_checked(res: &ID3D12Resource, le
 /// levels would with it (tiled resources tier 2). Its pages go back to the pools when no other
 /// texture uses them (`release_tiles`, `IDLE`). Returns the tiles that lost their pages.
 pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[u32]) -> u64 {
+    unmap_levels_for(res.as_raw() as usize, res, zero, 0)
+}
+
+/// Like [`unmap_levels`], checking upload pins/fences first (`own_pins` excludes the caller's own
+/// active pin count). If an upload is planned or in flight, records `(title_key, res, zero)` in
+/// the pending list so pages are returned once the upload finishes and the levels are still zero.
+pub(in crate::hle::d3d12x) unsafe fn unmap_levels_for(
+    title_key: usize,
+    res: &ID3D12Resource,
+    zero: &[u32],
+    own_pins: u32,
+) -> u64 {
     if zero.is_empty() {
         return 0;
     }
-    let _levels = part(Part::Levels);
     let key = res.as_raw() as usize;
+    if upload_pins::is_upload_busy_excluding(key, own_pins) {
+        upload_pins::defer_level_unmap(title_key, res, zero);
+        return 0;
+    }
+    let _levels = part(Part::Levels);
     let mut g = lock_pages();
     for pages in g.values_mut().flatten() {
         let Some(t) = pages.targets.get_mut(&key) else { continue };
@@ -4220,8 +4304,9 @@ pub(in crate::hle::d3d12x) unsafe fn unmap_levels(res: &ID3D12Resource, zero: &[
             let (textures, stand, mapped, _) = level_stats();
             let (zero_ref, zero_delta) = LEVEL_LOG_ZERO_REFUSALS_TRACKER
                 .snapshot_for(ZERO_MAPPED_REFUSALS.load(std::sync::atomic::Ordering::Relaxed));
+            let (put_off, longest_ms) = upload_pins::unmap_put_off_stats();
             crate::xlog_info!(
-                "D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB (zero_mapped_refusals={zero_ref} (+{zero_delta}))",
+                "D3D12.X: level pages: {n} times a texture's levels lost their texels and gave their pages back; {textures} textures standing for {} MB have pages for {} MB (zero_mapped_refusals={zero_ref} (+{zero_delta}); unmaps put off={put_off} (max {longest_ms} ms))",
                 stand >> 4,
                 mapped >> 4,
             );
@@ -4311,6 +4396,7 @@ pub(in crate::hle::d3d12x) fn note_srv(resource: usize, desc: Option<&D3D12_SHAD
 /// Record a `TOUCH_*` interaction on placed texture `resource` (`UCL_TILE_TELEMETRY=1` only),
 /// and unconditionally handle [`TOUCH_UNTRACKED_SRV`] escape-hatch pinning even before placement
 /// registration or when tile telemetry is off.
+#[track_caller]
 pub(in crate::hle::d3d12x) fn note_touch(resource: usize, bits: u8) {
     if resource == 0 || bits == 0 {
         return;
@@ -4340,6 +4426,127 @@ pub(in crate::hle::d3d12x) fn note_touch(resource: usize, bits: u8) {
             return;
         }
     }
+}
+
+/// For `UCL_UNBOUND_WRITE_CHECK=1`: returns `Some((mapped_tiles, total_tiles, target_mapped))`
+/// if `resource` (resolving deferred placeholders to their materialized backing) is a placed VRAM
+/// target that is unmapped or whose checked subresource(s) lie in an unmapped lazy-level group.
+/// Does not gate on `is_placed_texture(resource)` because `texture_upload` passes unadopted
+/// materialized resources directly.
+pub(in crate::hle::d3d12x) fn check_target_subresource_bound(resource: usize, sub: Option<u32>) -> Option<(u32, u32, bool)> {
+    if resource == 0 {
+        return None;
+    }
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    let g = PAGES.lock().unwrap();
+    for pages in g.values().flatten() {
+        if let Some(t) = pages.targets.get(&key) {
+            if !t.mapped {
+                if pages.held_unmaps.iter().any(|h| h.res.as_raw() as usize == key) {
+                    return None;
+                }
+                return Some((0, t.total, false));
+            }
+            if let Some(l) = t.levels.as_ref() {
+                let is_unbound = if let Some(sub_idx) = sub {
+                    let mip = sub_idx % l.mips.max(1);
+                    let grp = l.group_of(mip);
+                    l.groups.get(grp).is_some_and(|x| !x.3)
+                } else {
+                    l.groups.iter().any(|x| !x.3)
+                };
+                if is_unbound {
+                    let mapped: u32 = l.groups.iter().filter(|x| x.3).map(|x| x.2).sum();
+                    return Some((mapped, t.total, true));
+                }
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Atomically check `target.mapped` AND pin `real_key` under the single `PAGES` lock
+/// (lock order `PAGES -> PINS`). If the target is currently unmapped, marks
+/// `upload_skipped_while_unmapped = true` and returns `None` so the caller calls
+/// `texture_upload::unknown(&d.known)` without pushing to `RETRY`.
+pub(in crate::hle::d3d12x) fn pin_upload_if_mapped(real_key: usize) -> Option<upload_pins::UploadPinGuard> {
+    if real_key == 0 {
+        return Some(upload_pins::UploadPinGuard::empty());
+    }
+    let mut g = lock_pages();
+    for pages in g.values_mut().flatten() {
+        if let Some(t) = pages.targets.get_mut(&real_key) {
+            if !t.mapped {
+                t.upload_skipped_while_unmapped = true;
+                return None;
+            }
+            return Some(upload_pins::pin_upload(real_key));
+        }
+    }
+    Some(upload_pins::pin_upload(real_key))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum TargetDiagState {
+    HeldBound,
+    Unmapped,
+    HeldUnmapPastHold,
+    UnbackedLevel,
+}
+
+impl TargetDiagState {
+    pub(in crate::hle::d3d12x) fn as_str(self) -> &'static str {
+        match self {
+            Self::HeldBound => "held_bound",
+            Self::Unmapped => "unmapped",
+            Self::HeldUnmapPastHold => "held_unmap_past_hold",
+            Self::UnbackedLevel => "unbacked_level",
+        }
+    }
+}
+
+/// Phase-2 diagnostic classification for `UCL_UNBOUND_WRITE_CHECK=1` (`kind=table_uav`):
+/// distinguishes active `HeldUnmap` (`HeldBound`, so callers stop and do NOT fall through to
+/// `placements::is_superseded`), `HeldUnmap` stuck past a 500 ms hold, unmapped targets, and
+/// mapped targets with an unbacked lazy level group for a **known** `mip` only.
+pub(in crate::hle::d3d12x) fn check_target_diag(
+    resource: usize,
+    mip: Option<u32>,
+) -> Option<(TargetDiagState, String)> {
+    if resource == 0 {
+        return None;
+    }
+    let key = materialized_resource(resource).map_or(resource, |r| r.as_raw() as usize);
+    let g = PAGES.lock().unwrap();
+    for pages in g.values().flatten() {
+        if let Some(t) = pages.targets.get(&key) {
+            if !t.mapped {
+                if let Some(h) = pages.held_unmaps.iter().find(|h| h.res.as_raw() as usize == key) {
+                    if h.put_off_since.is_some_and(|s| s.elapsed() >= std::time::Duration::from_millis(500)) {
+                        return Some((
+                            TargetDiagState::HeldUnmapPastHold,
+                            format!("tiles=0/{}", t.total),
+                        ));
+                    }
+                    return Some((TargetDiagState::HeldBound, String::new()));
+                }
+                return Some((TargetDiagState::Unmapped, format!("tiles=0/{}", t.total)));
+            }
+            if let (Some(l), Some(m)) = (t.levels.as_ref(), mip) {
+                let grp = l.group_of(m % l.mips.max(1));
+                if l.groups.get(grp).is_some_and(|x| !x.3) {
+                    let mapped: u32 = l.groups.iter().filter(|x| x.3).map(|x| x.2).sum();
+                    return Some((
+                        TargetDiagState::UnbackedLevel,
+                        format!("mips={} tiles={mapped}/{}", l.mips, t.total),
+                    ));
+                }
+            }
+            return None;
+        }
+    }
+    None
 }
 
 /// Title VA and byte span of a placed `vram` texture (used by `UCL_TILE_TELEMETRY=1` GPU-write telemetry).
@@ -4388,11 +4595,22 @@ pub(in crate::hle::d3d12x) fn has_lazy_levels(resource: usize) -> bool {
 /// live fine-mip eviction (`UCL_LIVE_MIP_EVICT=1`, or `auto` with an acting `dmem_governor`) are
 /// enabled, so later clamp/unclamp rewrites can always find and update every tracked SRV.
 pub(in crate::hle::d3d12x) fn should_track_lazy_srv_for_refused_clamp(resource: usize) -> bool {
-    refused_mip_clamp_enabled()
-        && (local_budget::any_active()
-            || has_any_refused_mip_clamp()
-            || (live_mip_evict_srv_tracking_active() && srv_tracking_enabled()))
-        && has_lazy_levels(resource)
+    lazy_srvs_stay_tracked() && has_lazy_levels(resource)
+}
+
+/// The part of [`should_track_lazy_srv_for_refused_clamp`] that does not look at the resource:
+/// takes no lock, so the rewrite of deferred SRVs can ask under its own.
+pub(super) fn lazy_srvs_stay_tracked() -> bool {
+    lazy_srvs_stay_tracked_for(
+        refused_mip_clamp_enabled(),
+        local_budget::any_active() || has_any_refused_mip_clamp(),
+        live_mip_evict_srv_tracking_active() && srv_tracking_enabled(),
+    )
+}
+
+/// A budget or a refused clamp, or the live eviction alone, is enough; the clamp must be on.
+pub(super) const fn lazy_srvs_stay_tracked_for(clamp: bool, budget_or_refused: bool, live_evict: bool) -> bool {
+    clamp && (budget_or_refused || live_evict)
 }
 
 /// Whether `resource` is a texture with lazy levels of which some have no pages yet.
@@ -4541,6 +4759,10 @@ fn level_mask(resource: usize, fill: bool) -> Option<(u64, Vec<u32>, u64)> {
     let mut g = lock_pages();
     for pages in g.values_mut().flatten() {
         let Some(t) = pages.targets.get_mut(&key) else { continue };
+        if !t.mapped {
+            let rebind_gen = t.levels.as_ref().map_or(0, |lv| lv.rebind_gen);
+            return Some((0, Vec::new(), rebind_gen));
+        }
         let lv = t.levels.as_mut()?;
         let owed = if fill { std::mem::take(&mut lv.owed) } else { 0 };
         let rebind_gen = lv.rebind_gen;

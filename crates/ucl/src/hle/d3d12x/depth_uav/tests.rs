@@ -695,6 +695,87 @@ fn gpu_lazy_depth_twin_allocates_zero_vram_at_uav_and_backs_on_first_barrier() {
     assert_eq!(twin_state(twin_raw), None, "dropped twin must not remain in TWIN_RES");
 }
 
+/// A buffer made in UNORDERED_ACCESS that leaves it: its twin was never filled, so nothing is copied
+/// back, and the twin gets no memory for that. The next way in gives it its memory and the copy.
+#[test]
+fn gpu_lazy_depth_twin_gets_no_memory_on_a_way_out_without_a_copy() {
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no D3D12 device");
+        return;
+    };
+    let _vram_lock = super::super::vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lazy = TestLazyBackingGuard::set(true);
+    let dev_raw = dev.as_raw();
+    let dev_key = dev_raw as usize;
+
+    let ds_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 256,
+        Height: 256,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ..Default::default()
+    };
+    let heap_props = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let mut ds_res: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &ds_desc,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            None,
+            &mut ds_res,
+        )
+        .expect("create depth resource");
+    }
+    let ds_res = ds_res.unwrap();
+    let res_raw = ds_res.as_raw() as usize;
+    let bytes_before = lazy_backing_bytes_for(dev_key);
+    assert!(register(res_raw, &desc(3, 256, 256, 40, 1, 6), None, DEPTH_WRITE));
+
+    let resolved = unsafe { resolve_uav(dev_raw, ds_res.as_raw(), Some(&ds_desc), Some(&uav2d(DXGI_FORMAT_R32_FLOAT, 0))) };
+    let twin_raw = match resolved {
+        Resolve::Twin(p, _) => p as usize,
+        _ => panic!("expected Resolve::Twin for lazy depth twin"),
+    };
+    assert_ne!(twin_raw, 0);
+    assert_eq!(
+        lazy_backing_bytes_for(dev_key),
+        bytes_before,
+        "lazy twin must consume 0 physical VRAM at CreateUnorderedAccessView"
+    );
+    {
+        let o = OBJECTS.get(res_raw).unwrap();
+        let inner = o.cell.inner.lock().unwrap();
+        let t = inner.twins[0].as_ref().expect("depth twin created");
+        assert!(t.unbacked, "twin must start unbacked");
+        assert!(t.backing.is_none(), "no backing heap yet");
+    }
+
+    let mut barriers = vec![tr(res_raw, ALL, UA, DEPTH_WRITE)];
+    let plan = plan_barriers(&mut barriers, true, &mut Vec::new());
+    assert!(plan.to_plane.is_empty(), "nothing was copied into the twin: nothing to copy back");
+    assert_eq!(lazy_backing_bytes_for(dev_key), bytes_before, "a way out without a copy must not back the twin");
+    drop(plan);
+
+    let mut barriers = vec![tr(res_raw, ALL, DEPTH_WRITE, UA)];
+    let plan = plan_barriers(&mut barriers, true, &mut Vec::new());
+    assert_eq!(plan.to_twin.len(), 1, "the way in plans the copy into the twin");
+    assert!(lazy_backing_bytes_for(dev_key) > bytes_before, "and gives the twin its memory");
+    drop(plan);
+
+    let mut barriers = vec![tr(res_raw, ALL, UA, DEPTH_WRITE)];
+    let plan = plan_barriers(&mut barriers, true, &mut Vec::new());
+    assert_eq!(plan.to_plane.len(), 1, "the way out after it copies back");
+    drop(plan);
+    forget(res_raw);
+    assert_eq!(lazy_backing_bytes_for(dev_key), bytes_before);
+}
+
 #[test]
 fn u16_counts_and_most_frequent_u16_decode_r16_twins() {
     // 4x2 R16 image with row pitch 16 (8 bytes padding per row):
@@ -1428,4 +1509,97 @@ fn native_depth_uav_forget_gen_prevents_aba_on_reused_pointer() {
     assert!(kept(res_twin), "stale generation must not erase reused twin pointer");
     forget_gen(res_twin, tgen2);
     assert!(!kept(res_twin), "matching generation must remove twin entry");
+}
+
+#[test]
+fn is_unbacked_twin_distinguishes_lazy_from_backed() {
+    let Ok(dev) = crate::gpu::recomp::runner::device() else {
+        crate::gpu::recomp::runner::skip_test("no D3D12 device");
+        return;
+    };
+    let mut res_opt: Option<ID3D12Resource> = None;
+    let buf_desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: 64 << 10,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    unsafe {
+        dev.CreateReservedResource(&buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res_opt).unwrap();
+    }
+    let lazy_res = res_opt.unwrap();
+    let lazy_raw = lazy_res.as_raw() as usize;
+
+    let mut backed_opt: Option<ID3D12Resource> = None;
+    unsafe {
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &buf_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut backed_opt,
+        ).unwrap();
+    }
+    let backed_res = backed_opt.unwrap();
+    let backed_raw = backed_res.as_raw() as usize;
+
+    assert!(!is_unbacked_twin(0));
+    assert!(!is_unbacked_twin(backed_raw));
+
+    let va = 0x5_4400_0000usize;
+    let key = Key {
+        dim: 3,
+        at: va,
+        placed: true,
+        width: 64,
+        height: 64,
+        array: 1,
+        mips: 1,
+        format: 39,
+    };
+    let cell = Arc::new(Cell {
+        key,
+        id: 0xDEAD_7777,
+        console_format: 40,
+        twinned: AtomicBool::new(true),
+        entered: AtomicBool::new(false),
+        stencil_entered: AtomicBool::new(false),
+        inner: Mutex::new(Inner {
+            members: 1,
+            made_in: Some(D3D12_RESOURCE_STATE_DEPTH_WRITE.0 as u32),
+            twins: [Some(Twin::lazy(lazy_res.clone(), 0xDEAD_7777)), None],
+        }),
+    });
+    {
+        let mut g = KEY_STATE.lock().unwrap();
+        let ks = g.get_or_insert_with(KeyState::default);
+        ks.cells.insert(key, Arc::clone(&cell));
+    }
+    TWINS.fetch_add(1, Ordering::Relaxed);
+
+    assert!(is_unbacked_twin(lazy_raw), "lazy 0-byte twin must return true");
+    assert!(!is_unbacked_twin(backed_raw), "unrelated resource must return false");
+
+    // Flip to backed and verify `is_unbacked_twin` returns false.
+    {
+        let mut inner = cell.inner.lock().unwrap();
+        if let Some(t) = inner.twins[0].as_mut() {
+            t.unbacked = false;
+        }
+    }
+    assert!(!is_unbacked_twin(lazy_raw), "backed twin must return false");
+
+    {
+        let mut g = KEY_STATE.lock().unwrap();
+        if let Some(ks) = g.as_mut() {
+            ks.cells.remove(&key);
+        }
+    }
+    TWINS.fetch_sub(1, Ordering::Relaxed);
 }

@@ -50,6 +50,10 @@ pub(super) struct Item {
     /// levels writable). Levels with bit 0 are skipped in `plan_item` so unmapped / shared-zero
     /// tiles are never copied into and zero mips consume zero staging bandwidth.
     pub mapped_levels: Option<u64>,
+    /// Optional explicit subresource filter (`None`: all mapped subresources). Used by submit-time
+    /// owed-subresource initialization so non-owed GPU-written subresources are neither
+    /// transitioned nor overwritten.
+    pub subresource_filter: Option<Vec<u32>>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -548,6 +552,147 @@ unsafe fn changed_with_scratch(
     (out, bytes)
 }
 
+/// Result of a read-only comparison between a texture's stored per-page hashes (`Known::hashes`)
+/// and current title memory (`rev#4223`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct KnownPageCompare {
+    pub expected_pages: usize,
+    pub known_pages: usize,
+    pub nonzero_old_pages: usize,
+    pub nonzero_same: usize,
+    pub nonzero_changed: usize,
+    pub zero_old_changed: usize,
+    pub had_zero_hash: bool,
+    pub bytes_hashed: u64,
+}
+
+impl KnownPageCompare {
+    /// True iff every page (zero or non-zero) has a known hash and still matches title memory.
+    pub fn all_pages_unchanged(self) -> bool {
+        self.expected_pages > 0
+            && self.known_pages == self.expected_pages
+            && !self.had_zero_hash
+            && self.nonzero_changed == 0
+            && self.zero_old_changed == 0
+    }
+}
+
+/// Compare all pages of `[src, src + size)` against `known.hashes` without mutating `known` and
+/// without holding `known`'s lock across memory reads. When `stop_on_first_unchanged_nonzero` is
+/// true, stops immediately upon seeing the first unchanged non-zero page (`rev#4226` #6).
+pub(super) unsafe fn compare_known_pages(
+    known: &Known,
+    src: usize,
+    size: usize,
+    pages: Option<&PageMap>,
+    stop_on_first_unchanged_nonzero: bool,
+) -> KnownPageCompare {
+    let expected_pages = pages_of(src, size);
+    let mut cmp = KnownPageCompare {
+        expected_pages,
+        known_pages: 0,
+        nonzero_old_pages: 0,
+        nonzero_same: 0,
+        nonzero_changed: 0,
+        zero_old_changed: 0,
+        had_zero_hash: false,
+        bytes_hashed: 0,
+    };
+    if expected_pages == 0 || size == 0 {
+        return cmp;
+    }
+    let hashes = known.lock().unwrap().hashes.clone();
+    cmp.known_pages = hashes.len();
+    if hashes.len() != expected_pages {
+        return cmp;
+    }
+    if hashes.iter().any(|&h| h == 0) {
+        cmp.had_zero_hash = true;
+        return cmp;
+    }
+    let first = (src / PAGE) * PAGE;
+    let end = src.saturating_add(size);
+    let whole_zero = whole_zero_hash();
+    let group_cap = if pages.is_some() { READ } else { COMPARE_READ };
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    let mut idx = 0usize;
+    'outer: while idx < expected_pages {
+        let p_start = first + idx * PAGE;
+        let chunk_at = p_start.max(src);
+        let mut idx_end = idx + 1;
+        while idx_end < expected_pages {
+            let next_to = (first + (idx_end + 1) * PAGE).min(end);
+            if next_to.saturating_sub(chunk_at) > group_cap {
+                break;
+            }
+            idx_end += 1;
+        }
+        let chunk_to = (first + idx_end * PAGE).min(end);
+        let chunk_len = chunk_to.saturating_sub(chunk_at);
+        let mut early_stop = false;
+        read(pages, chunk_at, chunk_len, |b| {
+            for k in idx..idx_end {
+                let pa = (first + k * PAGE).max(src);
+                let pz = (first + (k + 1) * PAGE).min(end);
+                let slice = &b[pa - chunk_at..pz - chunk_at];
+                cmp.bytes_hashed = cmp.bytes_hashed.saturating_add(slice.len() as u64);
+                let old_h = hashes[k];
+                let zh = zero_hash(src, size, k);
+                let cur_h = if slice.len() == PAGE
+                    && old_h == whole_zero
+                    && bytes_all_zero_fast(
+                        slice,
+                        #[cfg(target_arch = "x86_64")]
+                        use_avx2,
+                    )
+                {
+                    whole_zero
+                } else {
+                    content_hash(slice)
+                };
+                if old_h != zh {
+                    cmp.nonzero_old_pages += 1;
+                    if cur_h == old_h {
+                        cmp.nonzero_same += 1;
+                        if stop_on_first_unchanged_nonzero {
+                            early_stop = true;
+                            break;
+                        }
+                    } else {
+                        cmp.nonzero_changed += 1;
+                    }
+                } else if cur_h != old_h {
+                    cmp.zero_old_changed += 1;
+                }
+            }
+        });
+        if early_stop {
+            break 'outer;
+        }
+        idx = idx_end;
+    }
+    cmp
+}
+
+/// Populate `known.hashes` directly from current memory bytes (unit tests only).
+#[cfg(test)]
+pub(super) unsafe fn populate_hashes_for_test(known: &Known, src: usize, size: usize) {
+    let n = pages_of(src, size);
+    let first = (src / PAGE) * PAGE;
+    let end = src.saturating_add(size);
+    let mut hashes = Vec::with_capacity(n);
+    for k in 0..n {
+        let pa = (first + k * PAGE).max(src);
+        let pz = (first + (k + 1) * PAGE).min(end);
+        let slice = std::slice::from_raw_parts(pa as *const u8, pz - pa);
+        hashes.push(content_hash(slice));
+    }
+    let mut lock = known.lock().unwrap();
+    lock.hashes = hashes;
+    lock.again = None;
+}
+
 /// The written pages of `textures` against what they held; what they hold now is remembered.
 /// Also the bytes compared. `trust` false: a written page has changed (nothing is compared).
 pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>, usize) {
@@ -589,6 +734,10 @@ pub(super) struct PageMap {
 
 impl PageMap {
     const PAGE: usize = crate::hle::kernelx::mirrors::PAGE;
+
+    pub(super) fn has_any_mapped(&self) -> bool {
+        self.at.iter().any(|&e| e != 0 && (e & 1) == 0)
+    }
 
     /// The table of a texture at `va` from `resolve`'s addresses.
     pub fn new(va: usize, at: Vec<usize>) -> Self {
@@ -1066,9 +1215,16 @@ unsafe fn plan_item_with_scratch(
         copyable_footprint_format(dev, &rd)
     };
     let mapped_levels = it.mapped_levels;
+    let subresource_filter = it.subresource_filter.as_deref();
     let mut push = |slice: usize, level: usize, rect: Rect, depth: usize| {
         if let Some(mask) = mapped_levels {
             if level >= 64 || (mask & (1u64 << level)) == 0 {
+                return;
+            }
+        }
+        let sub = (slice * mips + level) as u32;
+        if let Some(filter) = subresource_filter {
+            if !filter.contains(&sub) {
                 return;
             }
         }
@@ -1465,6 +1621,9 @@ unsafe fn record(list: &ID3D12GraphicsCommandList, items: &[Item], pieces: &[Pie
         };
         let placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: p.at, Footprint: p.footprint };
         let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(buf), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed } };
+        if super::vram::check_deferred_placeholder_enabled() {
+            super::vram::check_pc_resource_not_placeholder("texture_upload", list.GetType().0, "dst", items[p.item].res.as_raw() as usize);
+        }
         list.CopyTextureRegion(&dst, p.to.0, p.to.1, 0, &src, None);
     }
     if !back.is_empty() {
@@ -1954,6 +2113,13 @@ pub(super) unsafe fn submit_prepared_validated<A>(
         validate_at_queue_turn()?;
         drop(validate_time);
         let _execute = super::texture_cost::send_part(super::texture_cost::Part::SendExecute);
+        if super::unbound_write_check::on() {
+            let own_uses: Vec<(usize, u32)> = pieces
+                .iter()
+                .map(|p| (items[p.item].res.as_raw() as usize, p.sub))
+                .collect();
+            super::unbound_write_check::check_own_upload(&own_uses);
+        }
         super::sparse::pc_execute(queue, &job.list);
         Ok(())
     });

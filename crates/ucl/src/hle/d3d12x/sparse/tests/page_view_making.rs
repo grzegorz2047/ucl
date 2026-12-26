@@ -80,14 +80,14 @@ fn views_making_ask_writes_budget_refusals_coherent_and_pool_sharing() {
     }
 
     // 0) Enablement decision function (`should_enable_page_views` + `try_new_wine_maker` off).
-    assert!(super::super::super::page_view::should_enable_page_views(true, true, Some(1), true, false, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(false, true, Some(1), true, false, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(true, false, Some(1), true, false, false));
+    assert!(super::super::super::page_view::should_enable_page_views(true, true, Some(2), true, false, false));
+    assert!(!super::super::super::page_view::should_enable_page_views(false, true, Some(2), true, false, false));
+    assert!(!super::super::super::page_view::should_enable_page_views(true, false, Some(2), true, false, false));
     assert!(!super::super::super::page_view::should_enable_page_views(true, true, None, true, false, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(2), true, false, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(1), false, false, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(1), true, true, false));
-    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(1), true, false, true));
+    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(1), true, false, false));
+    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(2), false, false, false));
+    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(2), true, true, false));
+    assert!(!super::super::super::page_view::should_enable_page_views(true, true, Some(2), true, false, true));
     assert!(super::super::super::page_view::try_new_wine_maker(false, false, false).is_none());
 
     unsafe {
@@ -104,6 +104,9 @@ fn views_making_ask_writes_budget_refusals_coherent_and_pool_sharing() {
             assert_eq!(v.s.mirrored, 0);
             assert_eq!(v.s.counts.fills, 0);
             assert!(v.s.page_views.as_ref().unwrap().live.contains_key(&v.w));
+            let shown = v.s.page_views.as_ref().unwrap().live[&v.w].c;
+            assert_eq!((v.s.tile_seen(v.w, shown), v.s.tile_seen(v.w, shown + 0x1_0000)), (TileSeen::Page, TileSeen::OtherPage));
+            assert_eq!(v.s.tile_seen(0, shown), TileSeen::Nothing);
             assert_eq!(v.gpu_bytes(&v.buf.clone(), 0, TILE), v.cpu_tile(0));
             let maps_after_ask = ctrl.map_requests_total();
             let dirty0: Vec<usize> = (0..PAGES_PER_TILE).map(|p| v.c + p * PAGE).collect();
@@ -169,6 +172,7 @@ fn views_making_ask_writes_budget_refusals_coherent_and_pool_sharing() {
             v.s.asks.push(w0);
             v.submit(&[]);
             assert!(v.s.mapped.contains_key(&w0));
+            assert_eq!(v.s.tile_seen(w0, 0), TileSeen::Copy);
             assert!(!v.s.page_views.as_ref().unwrap().live.contains_key(&w0));
             assert_eq!(v.s.page_views.as_ref().unwrap().counts.refused_maker, 1);
             assert_eq!(v.gpu_bytes(&v.buf.clone(), 0, TILE), v.cpu_tile(0));
@@ -818,7 +822,7 @@ fn views_making_step5_again_owed_tiles_decommits_batches_and_waits() {
             assert_eq!(ctrl.map_requests_total(), maps_before + 1, "maker must be asked for c1 anew");
             let new_view = &v.s.page_views.as_ref().unwrap().live[&w0];
             assert_eq!(new_view.c, c0);
-            assert_ne!(new_view.offset, old_off, "decommitted+recommitted c1 must get a fresh offset");
+            assert_ne!(new_view.shown.offset, old_off, "decommitted+recommitted c1 must get a fresh offset");
             assert!(v.gpu_bytes(&v.buf.clone(), 0, 256).iter().all(|&b| b == 0x3C));
         }
 
@@ -1020,8 +1024,8 @@ fn refused_tile_recovers_as_page_view_while_pool_waiting_and_whole_decommit_clea
 fn page_views_timing_summary_prints_all_counters_and_refusals() {
     let (maker, _ctrl) = super::super::super::page_view::fake::FakeViewMaker::new();
     let mut pv = PageViews::new(Box::new(maker));
-    pv.live.insert(0x10000, View { at: 0x10000, offset: 1, c: 0x20000, epoch: 1 });
-    pv.leaving.insert(0x20000, View { at: 0x20000, offset: 2, c: 0x30000, epoch: 1 });
+    pv.live.insert(0x10000, View { at: 0x10000, shown: super::super::super::page_view::ViewRef { offset: 1, id: 1 }, refusals: 0, c: 0x20000, epoch: 1 });
+    pv.leaving.insert(0x20000, View { at: 0x20000, shown: super::super::super::page_view::ViewRef { offset: 2, id: 2 }, refusals: 0, c: 0x30000, epoch: 1 });
     pv.again.insert(0x20000);
     pv.emptied.insert(0x20000);
     pv.counts.shown = 101;
@@ -1045,6 +1049,8 @@ fn page_views_timing_summary_prints_all_counters_and_refusals() {
     pv.counts.refused_zero_heap = 207;
     pv.counts.refused_maker = 208;
     pv.counts.refused_stopped = 209;
+    pv.counts.refused_drops = 210;
+    pv.counts.leaked_drops = 211;
 
     let line = pv.timing_summary();
     for needle in [
@@ -1060,9 +1066,16 @@ fn page_views_timing_summary_prints_all_counters_and_refusals() {
         "shown_over_older_gone 110",
         "late_pool_readback 111 (dropped_epoch 112)",
         "refused (holes 201, imm 202, state 203, coherent 204, pool_tile 205, tracked_write 206, zero_heap 207, maker 208, stopped 209)",
+        "drops refused 210 (given up 211)",
     ] {
         assert!(line.contains(needle), "missing {needle:?} in {line:?}");
     }
+    let info = super::super::super::page_view::ViewInfo { held_bytes: 3 << 16, orphaned_bytes: 1 << 16, lost: 5, ..Default::default() };
+    assert_eq!(
+        pv.sample().line(Ok(info)),
+        "sparse page views: live=1 leaving=1 gone=0 dropped=103 drops_refused=210 given_up=211 stopped=false wine(held_KiB=192 orphaned_KiB=64 lost=5)"
+    );
+    assert!(pv.sample().line(Err(-1073741821)).ends_with("wine(QUERY failed 0xc0000003)"));
     let disabled: Option<PageViews> = None;
     assert_eq!(disabled.as_ref().map_or_else(String::new, PageViews::timing_summary), "");
 }

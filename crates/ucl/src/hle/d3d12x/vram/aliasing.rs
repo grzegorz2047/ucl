@@ -675,9 +675,13 @@ pub(super) fn target_buckets(
 /// `title_textures` can re-upload freshly bound tiles (skipping any entry with a newer GPU write).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) enum RebindReupload {
-    /// Non-levels target: re-upload the entire texture if CPU-backed and `!gpu_written`.
-    Whole,
-    /// Lazy-levels target: re-upload only the specified mip levels whose tile groups were swapped.
+    /// Non-levels sampled texture: re-upload whole if `cpu_backed && !gpu_written && !target`.
+    WholeSampled,
+    /// Non-levels target whose CPU upload was explicitly skipped while unmapped:
+    /// re-upload whole even if `e.target` is true (still respecting `cpu_backed && !gpu_written`).
+    WholeIncludeTarget,
+    /// Lazy-levels target: re-upload only the specified mip levels whose tile groups were swapped
+    /// (if `cpu_backed && !gpu_written && !target`).
     Levels(Vec<u32>),
 }
 
@@ -1306,7 +1310,7 @@ impl Pages {
                         rebound: Some(RebindNotification {
                             placement_key: meta.placement_key,
                             ranges: coalesce_page_ranges(&all_new_keys),
-                            reupload: (!is_gpu_owned).then_some(RebindReupload::Whole),
+                            reupload: (!is_gpu_owned).then_some(RebindReupload::WholeSampled),
                         }),
                     }
                 }

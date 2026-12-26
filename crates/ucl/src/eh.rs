@@ -215,6 +215,63 @@ unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
                     let h = if h.is_empty() { String::new() } else { format!(" | history of {h}") };
                     crate::xlog_error!("page of {n}={p:#x}: {d} | now: {}{h}", crate::hle::kernelx::page_log::page_bytes(p));
                 }
+                if let Some(w) = crate::hle::kernelx::page_log::seen_at(p) {
+                    crate::xlog_error!("page of {n}={p:#x} as the GPU sees it, at {w:#x}: {}", crate::hle::kernelx::page_log::describe(w));
+                }
+            }
+            // the objects themselves (once each: registers often hold the same address)
+            let mut shown: Vec<usize> = Vec::new();
+            for (n, v) in [("rax", c.Rax), ("rbx", c.Rbx), ("rcx", c.Rcx), ("rdx", c.Rdx), ("rsi", c.Rsi), ("rdi", c.Rdi), ("r8", c.R8), ("r12", c.R12), ("r13", c.R13), ("r14", c.R14), ("r15", c.R15), ("rsp", c.Rsp)] {
+                let p = v as usize;
+                if p < 0x1_0000 || shown.contains(&(p & !7)) {
+                    continue;
+                }
+                shown.push(p & !7);
+                let words = crate::hle::kernelx::page_log::words_around(p);
+                if !words.is_empty() {
+                    crate::xlog_error!("words at {n}={p:#x} (from 64 bytes before it; {}; {}): {words}", crate::hle::kernelx::page_log::gpu_landed_at(p), crate::hle::kernelx::page_log::page_views_at(p));
+                }
+            }
+            // the blocks they are in, whole: objects outside the modules, and what a pointer with
+            // a foreign high half was to point at
+            let regs = [c.Rbx, c.Rsi, c.R14, c.R12, c.Rcx, c.Rdx, c.Rax, c.Rdi, c.R15, c.R13].map(|v| v as usize);
+            let blocks: Vec<usize> = regs.iter().copied().filter(|&p| {
+                p >= 0x1_0000
+                    && crate::gpu::shader::readable(p, 8)
+                    && !modules::describe_address(p).contains('+')
+                    && modules::describe_address(((p & !7) as *const usize).read_unaligned()).contains('+')
+            }).collect();
+            let mut pages: Vec<usize> = Vec::new();
+            for &v in &regs {
+                if let Some(at) = crate::hle::kernelx::page_log::with_a_known_high_half(v, &blocks) {
+                    crate::xlog_error!("{v:#x} has the low half of an address in a block here: {at:#x}");
+                    pages.push(at & !0xFFFF);
+                }
+            }
+            pages.extend(blocks.iter().map(|p| p & !0xFFFF));
+            let mut dumped: Vec<usize> = Vec::new();
+            for page in pages {
+                if dumped.len() < 5 && !dumped.contains(&page) {
+                    dumped.push(page);
+                    crate::hle::kernelx::page_log::dump_page(page, |at, words| crate::xlog_error!("dump {at:#x}: {words}"));
+                }
+            }
+            if let Some(m) = modules::main_module() {
+                for (at, n) in crate::hle::kernelx::page_log::parse_peek(&std::env::var("UCL_CRASH_PEEK").unwrap_or_default()) {
+                    let words: Vec<String> = (0..n).map(|i| m.base + at + i * 8).map(|p| {
+                        if crate::gpu::shader::readable(p, 8) { format!("{:x}", (p as *const u64).read_unaligned()) } else { "?".into() }
+                    }).collect();
+                    crate::xlog_error!("peek at the image + {at:#x}: {}", words.join(" "));
+                }
+            }
+            if let Some(boot) = crate::state::boot() {
+                crate::hle::d3d12x::console_heap::crash_report(&boot.report_path().with_file_name("console-heap.bin"));
+                let small = crate::hle::kernelx::page_log::small_writes_to(&boot.report_path().with_file_name("small-writes.txt"));
+                crate::xlog_error!("small stores UCL made late, addresses written to a file (None: busy): {small:?}");
+                if crate::hle::d3d12x::bvh_dispatch_log::enabled() {
+                    let bvh = crate::hle::d3d12x::bvh_dispatch_log::write_to(&boot.report_path().with_file_name("bvh-dispatches.txt"));
+                    crate::xlog_error!("BVH dispatches written to a file (None: busy): {bvh:?}");
+                }
             }
             crate::xlog_error!("page events so far: {}", crate::hle::kernelx::page_log::counts());
         }
@@ -300,6 +357,11 @@ unsafe fn log_end(status: i32) {
             crate::gpu::aftermath::wait_for_dump("the end", false);
         } else {
             crate::xlog_info!("process ends (thread {tid}); on the stack: {stack}");
+        }
+        if crate::util::under_wine() {
+            let t = std::time::Instant::now();
+            let (all, done) = crate::hle::d3d12x::queue_submit::finish_for_the_end(std::time::Duration::from_secs(3));
+            crate::xlog_info!("the end: the GPU finished the work of {done} of {all} queues in {} ms", t.elapsed().as_millis());
         }
         driver_exceptions::log_report("the end", true);
         crate::hle::d3d12x::memory_trace::log_least("the end");

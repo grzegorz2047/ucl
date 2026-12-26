@@ -4,6 +4,14 @@ use super::*;
 /// Prepare a recorded GPU write and capture the current registration generation. Lazy level
 /// mappings must exist before submission; provenance itself is published only after submission.
 pub(in crate::hle::d3d12x) fn capture_gpu_write(res: usize, subresource: u32) -> Option<GpuWrite> {
+    capture_gpu_write_with_whole(res, subresource, false)
+}
+
+pub(in crate::hle::d3d12x) fn capture_gpu_write_with_whole(
+    res: usize,
+    subresource: u32,
+    overwrites_whole: bool,
+) -> Option<GpuWrite> {
     let level_pages = super::super::vram::level_pages();
     if level_pages {
         // (a texture whose levels get their pages one by one: all of them before the GPU's write)
@@ -16,16 +24,16 @@ pub(in crate::hle::d3d12x) fn capture_gpu_write(res: usize, subresource: u32) ->
     }
     let mut t = TEXTURES.lock().unwrap();
     if let Some(e) = t.by_res.get(&res) {
-        return Some(GpuWrite { res, generation: e.generation, subresource, level_pages_only: false });
+        return Some(GpuWrite { res, generation: e.generation, subresource, level_pages_only: false, overwrites_whole });
     }
     if let Some(e) = t.shadowed.get(&res) {
         let generation = e.generation;
         t.note_shadowed_write_dropped(res);
-        // Under `vram::level_pages()`, submission still needs `vram::levels_written(res)` so
-        // mapped levels of the shadowed texture stay pinned on GPU, while NEVER recording a
-        // `GpuWriter` for coherent CPU readback.
-        if level_pages {
-            return Some(GpuWrite { res, generation, subresource, level_pages_only: true });
+        // Under `vram::level_pages()` or when `OWED_INIT` is still pending (even with level pages
+        // off on PC, `rev#4207` #9), submission still needs the write so owed debt is flushed and
+        // cleared accurately without recording a `GpuWriter` for coherent CPU readback.
+        if level_pages || super::super::vram::has_owed_init(res) {
+            return Some(GpuWrite { res, generation, subresource, level_pages_only: true, overwrites_whole });
         }
     }
     None
@@ -44,6 +52,10 @@ pub(in crate::hle::d3d12x) fn publish_submission_effects(queue: Option<WriterQue
         return;
     }
     let mut newly_written = Vec::new();
+    let mut cleared_owed_all: Vec<(usize, bool)> = Vec::new();
+    let mut cleared_owed_subs: Vec<(usize, u32, bool)> = Vec::new();
+    let mut first_submit_stats: std::collections::BTreeMap<usize, (bool, std::collections::BTreeSet<u32>)> =
+        std::collections::BTreeMap::new();
     {
         let mut t = TEXTURES.lock().unwrap();
         // (the stamp is for the queue's page mappings: with them off, a publish takes no call count)
@@ -51,8 +63,24 @@ pub(in crate::hle::d3d12x) fn publish_submission_effects(queue: Option<WriterQue
         if let Some(queue) = queue {
             let level_pages = super::super::vram::level_pages();
             for &write in writes {
+                // `rev#4207` #2 & #11: match generation BEFORE updating first-submit stats or
+                // clearing debt; once a write has been submitted, EVERY written subresource leaves
+                // OWED_INIT (paid or not) so later partial writes never overwrite GPU data.
+                let gen_matches = t.by_res.get(&write.res).is_some_and(|e| e.generation == write.generation)
+                    || t.shadowed.get(&write.res).is_some_and(|e| e.generation == write.generation);
+                if gen_matches {
+                    let fs = first_submit_stats.entry(write.res).or_default();
+                    if write.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                        fs.0 = true;
+                        cleared_owed_all.push((write.res, write.overwrites_whole));
+                    } else {
+                        fs.1.insert(write.subresource);
+                        cleared_owed_subs.push((write.res, write.subresource, write.overwrites_whole));
+                    }
+                }
                 if write.level_pages_only {
                     if t.get_mut(write.res).is_some_and(|e| e.generation == write.generation) {
+                        t.note_entry_written(write.res, write.generation);
                         newly_written.push(write.res);
                     }
                     continue;
@@ -84,6 +112,7 @@ pub(in crate::hle::d3d12x) fn publish_submission_effects(queue: Option<WriterQue
                     texture_upload::gpu_writes(&e.known);
                     newly_written.push(write.res);
                 }
+                t.note_entry_written(write.res, write.generation);
             }
         }
         for &transition in transitions {
@@ -97,6 +126,15 @@ pub(in crate::hle::d3d12x) fn publish_submission_effects(queue: Option<WriterQue
             }
             apply_transition(&mut e.states, n, transition.subresource, transition.after);
         }
+    }
+    for (res, (written_all, subs)) in first_submit_stats {
+        super::super::vram::note_gpu_write_first_submit(res, written_all, subs.len());
+    }
+    for (res, overwrites_whole) in cleared_owed_all {
+        super::super::vram::clear_owed_all_for_submitted_write(res, overwrites_whole);
+    }
+    for (res, sub, overwrites_whole) in cleared_owed_subs {
+        super::super::vram::clear_owed_subresources_for_submitted_write(res, &[sub], overwrites_whole);
     }
     if !newly_written.is_empty() {
         // (a later write finds pages under all levels: `vram::unmap_levels` leaves them from here on)
@@ -602,7 +640,7 @@ pub(in crate::hle::d3d12x) fn forget_pending_remap_locked(
 /// in `TEXTURES`. Paired with `forget()` removing from `TEXTURES` BEFORE removing from
 /// `PENDING_REMAPS`, this guarantees a `late_release`-held texture can never remain in
 /// `PENDING_REMAPS` after `forget()`.
-fn queue_pending_remaps_and_validate(entries: &[(usize, u64)]) {
+pub(super) fn queue_pending_remaps_and_validate(entries: &[(usize, u64)]) {
     if entries.is_empty() {
         return;
     }
@@ -764,6 +802,7 @@ pub(in crate::hle::d3d12x) fn lock_stream_recheck_for_test() -> impl Drop {
 /// The PC texture was released for good. Returns its last tracked uniform D3D12 resource state
 /// when all subresources shared a single state (used by `vram` to recycle reserved textures safely).
 pub fn forget(res: usize) -> Option<D3D12_RESOURCE_STATES> {
+    super::super::vram::clear_owed_all(res);
     STREAM_RECHECK.lock().unwrap().remove(&res);
     NOT_KEPT_IN_STEP.lock().unwrap().remove(&res);
     #[cfg(test)]

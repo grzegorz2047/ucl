@@ -364,6 +364,7 @@ pub(super) struct LockedAbiPrep {
     pub(super) bind_pso: bool,
     pub(super) root_plan: AbiRootBindPlan,
     pub(super) diag: Option<(Option<Arc<Layout>>, AbiBytes)>,
+    pub(super) table_cache_miss: Option<u64>,
     pub(super) wanted_uavs: SmallRootViews<8>,
 }
 
@@ -640,7 +641,26 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         out_views,
         &mut wanted_uavs,
     );
-    let diag = (check_va || any_superseded).then(|| take_abi_args(s, gfx));
+    let table_cache_miss = if record_table_targets_enabled() {
+        let view_gen = super::super::console_heap::view_write_gen();
+        let (layout_ref, args_ref, cache_ref) = if gfx {
+            (s.layout_gfx.as_deref(), s.args_gfx.as_slice(), &s.table_targets_gfx)
+        } else {
+            (s.layout.as_deref(), s.args.as_slice(), &s.table_targets_compute)
+        };
+        let (lp, hh) = table_offsets_key(layout_ref, args_ref);
+        if lp == 0 {
+            None
+        } else if cache_ref.matches(lp, hh, view_gen) {
+            TABLE_TARGET_HITS.fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(view_gen)
+        }
+    } else {
+        None
+    };
+    let diag = (check_va || any_superseded || table_cache_miss.is_some() || super::super::unbound_write_check::on()).then(|| take_abi_args(s, gfx));
     let cache = if gfx { &mut s.pc_root_gfx } else { &mut s.pc_root_compute };
     let root_plan = AbiRootBindPlan::plan_and_update(cache, rs_raw, win_vas);
     let note_shared_view_use = shared_view_bound
@@ -671,6 +691,7 @@ pub(super) unsafe fn prepare_abi_bind_mode_locked(
         bind_pso,
         root_plan,
         diag,
+        table_cache_miss,
         wanted_uavs,
     }))
 }
@@ -702,8 +723,9 @@ pub(super) unsafe fn finish_abi_bind_borrowed_with_gen(
         if check_va {
             check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
         }
-        if any_superseded {
-            note_superseded_in_tables(u, layout.as_deref(), &args);
+        scan_table_targets_and_superseded(this, u, gfx, layout.as_deref(), &args, prep.table_cache_miss, any_superseded);
+        if super::super::unbound_write_check::on() {
+            note_table_uavs_for_diag(this, u, layout.as_deref(), &args, pso);
         }
     }
     for &va in wanted_views.as_slice() {
@@ -849,6 +871,7 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         res_at: usize,
         note_shared_view_use: bool,
         diag: Option<(Option<Arc<Layout>>, AbiBytes)>,
+        table_cache_miss: Option<u64>,
         wanted_uavs: SmallRootViews<8>,
     }
 
@@ -909,14 +932,28 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
             out_views,
             &mut wanted_uavs,
         );
-        let diag = (check_va || any_superseded).then(|| take_abi_args(s, true));
+        let table_cache_miss = if record_table_targets_enabled() {
+            let view_gen = super::super::console_heap::view_write_gen();
+            let (lp, hh) = table_offsets_key(s.layout_gfx.as_deref(), &s.args_gfx);
+            if lp == 0 {
+                None
+            } else if s.table_targets_gfx.matches(lp, hh, view_gen) {
+                TABLE_TARGET_HITS.fetch_add(1, Ordering::Relaxed);
+                None
+            } else {
+                Some(view_gen)
+            }
+        } else {
+            None
+        };
+        let diag = (check_va || any_superseded || table_cache_miss.is_some() || super::super::unbound_write_check::on()).then(|| take_abi_args(s, true));
         let note_shared_view_use = shared_view_bound
             && !s.shared_view_noted
             && super::super::vram::srv_tracking_enabled();
         if note_shared_view_use {
             s.shared_view_noted = true;
         }
-        Ok(Some(LockedDirectMeshPrep { io_at, res_at, note_shared_view_use, diag, wanted_uavs }))
+        Ok(Some(LockedDirectMeshPrep { io_at, res_at, note_shared_view_use, diag, table_cache_miss, wanted_uavs }))
     };
 
     let prep = match with(this, |s| run_locked(s, None, &mut wanted_views)) {
@@ -942,8 +979,9 @@ pub(super) unsafe fn prepare_direct_mesh_stage(
         if check_va {
             check_root_views(layout.as_deref(), &args, super::super::va_checks::Site::TranslatedRootAbi, this as usize, pso);
         }
-        if any_superseded {
-            note_superseded_in_tables(u, layout.as_deref(), &args);
+        scan_table_targets_and_superseded(this, u, true, layout.as_deref(), &args, prep.table_cache_miss, any_superseded);
+        if super::super::unbound_write_check::on() {
+            note_table_uavs_for_diag(this, u, layout.as_deref(), &args, pso);
         }
     }
     for &va in wanted_views.as_slice() {
@@ -1137,8 +1175,14 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
     // `s.cached_cs_pso` on repeated dispatches with the same pinned `NativeGeneration` (skipping
     // `PSO_RS` and `PSO_USER_SGPRS` sharded locks). Callers needing owned COM handles clone only
     // after binding succeeds so hot compute dispatches perform zero refcount traffic.
+    let bvh_shader = if !gfx && super::super::bvh_dispatch_log::enabled() {
+        super::super::bvh_dispatch_log::lookup_pso(original, pso)
+    } else {
+        None
+    };
+
     enum CsPrep {
-        Ready(usize, LockedAbiPrep),
+        Ready(usize, LockedAbiPrep, Option<super::super::bvh_dispatch_log::DispatchSnapshot>),
         NeedHeap(usize, Option<u32>),
         NoRs,
         ArenaFull(usize),
@@ -1193,15 +1237,21 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
             s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
             any_superseded, None, root, pso, &mut wanted_views,
         ) {
-            Ok(Some(prep)) => CsPrep::Ready(rs_raw, prep),
+            Ok(Some(prep)) => {
+                let bvh_snap = bvh_shader.map(|_| {
+                    let io = std::slice::from_raw_parts(prep.io_at as *const u32, crate::gpu::recomp::KERNEL_SGPRS);
+                    super::super::bvh_dispatch_log::DispatchSnapshot::capture(io, user_sgprs, &s.args)
+                });
+                CsPrep::Ready(rs_raw, prep, bvh_snap)
+            }
             Ok(None) => CsPrep::NeedHeap(rs_raw, user_sgprs),
             Err(asked) => CsPrep::ArenaFull(asked),
         }
     });
     drop(dropped_gen);
 
-    let (rs_raw, prep) = match first_try {
-        CsPrep::Ready(rs_raw, prep) => (rs_raw, prep),
+    let (rs_raw, prep, bvh_snap) = match first_try {
+        CsPrep::Ready(rs_raw, prep, bvh_snap) => (rs_raw, prep, bvh_snap),
         CsPrep::NeedHeap(rs_raw, user_sgprs) => {
             let shared = super::super::list_x::ensure_view_heap(this);
             match with(this, |s| {
@@ -1209,8 +1259,17 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
                     s, u, gfx, user_sgprs, rs_raw, win_vas, limits, groups, group_limit, span, vw_gen, check_va,
                     any_superseded, Some(shared), root, pso, &mut wanted_views,
                 )
+                .map(|opt| {
+                    opt.map(|prep| {
+                        let bvh_snap = bvh_shader.map(|_| {
+                            let io = std::slice::from_raw_parts(prep.io_at as *const u32, crate::gpu::recomp::KERNEL_SGPRS);
+                            super::super::bvh_dispatch_log::DispatchSnapshot::capture(io, user_sgprs, &s.args)
+                        });
+                        (prep, bvh_snap)
+                    })
+                })
             }) {
-                Ok(Some(prep)) => (rs_raw, prep),
+                Ok(Some((prep, bvh_snap))) => (rs_raw, prep, bvh_snap),
                 Ok(None) => unreachable!("prepare_abi_bind_locked with Some(shared) always returns Some"),
                 Err(asked) => {
                     note_arena_full(u, asked);
@@ -1228,6 +1287,9 @@ pub(super) unsafe fn bind_abi_with_root_borrowed(
     let views = finish_abi_bind_borrowed_with_gen(
         this, list, u, original, pso, gfx, root, rs_raw, first, win_vas, prep, &wanted_views, vw_gen, check_va, any_superseded,
     )?;
+    if let (Some(shader), Some(snap)) = (bvh_shader, bvh_snap) {
+        super::super::bvh_dispatch_log::record_dispatch(shader, groups, snap);
+    }
     Ok((rs_raw, views, allocator))
 }
 
@@ -1652,6 +1714,7 @@ mod abi_io_tests {
             inline_gfx: 16,
             inline_ms: 24,
             remap_tables: None,
+            uav_tables: None,
             heaps: [true, true],
         });
         let mut args_gfx = Vec::with_capacity(32);

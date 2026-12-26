@@ -53,7 +53,317 @@ pub(super) struct Entry {
     /// the GPU can write it other than by copies (a render target, a UAV): UCL does not see all of
     /// that, so when the CPU's bytes of it change it goes up as a whole
     pub(super) target: bool,
+    /// True once `dead_textures` ended this shadowed entry (or pruned it as non-endable), so
+    /// `covered_for_dead_textures(None, ..)` skips it on subsequent 250 ms ticks (Req (c)).
+    pub(super) dead_ended: bool,
+    /// Monotonically incremented whenever this entry is revived (materialized) or uncovered from
+    /// `shadowed`, guarding `prune_dead_candidates` and `note_dead_ended_if_revival` against
+    /// stale snapshots taken before the revival (Claude #4168-3 / #4170 B).
+    pub(super) revival_gen: u64,
+    /// True only when `requeue_materialized` revived this entry while shadowed (restricting
+    /// `requeue_generations` retries strictly to genuinely revived shadowed entries).
+    pub(super) revived_while_shadowed: bool,
+    /// Diagnostic-only: true once this entry has been written by a CPU upload or GPU write.
+    pub(super) ever_written: bool,
+    /// Monotonic activation order (bumped on insert and on `view_at` revive) so uncover picks the
+    /// most recently activated overlapping texture without altering `generation`.
+    pub(super) active_order: u64,
+    /// True once this entry has ever entered `Table::shadowed` (log-only gauge, `rev#4230`).
+    pub(super) ever_covered: bool,
+    /// Lock-free tracker attached while active after a `view_at` revive (`rev#4230`).
+    pub(super) revive_track: Option<Arc<ReviveTrack>>,
 }
+
+/// Lock-free per-entry tracker for revived active entries (`rev#4230` Items 1-2).
+pub(super) struct ReviveTrack {
+    pub(super) last_hit_ms: std::sync::atomic::AtomicU64,
+    pub(super) hit_seq: std::sync::atomic::AtomicU64,
+    pub(super) upload_hit_seq: std::sync::atomic::AtomicU64,
+    pub(super) uploads_since_hit: std::sync::atomic::AtomicU64,
+}
+
+impl ReviveTrack {
+    fn new(now_ms: u64) -> Self {
+        Self {
+            last_hit_ms: std::sync::atomic::AtomicU64::new(now_ms),
+            hit_seq: std::sync::atomic::AtomicU64::new(1),
+            upload_hit_seq: std::sync::atomic::AtomicU64::new(0),
+            uploads_since_hit: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn note_hit(&self, now_ms: u64) {
+        self.last_hit_ms.store(now_ms, Ordering::Release);
+        self.hit_seq.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn note_refresh_upload(&self) {
+        let seq = self.hit_seq.load(Ordering::Acquire);
+        if self.upload_hit_seq.swap(seq, Ordering::AcqRel) != seq {
+            self.uploads_since_hit.store(1, Ordering::Release);
+        } else {
+            self.uploads_since_hit.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn uploads_since_last_hit(&self) -> u64 {
+        let seq = self.hit_seq.load(Ordering::Acquire);
+        if self.upload_hit_seq.load(Ordering::Acquire) == seq {
+            self.uploads_since_hit.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+}
+
+pub(super) fn revive_now_ms() -> u64 {
+    static ORIGIN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let origin = ORIGIN.get_or_init(std::time::Instant::now);
+    (std::time::Instant::now().saturating_duration_since(*origin).as_millis() as u64).saturating_add(1)
+}
+
+static REVIVED_BLOOM: [std::sync::atomic::AtomicU32; SHADOWED_BLOOM_LEN] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHADOWED_BLOOM_LEN];
+static REVIVED_TRACKS: std::sync::RwLock<Option<std::collections::HashMap<usize, Arc<ReviveTrack>>>> =
+    std::sync::RwLock::new(None);
+
+#[inline]
+pub(super) fn maybe_revived_fast(res: usize) -> bool {
+    res != 0 && REVIVED_BLOOM[shadowed_bloom_idx(res)].load(Ordering::Acquire) != 0
+}
+
+pub(super) fn register_revive_track(res: usize, now_ms: u64) -> Arc<ReviveTrack> {
+    let track = Arc::new(ReviveTrack::new(now_ms));
+    let mut g = REVIVED_TRACKS.write().unwrap_or_else(|e| e.into_inner());
+    let map = g.get_or_insert_with(std::collections::HashMap::new);
+    if map.insert(res, Arc::clone(&track)).is_none() {
+        REVIVED_BLOOM[shadowed_bloom_idx(res)].fetch_add(1, Ordering::Release);
+    }
+    track
+}
+
+pub(super) fn unregister_revive_track(res: usize) {
+    if res == 0 || !maybe_revived_fast(res) {
+        return;
+    }
+    let mut g = REVIVED_TRACKS.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = g.as_mut() {
+        if map.remove(&res).is_some() {
+            let slot = &REVIVED_BLOOM[shadowed_bloom_idx(res)];
+            let _ = slot.try_update(Ordering::Release, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+        }
+    }
+}
+
+pub(super) fn note_revived_view_at_hit(res: usize) {
+    if !maybe_revived_fast(res) {
+        return;
+    }
+    let now_ms = revive_now_ms();
+    let g = REVIVED_TRACKS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(track) = g.as_ref().and_then(|m| m.get(&res)) {
+        track.note_hit(now_ms);
+    }
+}
+
+pub(super) fn note_revived_refresh_upload(res: usize) {
+    if !maybe_revived_fast(res) {
+        return;
+    }
+    let g = REVIVED_TRACKS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(track) = g.as_ref().and_then(|m| m.get(&res)) {
+        track.note_refresh_upload();
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct GaugeBucket {
+    pub(in crate::hle::d3d12x) count: u64,
+    pub(in crate::hle::d3d12x) bytes: u64,
+}
+
+impl GaugeBucket {
+    #[inline]
+    fn add(&mut self, bytes: u64) {
+        self.count += 1;
+        self.bytes += bytes;
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct OldReviveUploads {
+    pub(in crate::hle::d3d12x) up0: GaugeBucket,
+    pub(in crate::hle::d3d12x) up1: GaugeBucket,
+    pub(in crate::hle::d3d12x) up2p: GaugeBucket,
+    pub(in crate::hle::d3d12x) tot_up: u64,
+}
+
+impl OldReviveUploads {
+    #[inline]
+    fn add(&mut self, bytes: u64, ups: u64) {
+        match ups {
+            0 => self.up0.add(bytes),
+            1 => self.up1.add(bytes),
+            _ => self.up2p.add(bytes),
+        }
+        self.tot_up += ups;
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct ReviveGauge {
+    pub(in crate::hle::d3d12x) total: GaugeBucket,
+    /// `[0]` `< 20 s`, `[1]` `20..=120 s`, `[2]` `> 120 s`.
+    pub(in crate::hle::d3d12x) ages: [GaugeBucket; 3],
+}
+
+impl ReviveGauge {
+    #[inline]
+    fn add(&mut self, bytes: u64, age_ms: u64) -> usize {
+        self.total.add(bytes);
+        let idx = if age_ms < 20_000 {
+            0
+        } else if age_ms <= 120_000 {
+            1
+        } else {
+            2
+        };
+        self.ages[idx].add(bytes);
+        idx
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct SmallCommittedGauge {
+    pub(in crate::hle::d3d12x) total: GaugeBucket,
+    pub(in crate::hle::d3d12x) never_cov: GaugeBucket,
+    pub(in crate::hle::d3d12x) uncov: GaugeBucket,
+    pub(in crate::hle::d3d12x) rev_alone: ReviveGauge,
+    pub(in crate::hle::d3d12x) rev_large_tgt: ReviveGauge,
+    pub(in crate::hle::d3d12x) rev_large_tgt_old_up: OldReviveUploads,
+    pub(in crate::hle::d3d12x) rev_same_rng: ReviveGauge,
+    pub(in crate::hle::d3d12x) rev_same_rng_old_up: OldReviveUploads,
+    pub(in crate::hle::d3d12x) cov_held: GaugeBucket,
+    pub(in crate::hle::d3d12x) other: GaugeBucket,
+}
+
+impl SmallCommittedGauge {
+    pub(in crate::hle::d3d12x) fn format_line(&self) -> String {
+        let mb = |b: u64| b >> 20;
+        let other_part = if self.other.count > 0 {
+            format!("; other={}/{}M", self.other.count, mb(self.other.bytes))
+        } else {
+            String::new()
+        };
+        format!(
+            "small->committed materialized gauge (total {}/{}M): never_cov={}/{}M; uncov={}/{}M; rev_alone={}/{}M(<20s={}/{}M 20-120s={}/{}M >120s={}/{}M); rev_large_tgt={}/{}M(<20s={}/{}M 20-120s={}/{}M >120s={}/{}M [>120s_up: 0={}/{}M 1={}/{}M 2+={}/{}M tot_up={}]); rev_same_rng={}/{}M(<20s={}/{}M 20-120s={}/{}M >120s={}/{}M [>120s_up: 0={}/{}M 1={}/{}M 2+={}/{}M tot_up={}]); cov_held={}/{}M{other_part}",
+            self.total.count, mb(self.total.bytes),
+            self.never_cov.count, mb(self.never_cov.bytes),
+            self.uncov.count, mb(self.uncov.bytes),
+            self.rev_alone.total.count, mb(self.rev_alone.total.bytes),
+            self.rev_alone.ages[0].count, mb(self.rev_alone.ages[0].bytes),
+            self.rev_alone.ages[1].count, mb(self.rev_alone.ages[1].bytes),
+            self.rev_alone.ages[2].count, mb(self.rev_alone.ages[2].bytes),
+            self.rev_large_tgt.total.count, mb(self.rev_large_tgt.total.bytes),
+            self.rev_large_tgt.ages[0].count, mb(self.rev_large_tgt.ages[0].bytes),
+            self.rev_large_tgt.ages[1].count, mb(self.rev_large_tgt.ages[1].bytes),
+            self.rev_large_tgt.ages[2].count, mb(self.rev_large_tgt.ages[2].bytes),
+            self.rev_large_tgt_old_up.up0.count, mb(self.rev_large_tgt_old_up.up0.bytes),
+            self.rev_large_tgt_old_up.up1.count, mb(self.rev_large_tgt_old_up.up1.bytes),
+            self.rev_large_tgt_old_up.up2p.count, mb(self.rev_large_tgt_old_up.up2p.bytes),
+            self.rev_large_tgt_old_up.tot_up,
+            self.rev_same_rng.total.count, mb(self.rev_same_rng.total.bytes),
+            self.rev_same_rng.ages[0].count, mb(self.rev_same_rng.ages[0].bytes),
+            self.rev_same_rng.ages[1].count, mb(self.rev_same_rng.ages[1].bytes),
+            self.rev_same_rng.ages[2].count, mb(self.rev_same_rng.ages[2].bytes),
+            self.rev_same_rng_old_up.up0.count, mb(self.rev_same_rng_old_up.up0.bytes),
+            self.rev_same_rng_old_up.up1.count, mb(self.rev_same_rng_old_up.up1.bytes),
+            self.rev_same_rng_old_up.up2p.count, mb(self.rev_same_rng_old_up.up2p.bytes),
+            self.rev_same_rng_old_up.tot_up,
+            self.cov_held.count, mb(self.cov_held.bytes),
+        )
+    }
+}
+
+/// Counting lock-free Bloom filter tracking keys present in `Table::shadowed` so hot-path
+/// `view_at` cache hits exit with a single atomic load when not covered (`rev#4223`).
+const SHADOWED_BLOOM_LEN: usize = 8192;
+static SHADOWED_BLOOM: [std::sync::atomic::AtomicU32; SHADOWED_BLOOM_LEN] =
+    [const { std::sync::atomic::AtomicU32::new(0) }; SHADOWED_BLOOM_LEN];
+
+#[inline]
+fn shadowed_bloom_idx(res: usize) -> usize {
+    ((res >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> 51) & (SHADOWED_BLOOM_LEN - 1)
+}
+
+#[inline]
+pub(super) fn maybe_shadowed_fast(res: usize) -> bool {
+    res != 0 && SHADOWED_BLOOM[shadowed_bloom_idx(res)].load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn shadowed_bloom_inc(res: usize) {
+    SHADOWED_BLOOM[shadowed_bloom_idx(res)].fetch_add(1, Ordering::Release);
+}
+
+#[inline]
+fn shadowed_bloom_dec(res: usize) {
+    let slot = &SHADOWED_BLOOM[shadowed_bloom_idx(res)];
+    let _ = slot.try_update(Ordering::Release, Ordering::Relaxed, |v| Some(v.saturating_sub(1)));
+}
+
+pub(super) struct PromoteResult {
+    pub(super) pending_delta: isize,
+    pub(super) generation: u64,
+    pub(super) va: usize,
+    pub(super) src: usize,
+    pub(super) size: usize,
+    pub(super) paged: bool,
+    pub(super) cpu_backed: bool,
+    pub(super) known: texture_upload::Known,
+    pub(super) was_dead_ended: bool,
+    pub(super) was_gpu_written: bool,
+    pub(super) force_upload: bool,
+    pub(super) cov_target: u64,
+    pub(super) cov_large_sampled: u64,
+    pub(super) cov_small: u64,
+}
+
+pub(super) enum PromoteOutcome {
+    NotShadowed,
+    RefusedPlacedA,
+    Promoted(PromoteResult),
+}
+
+/// Diagnostic-only relation between a covering placement's VA range and a shadowed `!placed` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub(in crate::hle::d3d12x) enum SmallCoverKind {
+    Equal = 0,
+    Contains = 1,
+    Partial = 2,
+}
+
+/// Diagnostic-only cover metadata recorded for a shadowed `!placed` entry (`rev#4222` b).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct SmallCoverInfo {
+    pub(in crate::hle::d3d12x) kind: SmallCoverKind,
+    pub(in crate::hle::d3d12x) coverer_written: bool,
+}
+
+pub(super) fn classify_small_cover(old_va: usize, old_end: usize, cov_va: usize, cov_end: usize) -> SmallCoverKind {
+    if cov_va == old_va && cov_end == old_end {
+        SmallCoverKind::Equal
+    } else if cov_va <= old_va && cov_end >= old_end {
+        SmallCoverKind::Contains
+    } else {
+        SmallCoverKind::Partial
+    }
+}
+
+/// Fast-path flag indicating whether `Table::coverer_children` is non-empty so `upload_rounds.rs`
+/// avoids locking `TEXTURES` solely for diagnostic coverer-written tracking when empty.
+pub(super) static HAS_TRACKED_COVERERS: AtomicBool = AtomicBool::new(false);
 
 /// textures waiting for their first upload
 pub(super) static PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -85,15 +395,35 @@ pub(super) struct Table {
     /// worker can prune only those exact stale entries without an O(pending) snapshot.
     pub(super) stale_pending_remaps: Vec<(usize, u64)>,
     next_pending_remap_gen: u64,
-    /// Active `(va, PC texture)` → end address (`va + size`); entries with different `(va, end)` are disjoint
+    /// Active `(va, PC texture)` → end address (`va + size`); entries may overlap when a revived
+    /// small `!placed` texture coexists beside a target/large coverer (`coexisting_active > 0`).
     by_va: BTreeMap<(usize, usize), usize>,
+    max_active_size: usize,
+    coexisting_active: usize,
     /// Older overlapped textures kept dormant until released or uncovered when a newer one is released
     pub(super) shadowed: BTreeMap<usize, Entry>,
+    /// Shadowed CPU-backed textures that were materialized/revived while still shadowed and need
+    /// their CPU bytes uploaded on the next `refresh` pass (`requeue_materialized`).
+    pub(super) revived_shadowed_res: BTreeSet<usize>,
+    /// Shadowed **large `placed && unmapped`** entries that are still candidates for
+    /// `dead_textures::tick()`. Small (`!placed`) entries are routed through `newly_covered_small`
+    /// into an O(1) FIFO queue in `dead_textures` so 34k dead small textures never rebuild/sort
+    /// per tick (Claude #4170 D). Uses `BTreeSet` so `Table::new()` stays `const`.
+    pub(super) dead_candidates: BTreeSet<usize>,
+    /// Newly shadowed/revived small (`!placed`) entries `(res, generation, revival_gen)` waiting
+    /// to be drained once into `dead_textures::State::pending_small` (O(delta)).
+    pub(super) newly_covered_small: Vec<(usize, u64, u64)>,
     /// Shadowed `(va, PC texture)` → end address (may overlap)
     shadowed_by_va: BTreeMap<(usize, usize), usize>,
     /// Shadowed entries that previously had active GPU writers (or had a GPU write dropped while
     /// shadowed), so uncovering them counts `unshadowed_with_writers` accurately.
     shadowed_writers: BTreeSet<usize>,
+    /// Timestamp when a shadowed entry was first superseded by a *different* VA range
+    /// (`ova != va || oend != end`); exact same-range format aliases stay absent.
+    pub(super) shadowed_since: BTreeMap<usize, std::time::Instant>,
+    /// Monotonic placement sequence for active entries in `by_res` (paired with `NOT_KEPT_IN_STEP`
+    /// to detect whether an overlapping texture is newer than an `Other` committed resource).
+    pub(super) active_seq: BTreeMap<usize, u64>,
     /// Largest byte span currently in `shadowed` (bounds range queries)
     max_shadowed_size: usize,
     next_generation: u64,
@@ -117,6 +447,11 @@ pub(super) struct Table {
     pub(super) gpu_view_coarse: BTreeMap<usize, u32>,
     /// Upload telemetry for live committed fallback entries (empty for normal/placed textures).
     pub(super) fallback_uploads: BTreeMap<usize, FallbackUploadStats>,
+    /// Diagnostic-only cover metadata for shadowed `!placed` entries (`rev#4222` b).
+    pub(super) small_cover_info: BTreeMap<usize, SmallCoverInfo>,
+    /// Active/shadowed coverer `(res, gen)` -> shadowed `!placed` entries waiting for a write signal.
+    coverer_children: BTreeMap<(usize, u64), Vec<usize>>,
+    next_active_order: u64,
 }
 
 /// the size of `Table::coarse`'s blocks (2 MiB, reducing unrelated adjacent watched memory vs 16 MiB)
@@ -174,9 +509,16 @@ impl Table {
             stale_pending_remaps: Vec::new(),
             next_pending_remap_gen: 0,
             by_va: BTreeMap::new(),
+            max_active_size: 0,
+            coexisting_active: 0,
             shadowed: BTreeMap::new(),
+            revived_shadowed_res: BTreeSet::new(),
+            dead_candidates: BTreeSet::new(),
+            newly_covered_small: Vec::new(),
             shadowed_by_va: BTreeMap::new(),
             shadowed_writers: BTreeSet::new(),
+            shadowed_since: BTreeMap::new(),
+            active_seq: BTreeMap::new(),
             max_shadowed_size: 0,
             next_generation: 0,
             src_pieces: BTreeMap::new(),
@@ -185,7 +527,96 @@ impl Table {
             view_coarse: BTreeMap::new(),
             gpu_view_coarse: BTreeMap::new(),
             fallback_uploads: BTreeMap::new(),
+            small_cover_info: BTreeMap::new(),
+            coverer_children: BTreeMap::new(),
+            next_active_order: 0,
         }
+    }
+
+    fn next_order(&mut self) -> u64 {
+        self.next_active_order = self.next_active_order.wrapping_add(1).max(1);
+        self.next_active_order
+    }
+
+    pub(super) fn put_shadowed(&mut self, res: usize, mut e: Entry) {
+        e.ever_covered = true;
+        if self.shadowed.insert(res, e).is_none() {
+            shadowed_bloom_inc(res);
+        }
+    }
+
+    pub(super) fn take_shadowed(&mut self, res: usize) -> Option<Entry> {
+        let old = self.shadowed.remove(&res)?;
+        shadowed_bloom_dec(res);
+        Some(old)
+    }
+
+    fn record_small_cover(
+        &mut self,
+        covered_res: usize,
+        old_va: usize,
+        old_end: usize,
+        cov_res: usize,
+        cov_gen: u64,
+        cov_va: usize,
+        cov_end: usize,
+    ) {
+        let kind = classify_small_cover(old_va, old_end, cov_va, cov_end);
+        let need_track = match self.small_cover_info.get_mut(&covered_res) {
+            None => {
+                self.small_cover_info.insert(
+                    covered_res,
+                    SmallCoverInfo {
+                        kind,
+                        coverer_written: false,
+                    },
+                );
+                true
+            }
+            Some(info) => {
+                if info.kind == SmallCoverKind::Partial && kind == SmallCoverKind::Contains {
+                    info.kind = SmallCoverKind::Contains;
+                }
+                !info.coverer_written
+            }
+        };
+        if need_track {
+            let children = self.coverer_children.entry((cov_res, cov_gen)).or_default();
+            if !children.contains(&covered_res) {
+                children.push(covered_res);
+            }
+            HAS_TRACKED_COVERERS.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn note_entry_written(&mut self, res: usize, generation: u64) {
+        if let Some(e) = self.by_res.get_mut(&res).or_else(|| self.shadowed.get_mut(&res)) {
+            if e.generation == generation && !e.ever_written {
+                e.ever_written = true;
+            }
+        }
+        if let Some(children) = self.coverer_children.remove(&(res, generation)) {
+            for child in children {
+                if let Some(info) = self.small_cover_info.get_mut(&child) {
+                    info.coverer_written = true;
+                }
+            }
+            if self.coverer_children.is_empty() {
+                HAS_TRACKED_COVERERS.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn forget_coverer(&mut self, res: usize, generation: u64) {
+        if self.coverer_children.remove(&(res, generation)).is_some()
+            && self.coverer_children.is_empty()
+        {
+            HAS_TRACKED_COVERERS.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn small_cover_info(&self, res: usize) -> Option<SmallCoverInfo> {
+        self.small_cover_info.get(&res).copied()
     }
 
     pub(super) fn link_src(&mut self, res: usize, src: usize, size: usize) -> bool {
@@ -387,18 +818,88 @@ impl Table {
     /// `by_res` gets and loses its entries here alone, with the count of those the CPU backs.
     fn put_active(&mut self, res: usize, e: Entry) {
         self.cpu_backed += usize::from(e.cpu_backed);
+        self.max_active_size = self.max_active_size.max(e.tex.size() as usize);
         self.link_gpu_view_va(&e);
+        let new_track = e.revive_track.clone();
         if let Some(before) = self.by_res.insert(res, e) {
             self.cpu_backed -= usize::from(before.cpu_backed);
             self.unlink_gpu_view_va(&before);
+            if let Some(old_track) = before.revive_track {
+                if new_track.as_ref().is_none_or(|n| !Arc::ptr_eq(&old_track, n)) {
+                    unregister_revive_track(res);
+                }
+            }
         }
     }
 
     fn take_active(&mut self, res: usize) -> Option<Entry> {
-        let e = self.by_res.remove(&res)?;
+        let mut e = self.by_res.remove(&res)?;
         self.cpu_backed -= usize::from(e.cpu_backed);
         self.unlink_gpu_view_va(&e);
+        if e.revive_track.take().is_some() {
+            unregister_revive_track(res);
+        }
+        if self.by_res.is_empty() {
+            self.max_active_size = 0;
+            self.coexisting_active = 0;
+        }
         Some(e)
+    }
+
+    /// Log-only snapshot splitting materialized `small->committed` entries (`rev#4230` Items 1-2).
+    pub(super) fn small_committed_gauge_snapshot(&self, entries: &[(usize, u64)], now_ms: u64) -> SmallCommittedGauge {
+        let mut g = SmallCommittedGauge::default();
+        for &(res, bytes) in entries {
+            g.total.add(bytes);
+            if self.shadowed.contains_key(&res) {
+                g.cov_held.add(bytes);
+                continue;
+            }
+            let Some(e) = self.by_res.get(&res) else {
+                g.other.add(bytes);
+                continue;
+            };
+            if !e.ever_covered {
+                g.never_cov.add(bytes);
+                continue;
+            }
+            let Some(track) = e.revive_track.as_ref() else {
+                g.uncov.add(bytes);
+                continue;
+            };
+            let age_ms = now_ms.saturating_sub(track.last_hit_ms.load(Ordering::Acquire));
+            let ups = track.uploads_since_last_hit();
+            let va = e.va;
+            let end = va.saturating_add(e.tex.size() as usize);
+            let mut has_large_or_tgt = false;
+            let mut has_same_rng = false;
+            for (ova, ores, oend) in self.active_overlaps(va, end) {
+                if ores == res {
+                    continue;
+                }
+                if let Some(o) = self.by_res.get(&ores) {
+                    if !o.cpu_backed || o.target || o.gpu_written || o.placed {
+                        has_large_or_tgt = true;
+                        break;
+                    }
+                    if ova == va && oend == end {
+                        has_same_rng = true;
+                    }
+                }
+            }
+            if has_large_or_tgt {
+                if g.rev_large_tgt.add(bytes, age_ms) == 2 {
+                    g.rev_large_tgt_old_up.add(bytes, ups);
+                }
+            } else if has_same_rng {
+                if g.rev_same_rng.add(bytes, age_ms) == 2 {
+                    g.rev_same_rng_old_up.add(bytes, ups);
+                }
+            } else {
+                g.rev_alone.add(bytes, age_ms);
+            }
+        }
+        g
     }
 
     /// Mark an active placed texture unmapped after a budget-refused remap, returning
@@ -422,12 +923,28 @@ impl Table {
         None
     }
 
+    /// Whether a placed entry covering `[va, end)` shares tiles with any overlapping active placed entry.
+    pub(super) fn shares_tiles_with_active(&self, res: usize, va: usize, end: usize, placed: bool) -> bool {
+        placed
+            && self
+                .active_overlaps(va, end)
+                .into_iter()
+                .any(|(_, ores, _)| ores != res && self.by_res.get(&ores).is_some_and(|o| o.placed))
+    }
+
     pub(super) fn is_active_pending_remap(&self, res: usize, pgen: u64) -> bool {
         self.pending_remap_gens.get(&res).copied() == Some(pgen)
             && self.by_res.get(&res).is_some_and(|e| e.unmapped)
     }
 
     fn has_active_overlap(&self, va: usize, end: usize) -> bool {
+        if self.coexisting_active > 0 {
+            if end <= va {
+                return false;
+            }
+            let lo = va.saturating_sub(self.max_active_size);
+            return self.by_va.range((lo, 0)..(end, 0)).any(|(_, &oend)| oend > va);
+        }
         if let Some((_, &oend)) = self.by_va.range(..(va, 0)).next_back() {
             if oend > va {
                 return true;
@@ -437,6 +954,18 @@ impl Table {
     }
 
     pub(super) fn active_overlaps(&self, va: usize, end: usize) -> Vec<(usize, usize, usize)> {
+        if self.coexisting_active > 0 {
+            if end <= va {
+                return Vec::new();
+            }
+            let lo = va.saturating_sub(self.max_active_size);
+            return self
+                .by_va
+                .range((lo, 0)..(end, 0))
+                .filter(|&(_, &oend)| oend > va)
+                .map(|(&(ova, ores), &oend)| (ova, ores, oend))
+                .collect();
+        }
         let mut out = Vec::new();
         for (&(ova, ores), &oend) in self.by_va.range(..(va, 0)).rev() {
             if oend <= va {
@@ -474,10 +1003,14 @@ impl Table {
             if let Some(old) = self.take_active(ores) {
                 self.refused_remap_counted.remove(&ores);
                 self.shadowed_writers.remove(&ores);
+                self.dead_candidates.remove(&ores);
+                self.active_seq.remove(&ores);
                 if let Some(pgen) = self.pending_remap_gens.remove(&ores) {
                     self.stale_pending_remaps.push((ores, pgen));
                 }
                 self.fallback_uploads.remove(&ores);
+                self.small_cover_info.remove(&ores);
+                self.forget_coverer(ores, old.generation);
                 if old.cpu_backed {
                     self.unlink_src(ores, old.src, old.tex.size() as usize, old.in_view);
                 }
@@ -492,13 +1025,18 @@ impl Table {
         }
         for (sva, sres, _) in self.shadowed_overlaps(va, end) {
             self.shadowed_by_va.remove(&(sva, sres));
-            if let Some(old) = self.shadowed.remove(&sres) {
+            if let Some(old) = self.take_shadowed(sres) {
                 self.refused_remap_counted.remove(&sres);
                 self.shadowed_writers.remove(&sres);
+                self.revived_shadowed_res.remove(&sres);
+                self.shadowed_since.remove(&sres);
+                self.dead_candidates.remove(&sres);
                 if let Some(pgen) = self.pending_remap_gens.remove(&sres) {
                     self.stale_pending_remaps.push((sres, pgen));
                 }
                 self.fallback_uploads.remove(&sres);
+                self.small_cover_info.remove(&sres);
+                self.forget_coverer(sres, old.generation);
                 if old.placed && !old.unmapped {
                     to_unmap.push(sres);
                 }
@@ -516,14 +1054,26 @@ impl Table {
     /// with the exact same range may coexist as format aliases). Placed entries superseded by a
     /// *different* range are returned in `to_unmap` so their unshared tiles return to the pool;
     /// exact same-range entries stay mapped because they already share every tile.
-    pub(super) fn insert(&mut self, res: usize, mut entry: Entry) -> (isize, Vec<usize>) {
+    pub(super) fn insert(&mut self, res: usize, entry: Entry) -> (isize, Vec<usize>) {
+        self.insert_at(res, entry, std::time::Instant::now())
+    }
+
+    pub(super) fn insert_at(&mut self, res: usize, mut entry: Entry, now: std::time::Instant) -> (isize, Vec<usize>) {
         self.refused_remap_counted.remove(&res);
         self.shadowed_writers.remove(&res);
+        self.shadowed_since.remove(&res);
+        self.dead_candidates.remove(&res);
+        self.active_seq.remove(&res);
+        self.small_cover_info.remove(&res);
         let va = entry.va;
         let end = va.saturating_add(entry.tex.size() as usize);
         let mut pending_delta = 0isize;
         let mut to_unmap = Vec::new();
+        self.next_generation = self.next_generation.wrapping_add(1).max(1);
+        entry.generation = self.next_generation;
+        let cov_gen = entry.generation;
         if let Some(old) = self.take_active(res) {
+            self.forget_coverer(res, old.generation);
             if let Some(pgen) = self.pending_remap_gens.remove(&res) {
                 self.stale_pending_remaps.push((res, pgen));
             }
@@ -535,7 +1085,9 @@ impl Table {
                 pending_delta -= 1;
             }
         }
-        if let Some(old) = self.shadowed.remove(&res) {
+        if let Some(old) = self.take_shadowed(res) {
+            self.forget_coverer(res, old.generation);
+            self.revived_shadowed_res.remove(&res);
             if let Some(pgen) = self.pending_remap_gens.remove(&res) {
                 self.stale_pending_remaps.push((res, pgen));
             }
@@ -546,6 +1098,7 @@ impl Table {
                 continue;
             }
             self.by_va.remove(&(ova, ores));
+            self.active_seq.remove(&ores);
             if let Some(mut old) = self.take_active(ores) {
                 if let Some(&pgen) = self.pending_remap_gens.get(&ores) {
                     self.stale_pending_remaps.push((ores, pgen));
@@ -560,37 +1113,89 @@ impl Table {
                     self.shadowed_writers.insert(ores);
                 }
                 old.gpu_writers.clear();
+                if ova != va || oend != end {
+                    self.shadowed_since.insert(ores, now);
+                } else {
+                    self.shadowed_since.remove(&ores);
+                    self.small_cover_info.remove(&ores);
+                }
                 if old.placed && !old.unmapped && (ova != va || oend != end) {
                     old.unmapped = true;
                     to_unmap.push(ores);
                 }
+                old.revived_while_shadowed = false;
+                self.revived_shadowed_res.remove(&ores);
                 if old.placed && entry.placed {
                     texture_upload::inherit(&entry.known, &old.known);
                 }
                 self.max_shadowed_size = self.max_shadowed_size.max(oend.saturating_sub(ova));
+                let is_large_cand =
+                    !old.dead_ended && old.cpu_backed && !old.target && old.placed && old.unmapped;
+                let record_small_diag = !old.placed && (ova != va || oend != end);
+                let is_small_cand = !old.dead_ended
+                    && old.cpu_backed
+                    && !old.target
+                    && !old.placed
+                    && (ova != va || oend != end)
+                    && crate::hle::d3d12x::vram::dead_textures::small_candidates_active();
+                let small_pair = is_small_cand.then_some((ores, old.generation, old.revival_gen));
                 self.shadowed_by_va.insert((ova, ores), oend);
-                self.shadowed.insert(ores, old);
+                self.put_shadowed(ores, old);
+                if record_small_diag {
+                    self.record_small_cover(ores, ova, oend, res, cov_gen, va, end);
+                }
+                if is_large_cand {
+                    self.dead_candidates.insert(ores);
+                } else if let Some(item) = small_pair {
+                    self.newly_covered_small.push(item);
+                }
             }
         }
         // Also release tiles of any already-shadowed exact-range sibling now overwritten by a
         // different range (e.g. A and B shared an unaligned range, then C overwrites both).
         for (sva, sres, send) in self.shadowed_overlaps(va, end) {
             if sva != va || send != end {
+                let inserted_since = !self.shadowed_since.contains_key(&sres);
+                self.shadowed_since.entry(sres).or_insert(now);
+                let mut add_large = false;
+                let mut add_small = None;
+                let mut record_small_diag = false;
                 if let Some(old) = self.shadowed.get_mut(&sres) {
                     if old.placed && !old.unmapped {
                         old.unmapped = true;
                         to_unmap.push(sres);
                     }
+                    if !old.dead_ended && old.cpu_backed && !old.target {
+                        if old.placed && old.unmapped {
+                            add_large = true;
+                        } else if !old.placed {
+                            record_small_diag = true;
+                            if inserted_since
+                                && crate::hle::d3d12x::vram::dead_textures::small_candidates_active()
+                            {
+                                add_small = Some((sres, old.generation, old.revival_gen));
+                            }
+                        }
+                    }
+                }
+                if record_small_diag {
+                    self.record_small_cover(sres, sva, send, res, cov_gen, va, end);
+                }
+                if add_large {
+                    self.dead_candidates.insert(sres);
+                } else if let Some(item) = add_small {
+                    self.newly_covered_small.push(item);
                 }
             }
         }
-        self.next_generation = self.next_generation.wrapping_add(1).max(1);
-        entry.generation = self.next_generation;
         if entry.pending {
             pending_delta += 1;
             self.pending_res.insert(res);
         }
         self.by_va.insert((va, res), end);
+        entry.active_order = self.next_order();
+        let seq = PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.active_seq.insert(res, seq);
         let (src, size) = (entry.src, entry.tex.size() as usize);
         if entry.cpu_backed {
             entry.in_view = self.link_src(res, src, size);
@@ -614,6 +1219,7 @@ impl Table {
         } else {
             self.fallback_uploads.remove(&res);
         }
+        entry.revive_track = Some(register_revive_track(res, revive_now_ms()));
         self.put_active(res, entry);
         (pending_delta, to_unmap)
     }
@@ -634,8 +1240,13 @@ impl Table {
     ) -> (bool, bool, isize, Vec<usize>, Option<D3D12_RESOURCE_STATES>) {
         self.refused_remap_counted.remove(&res);
         self.shadowed_writers.remove(&res);
+        self.dead_candidates.remove(&res);
         let was_pending = self.pending_remap_gens.remove(&res).is_some();
-        if let Some(old) = self.shadowed.remove(&res) {
+        if let Some(old) = self.take_shadowed(res) {
+            self.revived_shadowed_res.remove(&res);
+            self.shadowed_since.remove(&res);
+            self.small_cover_info.remove(&res);
+            self.forget_coverer(res, old.generation);
             self.fallback_uploads.remove(&res);
             self.shadowed_by_va.remove(&(old.va, res));
             if self.shadowed.is_empty() {
@@ -645,6 +1256,9 @@ impl Table {
             return (true, was_pending, 0, Vec::new(), st);
         }
         let Some(old) = self.take_active(res) else { return (false, was_pending, 0, Vec::new(), None) };
+        self.active_seq.remove(&res);
+        self.small_cover_info.remove(&res);
+        self.forget_coverer(res, old.generation);
         self.fallback_uploads.remove(&res);
         if old.cpu_backed {
             self.unlink_src(res, old.src, old.tex.size() as usize, old.in_view);
@@ -657,7 +1271,7 @@ impl Table {
         let mut cands: Vec<(u64, usize, usize, usize)> = self
             .shadowed_overlaps(va, end)
             .into_iter()
-            .filter_map(|(sva, sres, send)| self.shadowed.get(&sres).map(|e| (e.generation, sres, sva, send)))
+            .filter_map(|(sva, sres, send)| self.shadowed.get(&sres).map(|e| (e.active_order.max(e.generation), sres, sva, send)))
             .collect();
         cands.sort_unstable_by(|a, b| b.0.cmp(&a.0));
         let mut to_remap = Vec::new();
@@ -666,7 +1280,14 @@ impl Table {
                 continue;
             }
             self.shadowed_by_va.remove(&(sva, sres));
-            if let Some(mut e) = self.shadowed.remove(&sres) {
+            self.shadowed_since.remove(&sres);
+            self.small_cover_info.remove(&sres);
+            self.dead_candidates.remove(&sres);
+            if let Some(mut e) = self.take_shadowed(sres) {
+                self.revived_shadowed_res.remove(&sres);
+                let was_revived_while_shadowed = std::mem::take(&mut e.revived_while_shadowed);
+                e.dead_ended = false;
+                e.revival_gen = e.revival_gen.wrapping_add(1);
                 // (the one that lay over it may have been uploaded over the same video memory)
                 texture_upload::forget(&e.known);
                 self.pending_remap_gens.remove(&sres);
@@ -684,6 +1305,11 @@ impl Table {
                     e.pending = true;
                     EXACT_TEX_GEN.fetch_add(1, Ordering::Release);
                 }
+                if was_revived_while_shadowed && e.cpu_backed && !e.gpu_written {
+                    // A shadow-time refresh cleared `pending` and may have read the covering
+                    // texture's bytes; upload whole again now that `e` is uncovered.
+                    e.pending = true;
+                }
                 if e.unmapped {
                     e.unmapped = false;
                     to_remap.push(sres);
@@ -696,6 +1322,8 @@ impl Table {
                     pending_delta += 1;
                 }
                 self.by_va.insert((sva, sres), send);
+                let seq = PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+                self.active_seq.insert(sres, seq);
                 let (src, size) = (e.src, e.tex.size() as usize);
                 if e.cpu_backed {
                     e.in_view = self.link_src(sres, src, size);
@@ -712,6 +1340,142 @@ impl Table {
             self.max_shadowed_size = 0;
         }
         (true, was_pending, pending_delta, to_remap, st)
+    }
+
+    /// Safely revive a shadowed `!placed` texture on a `view_at` cache hit (`rev#4226` Points 2-3):
+    /// - Refuses `placed` A (counted only, never promoted).
+    /// - Never unmaps anything.
+    /// - Leaves any overlapping `!cpu_backed`, `target`, `gpu_written`, or large `placed` coverer
+    ///   active beside A (maintaining `coexisting_active` so future overlap checks stay exact).
+    /// - Preserves `entry.gpu_written` so caller only replaces GPU content if CPU pages changed.
+    pub(super) fn promote_shadowed_to_active(&mut self, res: usize, now: std::time::Instant) -> PromoteOutcome {
+        let Some(existing) = self.shadowed.get(&res) else {
+            return PromoteOutcome::NotShadowed;
+        };
+        if existing.placed {
+            return PromoteOutcome::RefusedPlacedA;
+        }
+        let Some(mut entry) = self.take_shadowed(res) else {
+            return PromoteOutcome::NotShadowed;
+        };
+        let va = entry.va;
+        let size = entry.tex.size() as usize;
+        let end = va.saturating_add(size);
+        let cov_gen = entry.generation;
+        self.shadowed_by_va.remove(&(va, res));
+        self.shadowed_since.remove(&res);
+        self.small_cover_info.remove(&res);
+        self.dead_candidates.remove(&res);
+        self.revived_shadowed_res.remove(&res);
+        self.refused_remap_counted.remove(&res);
+        self.shadowed_writers.remove(&res);
+        if self.shadowed.is_empty() {
+            self.max_shadowed_size = 0;
+        }
+        let mut pending_delta = 0isize;
+        let (mut cov_target, mut cov_large_sampled, mut cov_small) = (0u64, 0u64, 0u64);
+        let mut coexisted = false;
+        for (ova, ores, oend) in self.active_overlaps(va, end) {
+            if ores == res {
+                continue;
+            }
+            let Some(old_ref) = self.by_res.get(&ores) else {
+                continue;
+            };
+            if !old_ref.cpu_backed || old_ref.target || old_ref.gpu_written {
+                // Leave targets / GPU-written / non-CPU-backed coverers completely intact.
+                cov_target += 1;
+                coexisted = true;
+                continue;
+            }
+            if old_ref.placed {
+                // Leave large placed sampled coverers active with their tiles and uploads intact.
+                cov_large_sampled += 1;
+                coexisted = true;
+                continue;
+            }
+            cov_small += 1;
+            if ova == va && oend == end {
+                continue;
+            }
+            self.by_va.remove(&(ova, ores));
+            self.active_seq.remove(&ores);
+            if let Some(mut old) = self.take_active(ores) {
+                if let Some(&pgen) = self.pending_remap_gens.get(&ores) {
+                    self.stale_pending_remaps.push((ores, pgen));
+                }
+                if old.cpu_backed {
+                    self.unlink_src(ores, old.src, old.tex.size() as usize, old.in_view);
+                }
+                if old.pending {
+                    pending_delta -= 1;
+                }
+                old.gpu_writers.clear();
+                self.shadowed_since.insert(ores, now);
+                old.revived_while_shadowed = false;
+                self.revived_shadowed_res.remove(&ores);
+                self.max_shadowed_size = self.max_shadowed_size.max(oend.saturating_sub(ova));
+                let is_small_cand = !old.dead_ended
+                    && old.cpu_backed
+                    && !old.target
+                    && !old.placed
+                    && crate::hle::d3d12x::vram::dead_textures::small_candidates_active();
+                let small_pair = is_small_cand.then_some((ores, old.generation, old.revival_gen));
+                self.shadowed_by_va.insert((ova, ores), oend);
+                self.put_shadowed(ores, old);
+                self.record_small_cover(ores, ova, oend, res, cov_gen, va, end);
+                if let Some(item) = small_pair {
+                    self.newly_covered_small.push(item);
+                }
+            }
+        }
+        if coexisted {
+            self.coexisting_active = self.coexisting_active.saturating_add(1);
+        }
+        let was_dead_ended = std::mem::take(&mut entry.dead_ended);
+        let was_revived_while_shadowed = std::mem::take(&mut entry.revived_while_shadowed);
+        let was_gpu_written = entry.gpu_written;
+        entry.revival_gen = entry.revival_gen.wrapping_add(1);
+        entry.active_order = self.next_order();
+        let force_upload = was_dead_ended || was_revived_while_shadowed;
+        let known = Arc::clone(&entry.known);
+        let src = entry.src;
+        let paged = entry.paged;
+        let cpu_backed = entry.cpu_backed;
+        if force_upload && cpu_backed && !was_gpu_written {
+            entry.pending = true;
+            texture_upload::unknown(&entry.known);
+        }
+        if entry.pending {
+            pending_delta += 1;
+            self.pending_res.insert(res);
+        }
+        self.by_va.insert((va, res), end);
+        let seq = PLACEMENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.active_seq.insert(res, seq);
+        if entry.cpu_backed {
+            entry.in_view = self.link_src(res, src, size);
+        } else {
+            entry.in_view = false;
+        }
+        entry.revive_track = Some(register_revive_track(res, revive_now_ms()));
+        self.put_active(res, entry);
+        PromoteOutcome::Promoted(PromoteResult {
+            pending_delta,
+            generation: cov_gen,
+            va,
+            src,
+            size,
+            paged,
+            cpu_backed,
+            known,
+            was_dead_ended,
+            was_gpu_written,
+            force_upload,
+            cov_target,
+            cov_large_sampled,
+            cov_small,
+        })
     }
 
     pub(super) fn note_shadowed_write_dropped(&mut self, res: usize) {
@@ -753,6 +1517,51 @@ impl Table {
         }
     }
 
+    pub(super) fn dead_since(&self, res: usize) -> Option<std::time::Instant> {
+        self.shadowed_since.get(&res).copied()
+    }
+
+    pub(super) fn has_live_different_cover(&self, res: usize, va: usize, end: usize) -> bool {
+        self.active_overlaps(va, end)
+            .into_iter()
+            .any(|(ova, ores, oend)| ores != res && (ova != va || oend != end))
+    }
+
+    pub(super) fn has_newer_different_overlap(&self, res: usize, va: usize, end: usize, my_seq: u64) -> bool {
+        self.active_overlaps(va, end).into_iter().any(|(ova, ores, oend)| {
+            ores != res
+                && (ova != va || oend != end)
+                && self.active_seq.get(&ores).copied().unwrap_or(0) > my_seq
+        })
+    }
+
+    /// Returns `(active_newer, shadowed_newer)` for any other resource overlapping `[va, end)` in
+    /// `by_va` (active) or `shadowed_by_va` (shadowed) that is newer than `(my_generation, my_seq)`.
+    pub(super) fn newer_overlap_kind(&self, res: usize, va: usize, end: usize, my_generation: u64, my_seq: u64) -> (bool, bool) {
+        if end <= va {
+            return (false, false);
+        }
+        let active = self.active_overlaps(va, end).into_iter().any(|(_, ores, _)| {
+            ores != res && (
+                self.by_res.get(&ores).is_some_and(|e| e.generation > my_generation)
+                    || self.active_seq.get(&ores).copied().unwrap_or(0) > my_seq
+            )
+        });
+        let shadowed = self.shadowed_overlaps(va, end).into_iter().any(|(_, ores, _)| {
+            ores != res && self.shadowed.get(&ores).is_some_and(|e| e.generation > my_generation)
+        });
+        (active, shadowed)
+    }
+
+    /// True if ANY other resource overlapping `[va, end)` in either `by_va` (active) or
+    /// `shadowed_by_va` (shadowed) is newer than `(my_generation, my_seq)` (used by the
+    /// default-off read-only deferred SRV census, `rev#4204` §6).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn has_newer_overlap(&self, res: usize, va: usize, end: usize, my_generation: u64, my_seq: u64) -> bool {
+        let (a, s) = self.newer_overlap_kind(res, va, end, my_generation, my_seq);
+        a || s
+    }
+
     pub(super) fn overlapping(&self, va: usize, len: usize) -> Vec<(usize, usize)> {
         self.active_overlaps(va, va.saturating_add(len)).into_iter().take(4).map(|(ova, ores, _)| (ores, ova)).collect()
     }
@@ -789,6 +1598,63 @@ mod touched_by_tests {
             }
         }
         want
+    }
+
+    #[test]
+    fn has_newer_overlap_checks_both_active_and_shadowed_ranges() {
+        let mut t = Table::new();
+        let tex = Arc::new(xg::Texture::new(&super::tests::console_desc(3, 64, 64, 1, 1, 28, 0x105)).unwrap());
+        let mk = |va: usize, gen: u64| Entry {
+            device: 1,
+            committed_bytes: 0,
+            committed_reason: CommittedReason::None,
+            va,
+            src: va,
+            in_gpu_view: false,
+            in_view: false,
+            tex: Arc::clone(&tex),
+            states: vec![D3D12_RESOURCE_STATE_COMMON],
+            pending: false,
+            gpu_written: false,
+            gpu_writers: Vec::new(),
+            cpu_backed: true,
+            placed: true,
+            unmapped: false,
+            generation: gen,
+            paged: false,
+            written_call: 0,
+            known: Default::default(),
+            target: false,
+            dead_ended: false,
+            revival_gen: 0,
+            revived_while_shadowed: false,
+            ever_written: false,
+            active_order: 0,
+            ever_covered: false,
+            revive_track: None,
+        };
+        let va = 0x7000_0000usize;
+        let end = va + tex.size() as usize;
+        // 1. Disjoint or older overlap -> false.
+        let _ = t.insert(1, mk(va, 1));
+        assert!(!t.has_newer_overlap(1, va, end, 1, 1));
+        // 2. Newer active overlap in `by_va` -> true.
+        let _ = t.insert(2, mk(va, 2));
+        assert!(t.shadowed.contains_key(&1));
+        assert!(t.has_newer_overlap(1, va, end, 1, 0));
+        assert!(!t.has_newer_overlap(2, va, end, 2, 2));
+        // 3. Remove active `2` so `1` uncovers; insert a newer shadowed entry `3` directly in
+        //    `shadowed` + `shadowed_by_va` to verify `shadowed_by_va` check.
+        let _ = t.remove(2);
+        assert!(t.by_res.contains_key(&1));
+        let mut e3 = mk(va, 5);
+        e3.generation = 5;
+        t.put_shadowed(3, e3);
+        t.shadowed_by_va.insert((va, 3), end);
+        t.max_shadowed_size = t.max_shadowed_size.max(end - va);
+        assert!(t.has_newer_overlap(1, va, end, 1, 1));
+        // Same check with higher generation -> false.
+        assert!(!t.has_newer_overlap(1, va, end, 5, 1));
     }
 
     #[test]
@@ -914,6 +1780,13 @@ mod mirror_gpu_blocks_tests {
             generation: 0,
             known: Default::default(),
             target: false,
+            dead_ended: false,
+            revival_gen: 0,
+            revived_while_shadowed: false,
+            ever_written: false,
+            active_order: 0,
+            ever_covered: false,
+            revive_track: None,
         }
     }
 
@@ -957,5 +1830,230 @@ mod mirror_gpu_blocks_tests {
         tbl.unlink_src(3, gpu_va, 0x1_0000, true);
         tbl.unlink_src(4, view_va, 0x1_0000, true);
         assert!(tbl.mirror_gpu_blocks().is_empty());
+    }
+
+    /// Claude #4165 (c) & #4170 D: verify `dead_candidates` contains ONLY large
+    /// (`placed && unmapped`) shadowed entries and matches a full `shadowed.iter()` scan verbatim
+    /// on 20,000 shadowed entries (19,950 ended + 50 live), printing `ms/tick` BEFORE vs AFTER;
+    /// also verify 34,000 small shadowed entries route through O(delta) `newly_covered_small`.
+    #[test]
+    fn dead_candidates_matches_full_scan_and_benchmarks_20k_shadowed() {
+        let _small_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
+        let mut tbl = Table::new();
+        let now = std::time::Instant::now();
+        const TOTAL: usize = 20_000;
+        const LIVE: usize = 50;
+        for i in 0..TOTAL {
+            let va = 0x50_0000_0000usize + i * 0x1_0000;
+            let res_old = 0x1_0000 + i * 2;
+            let res_new = 0x1_0001 + i * 2;
+            let mut old_e = test_entry(va, va, false, false, true);
+            old_e.placed = true;
+            old_e.states = vec![D3D12_RESOURCE_STATE_COMMON];
+            tbl.insert_at(res_old, old_e, now);
+            // Cover with a different VA range so `res_old` goes into `shadowed` with `unmapped=true`.
+            let mut new_e = test_entry(va + 0x1000, va + 0x1000, false, false, true);
+            new_e.placed = true;
+            new_e.states = vec![D3D12_RESOURCE_STATE_COMMON];
+            tbl.insert_at(res_new, new_e, now);
+            if i < TOTAL - LIVE {
+                // Mark ended (matches `note_dead_ended`).
+                tbl.dead_candidates.remove(&res_old);
+                if let Some(e) = tbl.shadowed.get_mut(&res_old) {
+                    e.dead_ended = true;
+                }
+            }
+        }
+        assert_eq!(tbl.shadowed.len(), TOTAL);
+        assert_eq!(tbl.dead_candidates.len(), LIVE);
+        assert!(tbl.newly_covered_small.is_empty());
+
+        let pred = |(&res, e): (&usize, &Entry)| -> Option<(usize, u64, u32, u64)> {
+            let state = (e.states.len() == 1).then(|| e.states[0].0 as u32)?;
+            let covered = e.placed && e.unmapped;
+            let idle = covered && e.cpu_backed && !e.target && state & crate::hle::d3d12x::vram::DEFERRED_WRITE_STATES == 0;
+            idle.then_some((res, e.generation, state, e.revival_gen))
+        };
+
+        const ROUNDS: usize = 200;
+        let t_before = std::time::Instant::now();
+        let mut full_hits = Vec::new();
+        for _ in 0..ROUNDS {
+            full_hits = tbl.shadowed.iter().filter_map(|kv| if kv.1.dead_ended { None } else { pred(kv) }).collect();
+        }
+        let before_ms = t_before.elapsed().as_secs_f64() * 1000.0 / ROUNDS as f64;
+
+        let t_after = std::time::Instant::now();
+        let mut cand_hits = Vec::new();
+        for _ in 0..ROUNDS {
+            cand_hits = tbl.dead_candidates.iter().filter_map(|&res| tbl.shadowed.get_key_value(&res).and_then(pred)).collect();
+        }
+        let after_ms = t_after.elapsed().as_secs_f64() * 1000.0 / ROUNDS as f64;
+
+        full_hits.sort_unstable();
+        cand_hits.sort_unstable();
+        assert_eq!(cand_hits, full_hits);
+        assert_eq!(cand_hits.len(), LIVE);
+
+        // Verify 34,000 small shadowed entries NEVER enter `dead_candidates` and drain once via `newly_covered_small`.
+        let mut small_tbl = Table::new();
+        const SMALL_N: usize = 34_000;
+        for i in 0..SMALL_N {
+            let va = 0x70_0000_0000usize + i * 0x1_0000;
+            let mut old_e = test_entry(va, va, false, false, true);
+            old_e.placed = false;
+            old_e.states = vec![D3D12_RESOURCE_STATE_COMMON];
+            small_tbl.insert_at(0x20_0000 + i * 2, old_e, now);
+            let mut new_e = test_entry(va + 0x1000, va + 0x1000, false, false, true);
+            new_e.placed = false;
+            new_e.states = vec![D3D12_RESOURCE_STATE_COMMON];
+            small_tbl.insert_at(0x20_0001 + i * 2, new_e, now);
+        }
+        assert!(small_tbl.dead_candidates.is_empty(), "small entries must not enter dead_candidates");
+        let drained = std::mem::take(&mut small_tbl.newly_covered_small);
+        assert_eq!(drained.len(), SMALL_N);
+        assert!(small_tbl.newly_covered_small.is_empty(), "second drain must be empty O(delta)");
+        println!(
+            "[bench-dead-candidates] 20k large shadowed (19950 ended, 50 live): BEFORE full_scan={before_ms:.4} ms/tick, AFTER candidate_set={after_ms:.4} ms/tick ({:.1}x faster); 34k small newly_covered_small drained once={}",
+            before_ms / after_ms.max(1e-6),
+            drained.len()
+        );
+    }
+
+    /// Claude #4165 (d): benchmark 16,000 small-texture refresh burst (table lookup & dirty scan).
+    #[test]
+    fn small_tex_16k_burst_refresh_bench() {
+        let mut tbl = Table::new();
+        let now = std::time::Instant::now();
+        const N: usize = 16_000;
+        let t_insert = std::time::Instant::now();
+        for i in 0..N {
+            let va = 0x60_0000_0000usize + i * 0x1_0000;
+            let mut e = test_entry(va, va, false, false, true);
+            e.placed = false;
+            e.states = vec![D3D12_RESOURCE_STATE_COMMON];
+            tbl.insert_at(0x8_0000 + i, e, now);
+        }
+        let insert_ms = t_insert.elapsed().as_secs_f64() * 1000.0;
+
+        // Steady-state zero dirty pages.
+        let t_idle = std::time::Instant::now();
+        let mut found = 0usize;
+        for _ in 0..50 {
+            found += tbl.dead_candidates.len();
+        }
+        let idle_ms = t_idle.elapsed().as_secs_f64() * 1000.0 / 50.0;
+
+        // Dirty burst touching 128 small textures across scattered pages.
+        let mut hits = Vec::new();
+        let t_dirty = std::time::Instant::now();
+        for r in 0..20 {
+            hits.clear();
+            let base = 0x60_0000_0000usize + (r * 128) * 0x1_0000;
+            for p in 0..128 {
+                let addr = base + p * 0x1_0000;
+                if let Some(list) = tbl.src_pieces.get(&(addr >> SRC_PIECE_SHIFT)) {
+                    for sp in list {
+                        if sp.src <= addr && addr < sp.end {
+                            hits.push(sp.res);
+                        }
+                    }
+                }
+            }
+        }
+        let dirty_ms = t_dirty.elapsed().as_secs_f64() * 1000.0 / 20.0;
+        assert!(found == 0 && !hits.is_empty());
+        println!(
+            "[bench-16k-burst] insert_16k={insert_ms:.2} ms ({:.4} ms/tex), idle_round={idle_ms:.4} ms, dirty_128_round={dirty_ms:.4} ms",
+            insert_ms / N as f64
+        );
+    }
+
+    #[test]
+    fn small_cover_classifies_equal_contains_partial_and_tracks_coverer_written() {
+        let _small_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
+        assert_eq!(classify_small_cover(0x1000, 0x5000, 0x1000, 0x5000), SmallCoverKind::Equal);
+        assert_eq!(classify_small_cover(0x1000, 0x5000, 0x0000, 0x5000), SmallCoverKind::Contains);
+        assert_eq!(classify_small_cover(0x1000, 0x5000, 0x1000, 0x6000), SmallCoverKind::Contains);
+        assert_eq!(classify_small_cover(0x1000, 0x5000, 0x2000, 0x6000), SmallCoverKind::Partial);
+        assert_eq!(classify_small_cover(0x1000, 0x5000, 0x0000, 0x4000), SmallCoverKind::Partial);
+
+        let now = std::time::Instant::now();
+        let make_small = |va: usize, w: u64, h: u32| {
+            let mut d = [0u8; 0x38];
+            d[0..4].copy_from_slice(&3u32.to_le_bytes());
+            d[0x10..0x18].copy_from_slice(&w.to_le_bytes());
+            d[0x18..0x1C].copy_from_slice(&h.to_le_bytes());
+            d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+            d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
+            d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
+            d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+            d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+            let mut e = test_entry(va, va, false, false, true);
+            e.placed = false;
+            e.tex = Arc::new(xg::Texture::new(&d).unwrap());
+            e
+        };
+
+        let mut tbl = Table::new();
+        // 1. Partial cover, unwritten initially -> written latched -> persists after coverer removed.
+        let base_va = 0x80_0000_0000usize;
+        tbl.insert_at(1, make_small(base_va, 64, 64), now);
+        tbl.insert_at(2, make_small(base_va + 0x1000, 64, 64), now);
+        assert_eq!(
+            tbl.small_cover_info(1),
+            Some(SmallCoverInfo {
+                kind: SmallCoverKind::Partial,
+                coverer_written: false,
+            })
+        );
+        let cov2_gen = tbl.by_res[&2].generation;
+        tbl.note_entry_written(2, cov2_gen);
+        assert_eq!(
+            tbl.small_cover_info(1),
+            Some(SmallCoverInfo {
+                kind: SmallCoverKind::Partial,
+                coverer_written: true,
+            })
+        );
+        // A later non-covering insert or removing an unrelated entry does not clear latched true.
+        // Removing 2 uncovers 1, which cleans up `small_cover_info(1)`.
+        let _ = tbl.remove(2);
+        assert_eq!(tbl.small_cover_info(1), None);
+
+        // 2. Partial cover upgraded to Contains when a larger placement covers the shadowed entry;
+        //    removing a coverer before any write keeps `coverer_written == false`.
+        let va2 = 0x81_0000_0000usize;
+        tbl.insert_at(10, make_small(va2 + 0x1000, 64, 64), now); // [va2+0x1000, va2+0x5000)
+        tbl.insert_at(11, make_small(va2 + 0x2000, 64, 64), now); // partial
+        assert_eq!(
+            tbl.small_cover_info(10),
+            Some(SmallCoverInfo {
+                kind: SmallCoverKind::Partial,
+                coverer_written: false,
+            })
+        );
+        // Larger coverer [va2, va2+0x10000) contains entry 10.
+        tbl.insert_at(12, make_small(va2, 128, 128), now);
+        assert_eq!(
+            tbl.small_cover_info(10),
+            Some(SmallCoverInfo {
+                kind: SmallCoverKind::Contains,
+                coverer_written: false,
+            })
+        );
+        // Writing an unrelated generation does not latch `coverer_written`.
+        let cov12_gen = tbl.by_res[&12].generation;
+        tbl.note_entry_written(12, cov12_gen + 99);
+        assert_eq!(tbl.small_cover_info(10).unwrap().coverer_written, false);
+        // Removing 12 uncovers 11 (newer than 10), so 10 stays shadowed with coverer_written=false.
+        let _ = tbl.remove(12);
+        assert!(!tbl.coverer_children.contains_key(&(12, cov12_gen)));
+        assert_eq!(tbl.small_cover_info(10).unwrap().coverer_written, false);
+        assert!(tbl.by_res.contains_key(&11));
+        // Removing 11 uncovers 10 and clears its cover info.
+        let _ = tbl.remove(11);
+        assert_eq!(tbl.small_cover_info(10), None);
+        assert!(tbl.by_res.contains_key(&10));
     }
 }

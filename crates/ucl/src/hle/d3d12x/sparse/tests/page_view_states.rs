@@ -776,19 +776,36 @@ fn views_state_transitions_step4_batching_retarget_emptied_drop_errors_and_worke
             assert!(v.s.page_views.as_ref().unwrap().drop_retry_at.is_none());
             assert_eq!(ctrl.count_of(off0), 0);
 
-            // (b) Forced per-entry refusal: `refused_drops == 1`, leaked, never asked again.
-            let (_, off1) = v.insert_live_view(w0 + TILE, c0 + TILE);
-            v.s.source_decommitted_in(c0 + TILE, TILE);
-            assert_eq!(v.s.flush_views(), 1);
-            assert!(v.s.wait_for(v.s.value));
-            ctrl.set_force_refuse_next_drops(1);
-            assert_eq!(v.s.views_pass(), 0);
-            assert_eq!(v.s.page_views.as_ref().unwrap().counts.refused_drops, 1);
-            assert!(v.s.page_views.as_ref().unwrap().gone.is_empty());
-            assert_eq!(ctrl.count_of(off1), 1, "refused view stays held in fake");
-            let calls_after_refuse = ctrl.drop_calls();
-            assert_eq!(v.s.views_pass(), 0);
-            assert_eq!(ctrl.drop_calls(), calls_after_refuse, "refused view must never be asked again");
+            // (b) Per-entry refusals: asked again after a pause and dropped; a view that is refused
+            //     each time is given up in the end, its memory kept, and never asked for again.
+            for (tile, refusals) in [(1, 2u32), (3, MAX_DROP_REFUSALS)] {
+                let (_, off1) = v.insert_live_view(w0 + tile * TILE, c0 + tile * TILE);
+                v.s.source_decommitted_in(c0 + tile * TILE, TILE);
+                assert_eq!(v.s.flush_views(), 1);
+                assert!(v.s.wait_for(v.s.value));
+                let before = v.s.page_views.as_ref().unwrap().counts.refused_drops;
+                for n in 1..=refusals {
+                    ctrl.set_force_refuse_next_drops(1);
+                    assert_eq!(v.s.views_pass(), 0);
+                    let pv = v.s.page_views.as_mut().unwrap();
+                    assert_eq!(pv.counts.refused_drops, before + n as u64);
+                    assert_eq!(pv.has_marked_batch(), n < MAX_DROP_REFUSALS);
+                    if n == MAX_DROP_REFUSALS {
+                        break;
+                    }
+                    assert_eq!(pv.gone.len(), 1);
+                    pv.gone[0].retry_at = Some(Instant::now() + Duration::from_secs(60));
+                    let calls = ctrl.drop_calls();
+                    assert_eq!(v.s.views_pass(), 0);
+                    assert_eq!(ctrl.drop_calls(), calls, "not asked during the pause");
+                    v.s.page_views.as_mut().unwrap().gone[0].retry_at = None;
+                }
+                let given_up = refusals == MAX_DROP_REFUSALS;
+                assert_eq!(v.s.views_pass(), if given_up { 0 } else { 1 });
+                let pv = v.s.page_views.as_ref().unwrap();
+                assert_eq!((pv.counts.leaked_drops, pv.gone.len()), (given_up as u64, 0));
+                assert_eq!(ctrl.count_of(off1), given_up as usize);
+            }
 
             // (c) Persistent whole-call `Err`: after 8 consecutive failures, batch is marked
             //     failed, `stopped` is set, and no further DROP calls happen.

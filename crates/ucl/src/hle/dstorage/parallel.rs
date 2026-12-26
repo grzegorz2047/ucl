@@ -5,7 +5,7 @@
 
 use super::{
     bcpack_unpack_into, cpu_range, deliver_physical_pages, execute_with_scratch, in_sparse_memory,
-    note_request, read_exact_at, read_memory_source, writable, Entry, FileInner, QueueInner,
+    note_request, read_exact_at, read_memory_source, with_pages_here, write_pages_here, writable, Entry, FileInner, QueueInner,
     Request, E_ABORT, E_ACCESS_VIOLATION, E_FILE_HANDLE, E_ZLIB_DATA,
 };
 use crate::util::{HRESULT, S_OK};
@@ -912,7 +912,7 @@ impl<'a> Pipeline<'a> {
             let n = req.destination_size as usize;
             if !req.dest_physical_pages() {
                 let at = cpu_range(req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
-                if !in_sparse_memory(at, n) && !writable(at, n) {
+                if !with_pages_here(at, n, "asked", || in_sparse_memory(at, n) || writable(at, n)) {
                     return Err(E_ACCESS_VIOLATION);
                 }
             }
@@ -1003,8 +1003,9 @@ impl<'a> Pipeline<'a> {
                 let at = cpu_range(task.req.destination as usize, n).ok_or(E_ACCESS_VIOLATION)?;
                 // The title can unmap the destination while a decoder runs. The late
                 // check resolves lazy pages, and the kernel copy handles a subsequent unmap.
-                if (in_sparse_memory(at, n) || writable(at, n)) && (n == 0 || write_destination(at, &payload.bytes[..n])) {
+                if write_pages_here(at, n, || (in_sparse_memory(at, n) || writable(at, n)) && (n == 0 || write_destination(at, &payload.bytes[..n]))) {
                     crate::hle::d3d12x::title_textures::note_known_write(at, n);
+                    super::verify::copied(at, &payload.bytes[..n]);
                     Ok(())
                 } else {
                     Err(E_ACCESS_VIOLATION)

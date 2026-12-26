@@ -7,7 +7,7 @@ pub(in crate::hle::d3d12x) struct SharedViewEpoch(pub(super) u64);
 
 pub(super) enum EpochRetirement<R> {
     Reserved,
-    Receipt(R),
+    Receipt(R, std::time::Instant),
     Poisoned,
 }
 
@@ -21,11 +21,20 @@ pub(super) struct SharedViewEpochs<R> {
     /// Active count of waiters blocked on `SHARED_VIEW_EPOCHS_CV` for a `Reserved` epoch to
     /// attach, cancel, or poison.
     pub(super) reserved_waiters: usize,
+    /// Smoothed completion latency (ms) of recently retired shared-view epoch receipts (`rev#4223`).
+    pub(super) latency_ema_ms: Option<u64>,
 }
 
 impl<R> SharedViewEpochs<R> {
     pub(super) const fn new() -> Self {
-        Self { next: 0, poisoned: false, pending: Vec::new(), draining: 0, reserved_waiters: 0 }
+        Self {
+            next: 0,
+            poisoned: false,
+            pending: Vec::new(),
+            draining: 0,
+            reserved_waiters: 0,
+            latency_ema_ms: None,
+        }
     }
 
     pub(super) fn reserve(&mut self) -> SharedViewEpoch {
@@ -45,8 +54,9 @@ impl<R> SharedViewEpochs<R> {
     }
 
     pub(super) fn attach(&mut self, epoch: SharedViewEpoch, receipt: R) {
+        let now = std::time::Instant::now();
         match self.pending.iter_mut().find(|entry| entry.0 == epoch) {
-            Some((_, state @ EpochRetirement::Reserved)) => *state = EpochRetirement::Receipt(receipt),
+            Some((_, state @ EpochRetirement::Reserved)) => *state = EpochRetirement::Receipt(receipt, now),
             _ => self.poisoned = true,
         }
     }
@@ -61,16 +71,38 @@ impl<R> SharedViewEpochs<R> {
     /// Extract completed epoch receipts into a flat retirement vector so callers drop COM fence
     /// handles strictly outside `SHARED_VIEW_EPOCHS`.
     pub(super) fn sweep_extracting(&mut self, complete: impl Fn(&R) -> bool) -> Vec<R> {
+        let now = std::time::Instant::now();
         let mut retired = Vec::new();
         let mut kept = Vec::with_capacity(self.pending.len());
         for (epoch, state) in self.pending.drain(..) {
             match state {
-                EpochRetirement::Receipt(receipt) if complete(&receipt) => retired.push(receipt),
+                EpochRetirement::Receipt(receipt, attached_at) if complete(&receipt) => {
+                    let dt_ms = now.saturating_duration_since(attached_at).as_millis() as u64;
+                    let sample = dt_ms.min(5000);
+                    self.latency_ema_ms = Some(match self.latency_ema_ms {
+                        None => sample,
+                        Some(old) => (old.saturating_mul(3) + sample) / 4,
+                    });
+                    retired.push(receipt);
+                }
                 other => kept.push((epoch, other)),
             }
         }
         self.pending = kept;
         retired
+    }
+
+    pub(super) fn oldest_inflight_receipt_age_ms(&self, now: std::time::Instant) -> u64 {
+        self.pending
+            .iter()
+            .filter_map(|(_, state)| match state {
+                EpochRetirement::Receipt(_, attached_at) => {
+                    Some(now.saturating_duration_since(*attached_at).as_millis() as u64)
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     #[cfg(test)]
@@ -199,7 +231,7 @@ pub(super) fn with_quiescent_epochs_wait_with<R: Clone, T>(
             let mut saw_poisoned = false;
             for (_, state) in &g.pending {
                 match state {
-                    EpochRetirement::Receipt(r) => receipts.push(r.clone()),
+                    EpochRetirement::Receipt(r, _) => receipts.push(r.clone()),
                     EpochRetirement::Reserved => has_reserved = true,
                     EpochRetirement::Poisoned => {
                         saw_poisoned = true;
@@ -337,7 +369,11 @@ pub(in crate::hle::d3d12x) fn reserve_shared_view_epoch() -> SharedViewEpoch {
         &SHARED_VIEW_EPOCHS,
         &SHARED_VIEW_EPOCHS_CV,
         super::super::alloc_pool::SubmissionReceipt::is_complete,
-        || super::super::deferred_queue::has_held_queues() || super::super::list_x::has_armed_gpu_waits(),
+        || {
+            super::super::deferred_queue::has_held_queues()
+                || (!allow_drain_gate_with_armed_waits()
+                    && super::super::list_x::has_armed_gpu_waits())
+        },
     )
 }
 
@@ -400,6 +436,13 @@ impl SrvSlot {
     }
 }
 
+/// Monotonic milliseconds since the first call (used for SRV creation age and census scheduling).
+pub(super) fn tracked_srv_process_elapsed_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = START.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
+
 /// Numeric COM identities are never dereferenced here. Resource and heap lifetime hooks remove
 /// them; a later descriptor-generation design must still prove queue-fence safety before use.
 #[derive(Clone, Copy)]
@@ -415,6 +458,8 @@ pub(super) struct TrackedSrv {
     /// Exact UCL ABI descriptor bytes written for this logical generation. Only shared-heap slots
     /// are tracked: their global word-0 index makes an unhooked raw overwrite observable.
     pub(super) words: [u32; 8],
+    pub(super) created_ms: u64,
+    pub(super) points_at_placeholder: bool,
 }
 
 /// Lightweight metadata for a sampled texture SRV created in a non-shared CPU staging console
@@ -431,6 +476,8 @@ pub(super) struct StagingSrv {
     /// slot that may have been clamped/rewritten), so promoting it into a shader-visible slot must
     /// re-create the PC SRV at `dst` with current clamp state even if `refused_min_mip` is now `0`.
     pub(super) may_be_clamped: bool,
+    pub(super) created_ms: u64,
+    pub(super) points_at_placeholder: bool,
 }
 
 /// Compact slot set for `TrackedSrvs::by_resource`: avoids a `HashSet` heap allocation for the
@@ -695,7 +742,7 @@ impl TrackedSrvs {
         for ((_, pc_srv, shared_srv, index, dst, src_shared, dst_shared, source_words, destination_words), source) in
             copies.iter().zip(sources)
         {
-            let matched: Option<(usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>, bool)> = match source {
+            let matched: Option<(usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>, bool, u64, bool)> = match source {
                 Some(CopySource::Shared(entry)) => {
                     if entry.words != *source_words {
                         // Source slot was tracked for `entry.resource`, but its console words no
@@ -708,15 +755,15 @@ impl TrackedSrvs {
                         if *src_shared && !*dst_shared {
                             pins.push((entry.resource, super::super::real::ViewAtPinFlags::COPY_NON_SHARED));
                         }
-                        Some((entry.resource, entry.desc, true))
+                        Some((entry.resource, entry.desc, true, entry.created_ms, entry.points_at_placeholder))
                     }
                 }
                 Some(CopySource::Staging(entry)) => (entry.words == *source_words)
-                    .then_some((entry.resource, entry.desc, entry.may_be_clamped)),
+                    .then_some((entry.resource, entry.desc, entry.may_be_clamped, entry.created_ms, entry.points_at_placeholder)),
                 None => None,
             };
             let entry = (*dst_shared).then(|| {
-                matched.map(|(resource, desc, _)| TrackedSrv {
+                matched.map(|(resource, desc, _, created_ms, points_at_placeholder)| TrackedSrv {
                     generation: 0,
                     device,
                     resource,
@@ -725,6 +772,8 @@ impl TrackedSrvs {
                     index: *index,
                     desc,
                     words: *destination_words,
+                    created_ms,
+                    points_at_placeholder,
                 })
             }).flatten();
             let (removed, inserted) = self.write_with_delta(*dst, entry);
@@ -737,11 +786,13 @@ impl TrackedSrvs {
                 }
             }
             if !*dst_shared {
-                let staging_entry = matched.map(|(resource, desc, may_be_clamped)| StagingSrv {
+                let staging_entry = matched.map(|(resource, desc, may_be_clamped, created_ms, points_at_placeholder)| StagingSrv {
                     resource,
                     desc,
                     words: *destination_words,
                     may_be_clamped,
+                    created_ms,
+                    points_at_placeholder,
                 });
                 self.write_staging(*dst, staging_entry);
             }
@@ -923,6 +974,7 @@ pub(super) fn tracks_srvs_of(resource: usize) -> bool {
     (budget_evict_enabled() && is_placed_texture(resource))
         || is_unmaterialized_deferred(resource)
         || should_track_lazy_srv_for_refused_clamp(resource)
+        || dead_textures::tracks_srvs_of(resource)
         || super::super::real::view_at_tracks_srvs(resource)
 }
 
@@ -930,6 +982,38 @@ pub(super) fn tracks_srvs_of(resource: usize) -> bool {
 /// When `known_view_at` is true, avoids an extra `MADE` lookup in `tracks_srvs_of`.
 /// When `release_lease` is true, atomically decrements `in_flight` under the same `MADE` lock
 /// acquisition as the descriptor delta and returns `true` iff the lease was released.
+/// Clear `points_at_placeholder` for `(slot, generation)` pairs rewritten to their real resource.
+pub(super) fn clear_points_at_placeholder(slots: &HashSet<(SrvSlot, u64)>) {
+    if slots.is_empty() || !srv_tracking_enabled() {
+        return;
+    }
+    let mut guard = TRACKED_SRVS.lock().unwrap();
+    if let Some(tracked) = guard.as_mut() {
+        for &(slot, generation) in slots {
+            if let Some(entry) = tracked.by_slot.get_mut(&slot) {
+                if entry.generation == generation {
+                    entry.points_at_placeholder = false;
+                }
+            }
+        }
+    }
+}
+
+/// Clear `points_at_placeholder` for a single descriptor slot rebound directly onto its real
+/// materialized resource (e.g. `CopyDescriptors` via `materialized_shared_deferred_copies`).
+pub(in crate::hle::d3d12x) fn clear_points_at_placeholder_for_slot(slot: &super::super::console_heap::Slot) {
+    if !srv_tracking_enabled() || slot.shared_srv == 0 {
+        return;
+    }
+    let key = SrvSlot::of(slot);
+    let mut guard = TRACKED_SRVS.lock().unwrap();
+    if let Some(tracked) = guard.as_mut() {
+        if let Some(entry) = tracked.by_slot.get_mut(&key) {
+            entry.points_at_placeholder = false;
+        }
+    }
+}
+
 pub(in crate::hle::d3d12x) fn track_srv_with_lease(
     device: usize,
     resource: usize,
@@ -939,6 +1023,20 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
     known_view_at: bool,
     release_lease: bool,
 ) -> bool {
+    track_srv_with_lease_and_placeholder(device, resource, slot, desc, words, known_view_at, release_lease, false)
+}
+
+pub(in crate::hle::d3d12x) fn track_srv_with_lease_and_placeholder(
+    device: usize,
+    resource: usize,
+    slot: &super::super::console_heap::Slot,
+    desc: Option<D3D12_SHADER_RESOURCE_VIEW_DESC>,
+    words: [u32; 8],
+    known_view_at: bool,
+    release_lease: bool,
+    points_at_placeholder: bool,
+) -> bool {
+    let created_ms = tracked_srv_process_elapsed_ms();
     let texture_view = desc.is_none_or(|v| {
         v.ViewDimension != D3D12_SRV_DIMENSION_BUFFER && v.ViewDimension != D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE
     });
@@ -965,6 +1063,8 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
                 desc,
                 words,
                 may_be_clamped,
+                created_ms,
+                points_at_placeholder,
             }
         });
         let mut guard = TRACKED_SRVS.lock().unwrap();
@@ -982,6 +1082,8 @@ pub(in crate::hle::d3d12x) fn track_srv_with_lease(
         index: slot.index,
         desc,
         words,
+        created_ms,
+        points_at_placeholder,
     });
     if resource != 0 && texture_view && entry.is_none() {
         mark_untracked_srv(resource);
@@ -1041,6 +1143,31 @@ pub(in crate::hle::d3d12x) fn is_srv_tracked_for_test(slot: &super::super::conso
         .unwrap()
         .as_ref()
         .is_some_and(|tracked| tracked.by_slot.contains_key(&SrvSlot::of(slot)))
+}
+
+/// Non-blocking snapshot of `(shared_tracked, staging_tracked)` SRV counts for `resource`.
+/// Returns `None` if `TRACKED_SRVS` is currently contended so callers outside `vram` never block
+/// or risk lock-order inversion.
+pub(in crate::hle::d3d12x) fn try_tracked_srv_counts(resource: usize) -> Option<(usize, usize)> {
+    if resource == 0 || !srv_tracking_enabled() {
+        return Some((0, 0));
+    }
+    let g = TRACKED_SRVS.try_lock().ok()?;
+    Some(g.as_ref().map_or((0, 0), |t| {
+        (
+            t.slot_count_for_resource(resource),
+            t.staging_by_resource.get(&resource).map_or(0, SlotSet::len),
+        )
+    }))
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn tracked_srv_count_for_test(resource: usize) -> usize {
+    TRACKED_SRVS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map_or(0, |tracked| tracked.slot_count_for_resource(resource))
 }
 
 pub(in crate::hle::d3d12x) fn copy_tracked_srvs(
@@ -1194,6 +1321,7 @@ pub(in crate::hle::d3d12x) fn materialized_shared_deferred_copies(
 pub(in crate::hle::d3d12x) unsafe fn rebind_deferred_copies(dev: &ID3D12Device, copies: Vec<(u64, usize, Option<D3D12_SHADER_RESOURCE_VIEW_DESC>)>) {
     for (pc_srv, placeholder, mut desc) in copies {
         mark_untracked_srv(placeholder);
+        dead_textures::pin(placeholder);
         if let Some(real) = materialize_deferred(placeholder, false, MaterializeWhy::DescriptorCopy) {
             mark_untracked_srv(real.as_raw() as usize);
             if let Some(clamped) = clamp_srv_for_trimmed_target(
@@ -1524,6 +1652,30 @@ pub(super) fn with_exact_tracked_srv_mutations_on<T, Resource, Heap>(
         run_exact_tracked_srv_mutations_locked(candidates, lease, observe_words, false, mutate)
     })
     .flatten()
+}
+
+/// Truly read-only snapshot of live tracked SRVs (`rev#4207` d): reads `console_heap::view_slot_words`
+/// outside `TRACKED_SRVS` and filters entries whose ABI words still match, WITHOUT removing slots,
+/// marking resources untracked, or pinning textures.
+pub(super) fn read_only_tracked_srvs() -> Vec<(SrvSlot, TrackedSrv)> {
+    if !srv_tracking_enabled() {
+        return Vec::new();
+    }
+    let snap: Vec<(SrvSlot, TrackedSrv)> = TRACKED_SRVS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|tracked| tracked.by_slot.iter().map(|(&slot, &entry)| (slot, entry)).collect())
+        .unwrap_or_default();
+    if snap.is_empty() {
+        return Vec::new();
+    }
+    let slots: Vec<_> = snap.iter().map(|(slot, _)| (slot.heap_generation, slot.slot)).collect();
+    let words = super::super::console_heap::view_slot_words(&slots);
+    snap.into_iter()
+        .zip(words)
+        .filter_map(|((slot, entry), observed)| (observed == Some(entry.words)).then_some((slot, entry)))
+        .collect()
 }
 
 /// An exact, on-demand snapshot for a future residency consumer. It is deliberately not on the

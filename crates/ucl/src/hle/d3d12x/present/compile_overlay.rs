@@ -83,6 +83,8 @@ pub(super) struct CompileCounters {
     pub compile_phase_bulk: bool,
     pub presents: u64,
     pub longest_driver_ms: u64,
+    pub driver_cache_hits: u64,
+    pub split_ui: bool,
 }
 
 impl CompileCounters {
@@ -124,6 +126,8 @@ pub(super) fn sample_counters() -> CompileCounters {
         compile_phase_bulk: super::super::pso_async::compile_phase() == super::super::pso_async::COMPILE_PHASE_BULK_COMPILE,
         presents: super::presents(),
         longest_driver_ms: super::super::real::longest_active_driver_compile_ms(),
+        driver_cache_hits: super::super::real::driver_cache_stats().0,
+        split_ui: super::super::pso_async::shader_prep_trace_enabled(),
         ..work
     }
 }
@@ -245,8 +249,11 @@ pub(super) struct OverlayState {
     in_burst: bool,
     base_driver_done: usize,
     base_async_done: usize,
+    base_cache_hits: u64,
     idle_driver_done: usize,
     idle_async_done: usize,
+    idle_cache_hits: u64,
+    initialized_baselines: bool,
     burst_total: usize,
     last_active: Option<Instant>,
     present_window: VecDeque<(Instant, u64)>,
@@ -260,8 +267,11 @@ impl OverlayState {
             in_burst: false,
             base_driver_done: 0,
             base_async_done: 0,
+            base_cache_hits: 0,
             idle_driver_done: 0,
             idle_async_done: 0,
+            idle_cache_hits: 0,
+            initialized_baselines: false,
             burst_total: 0,
             last_active: None,
             present_window: VecDeque::with_capacity(24),
@@ -315,12 +325,23 @@ impl OverlayState {
         let active = counters.active();
 
         let async_done = counters.async_built.saturating_add(counters.async_failed);
+        if !self.initialized_baselines {
+            // In-process launch preparation can advance `driver_done` before any runtime burst;
+            // seed idle baselines on the first sample when split UI is opted in.
+            if counters.split_ui && counters.driver_done > 0 {
+                self.idle_driver_done = counters.driver_done;
+                self.idle_async_done = async_done;
+                self.idle_cache_hits = counters.driver_cache_hits;
+            }
+            self.initialized_baselines = true;
+        }
 
         if active {
             if !self.in_burst {
                 self.in_burst = true;
                 self.base_driver_done = self.idle_driver_done;
                 self.base_async_done = self.idle_async_done;
+                self.base_cache_hits = self.idle_cache_hits;
                 self.burst_total = 0;
             }
             self.last_active = Some(now);
@@ -349,8 +370,10 @@ impl OverlayState {
             self.burst_total = 0;
             self.base_driver_done = counters.driver_done;
             self.base_async_done = async_done;
+            self.base_cache_hits = counters.driver_cache_hits;
             self.idle_driver_done = counters.driver_done;
             self.idle_async_done = async_done;
+            self.idle_cache_hits = counters.driver_cache_hits;
             self.last_active = None;
             return OverlaySnapshot { stalled, ..OverlaySnapshot::default() };
         }
@@ -382,7 +405,25 @@ impl OverlayState {
         } else {
             String::new()
         };
-        let (line1, line2, pill_h) = if bulk {
+        let (line1, line2, pill_h) = if counters.split_ui {
+            let cold_in_burst = counters.driver_done.saturating_sub(self.base_driver_done);
+            let hit_delta = (counters.driver_cache_hits.saturating_sub(self.base_cache_hits) as usize).min(done);
+            let cached_in_burst = done.saturating_sub(cold_in_burst).max(hit_delta).min(done);
+            let compiled_in_burst = done.saturating_sub(cached_in_burst);
+            let waiting_now = counters.queued.saturating_sub(driver_active).max(counters.driver_waiting);
+            if bulk {
+                let l1 = format!("Preparing shaders: {done}/{total} ({pct}%)");
+                let l2 = format!(
+                    "Compiled:{compiled_in_burst} Cached:{cached_in_burst} Wait:{waiting_now} Run:{driver_active}{driver_elapsed}"
+                );
+                (l1, Some(l2), PILL_H_FULL)
+            } else {
+                let l1 = format!(
+                    "Shaders {done}/{total} (C:{compiled_in_burst} H:{cached_in_burst} W:{waiting_now})"
+                );
+                (l1, None, PILL_H_COMPACT)
+            }
+        } else if bulk {
             let l1 = format!("Preparing shaders: {done} / {total} ({pct}%)");
             let l2 = if counters.dxc_running > 0 {
                 format!(
@@ -1776,5 +1817,63 @@ mod tests {
 
             let _ = CloseHandle(event);
         }
+    }
+
+    #[test]
+    fn split_ui_fits_within_overlay_width_and_default_unchanged() {
+        let now = Instant::now();
+        // Default OFF keeps exact legacy text.
+        let mut st_off = OverlayState::new();
+        let snap_off = st_off.update(
+            now,
+            CompileCounters {
+                driver_building: 1,
+                queued: 5,
+                compile_phase_bulk: true,
+                split_ui: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap_off.line1, "Preparing shaders: 0 / 5 (0%)");
+        assert_eq!(snap_off.line2.as_deref(), Some("Driver: 1 running, 5 queued"));
+
+        // Opt-in split UI ignores pre-existing in-process prep `driver_done` on first sample
+        // and keeps both bulk and compact lines within OVERLAY_W (<= 72 ASCII chars).
+        let mut st_on = OverlayState::new();
+        let snap_bulk = st_on.update(
+            now,
+            CompileCounters {
+                driver_done: 1889,
+                driver_cache_hits: 50,
+                async_built: 10,
+                driver_building: 1,
+                queued: 4,
+                compile_phase_bulk: true,
+                split_ui: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(snap_bulk.done, 0, "pre-existing prep driver_done must not skew burst #1");
+        assert!(snap_bulk.line1.len() <= 72, "{}", snap_bulk.line1);
+        let l2 = snap_bulk.line2.as_deref().unwrap();
+        assert!(l2.len() <= 72 && l2.contains("Compiled:0 Cached:0 Wait:3 Run:1"), "{l2}");
+
+        let snap_compact = st_on.update(
+            now + Duration::from_millis(200),
+            CompileCounters {
+                driver_done: 1891,
+                driver_cache_hits: 55,
+                async_built: 17,
+                driver_building: 1,
+                queued: 2,
+                presents: 10,
+                compile_phase_bulk: false,
+                split_ui: true,
+                ..Default::default()
+            },
+        );
+        assert!(snap_compact.line1.len() <= 72, "{}", snap_compact.line1);
+        assert!(snap_compact.line1.contains("C:2 H:5 W:1"), "{}", snap_compact.line1);
+        assert!(snap_compact.pill_w <= OVERLAY_W);
     }
 }

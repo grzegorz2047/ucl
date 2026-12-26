@@ -219,7 +219,9 @@ pub(super) fn rollback_queue_wait(waited: &mut FxHashMap<usize, u64>, queue: usi
 /// video memory yet, and the write would go nowhere.
 static WRITE_ASKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 static WRITE_ASKING: AtomicBool = AtomicBool::new(false);
-static MIRROR_WRITE_ASKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+/// An address, bytes, and whether a shader writes there: no list's recorded writes have those.
+pub(super) type WriteAsk = (usize, usize, bool);
+static MIRROR_WRITE_ASKS: Mutex<Vec<WriteAsk>> = Mutex::new(Vec::new());
 static MIRROR_WRITE_ASKING: AtomicBool = AtomicBool::new(false);
 
 fn restore_mirror_write_asks(is_global: bool, staged: &mut StagedMirrorGpuWrite) {
@@ -239,11 +241,20 @@ fn restore_mirror_write_asks(is_global: bool, staged: &mut StagedMirrorGpuWrite)
 /// - For non-view sparse windows under `lazy_commits`, queues into `WRITE_ASKS` so tiles get video
 ///   memory at the next submit (`State::give_memory`). Never waits for `STATE`.
 pub(in crate::hle::d3d12x) fn will_write(va: usize, len: usize) {
+    ask_to_write(va, len, false);
+}
+
+/// `will_write` for what a shader of the list writes through a root UAV.
+pub(in crate::hle::d3d12x) fn shader_will_write(va: usize, len: usize) {
+    ask_to_write(va, len, true);
+}
+
+fn ask_to_write(va: usize, len: usize, shader: bool) {
     if len == 0 {
         return;
     }
     if crate::gpu::uma::get().is_some_and(|u| u.is_view(va)) {
-        MIRROR_WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len));
+        MIRROR_WRITE_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((va, len, shader));
         MIRROR_WRITE_ASKING.store(true, Ordering::Release);
         return;
     }
@@ -419,7 +430,19 @@ impl State {
         // old link lands nowhere), tiles asked to show CPU views, and the CPU writes that change
         // them: before the flushes below, so their mappings reach the title's work (a tile taken
         // back from `parked` needs none)
+        if let Some(pv) = s.page_views.as_mut() {
+            pv.new_submit();
+        }
         s.remap_mirrors();
+        // (nothing of the submit is made yet: it can begin again)
+        let due = std::mem::take(&mut s.imm_due);
+        #[cfg(test)]
+        if !due.is_empty() && owed_uses::recheck_refused() {
+            return (SubmitStep::Memory, excess);
+        }
+        if !due.is_empty() && !s.give_imm_tiles(&due) {
+            return (SubmitStep::Memory, excess);
+        }
         let mut view_wait_budget = view_show_wait_limit();
         if s.page_views.is_some() {
             let _ = s.note_queue(queue);
@@ -433,6 +456,7 @@ impl State {
             // refusal/late and no fill-budget cap.
             s.show_again_with_uma(&mut view_wait_budget, uma);
         }
+        s.fill_imm_reserve();
         s.map_mirrors_with_uma(&mut view_wait_budget, uma);
         let submits_before = s.diag.submits;
         s.diag.submits += 1;
@@ -1141,6 +1165,10 @@ impl State {
                 SubmitStep::Restart => {
                     self.rollback_staged_mirror_gpu_writes(&mut staged);
                 }
+                SubmitStep::Memory => {
+                    self.rollback_staged_mirror_gpu_writes(&mut staged);
+                    return (PreparationOutcome::NoMemory, excess);
+                }
                 SubmitStep::Wait(ticket) => {
                     self.rollback_staged_mirror_gpu_writes(&mut staged);
                     if crate::gpu::fence::wait(&ticket.fence, ticket.target, &ticket.dev, None, 5000).is_err() {
@@ -1494,12 +1522,31 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue, 
     before_execute_with_writes(queue, dirty, page, look, &[]).0
 }
 
+/// `before_execute` once more within a submit, for the lists that are `left` of it. What they write
+/// is marked again (`left`, and what shaders were said to write): a tile they write into may show
+/// another page since the first time, and marks and pins are that page's. The submit's
+/// `TrackedWriteGuard` stays the one it has.
+pub(in crate::hle::d3d12x) unsafe fn before_execute_again(queue: &ID3D12CommandQueue, left: &[(usize, usize)]) -> PreparationOutcome {
+    before_execute_for(queue, &[], 0x1000, None, &[], Some(left)).0
+}
+
 pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
+    queue: &ID3D12CommandQueue,
+    dirty: &[usize],
+    page: usize,
+    look: Option<&mut LookSample>,
+    tracked_writes: &[(usize, usize)],
+) -> (PreparationOutcome, Option<TrackedWriteGuard>) {
+    before_execute_for(queue, dirty, page, look, tracked_writes, None)
+}
+
+unsafe fn before_execute_for(
     queue: &ID3D12CommandQueue,
     dirty: &[usize],
     page: usize,
     mut look: Option<&mut LookSample>,
     tracked_writes: &[(usize, usize)],
+    left: Option<&[(usize, usize)]>,
 ) -> (PreparationOutcome, Option<TrackedWriteGuard>) {
     if OWED_BUFFERS_COUNT.load(Ordering::Acquire) != 0 {
         retry_owed_buffers(false);
@@ -1532,6 +1579,7 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_with_writes(
             &mut uploads,
             &mut timing,
             tracked_writes,
+            left,
             false,
         );
         let times = timing.finish();
@@ -1559,6 +1607,9 @@ pub(super) enum SubmitStep {
     Wait(WaitTicket),
     /// the state's generation changed under the parity record: again from the start
     Restart,
+    /// a tile that the GPU writes a single value into has no memory (`State::imm_due`): the caller
+    /// begins again (`PreparationOutcome::NoMemory`)
+    Memory,
 }
 
 #[cfg(test)]
@@ -1618,6 +1669,7 @@ pub(super) unsafe fn before_execute_locked_with_policy(
         uploads,
         timing,
         &[],
+        None,
         allow_pre_handoff_park,
     )
     .0
@@ -1649,6 +1701,7 @@ pub(super) unsafe fn before_execute_locked_with_wake_for_test(
         &mut uploads,
         &mut timing,
         &[],
+        None,
         allow_pre_handoff_park,
     );
     let _ = timing.finish();
@@ -1670,6 +1723,7 @@ unsafe fn before_execute_locked_with_writes(
     uploads: &mut Option<UploadGuard>,
     timing: &mut UploadGateTiming,
     tracked_writes: &[(usize, usize)],
+    left: Option<&[(usize, usize)]>,
     allow_pre_handoff_park: bool,
 ) -> (PreparationOutcome, Option<TrackedWriteGuard>, Option<(ID3D12Device, u64, u64)>) {
     let is_global = std::ptr::eq(state_lock, &STATE);
@@ -1760,9 +1814,11 @@ unsafe fn before_execute_locked_with_writes(
     let uav_write_tiles = if mirror_write_asks.is_empty() {
         Vec::new()
     } else {
-        s.window_tiles_for(&mirror_write_asks)
+        s.window_tiles_for(&mirror_write_asks.iter().map(|a| (a.0, a.1)).collect::<Vec<_>>())
     };
-    let tracked_write_tiles = if tracked_writes.is_empty() {
+    let tracked_write_tiles = if let Some(left) = left {
+        s.window_tiles_for(&[left, &shader_writes_asked()].concat())
+    } else if tracked_writes.is_empty() {
         Vec::new()
     } else {
         s.window_tiles_for(tracked_writes)
@@ -1771,6 +1827,9 @@ unsafe fn before_execute_locked_with_writes(
         mirror_write_asks,
         ..Default::default()
     };
+    if is_global {
+        s.imm_due = due_tiles();
+    }
     let (step, excess) = s.before_execute_on_with_policy_and_writes(
         queue,
         dirty,
@@ -1824,6 +1883,19 @@ unsafe fn before_execute_locked_with_writes(
                 sample.add_time(UPLOAD_WAIT_US, wait_started.elapsed());
             }
             continue 'prepare;
+        }
+        SubmitStep::Memory => {
+            s.rollback_staged_mirror_gpu_writes(&mut staged);
+            let pending_prio = s.take_pending_priority_heaps();
+            drop(held);
+            drop(g);
+            drop(observed);
+            drop(excess);
+            restore_mirror_write_asks(is_global, &mut staged);
+            timing.release(uploads);
+            apply_pending_priorities(pending_prio);
+            note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
+            return (PreparationOutcome::NoMemory, None, None);
         }
         SubmitStep::Done(outcome) => outcome,
     };
@@ -1914,6 +1986,9 @@ unsafe fn before_execute_locked_with_writes(
         super::super::queue_submit::with(q, || {
             record_ran_link_epoch(q, generation, link_epoch);
         });
+    }
+    if is_global {
+        keep_shader_writes(&staged.mirror_write_asks);
     }
     note_transfer_metrics_tracker(look.as_deref_mut(), metric_runs.as_ref());
     return (PreparationOutcome::Ready, tracked_guard, wake_reclaim_dev);
@@ -2145,7 +2220,15 @@ impl State {
             }
         }
         let mut alloc_failed = false;
+        // (tiles whose part of the window is not mapped: no lack of pool tiles, others get theirs)
         let mut still_missing: Vec<usize> = Vec::new();
+        need_alloc.retain(|&t| {
+            let open = self.tile_open(t);
+            if !open {
+                still_missing.push(t);
+            }
+            open
+        });
         if !need_alloc.is_empty() {
             need_alloc.sort_unstable();
             need_alloc.dedup();
@@ -2176,6 +2259,7 @@ impl State {
                     still_missing.push(t);
                 }
             }
+            still_missing.sort_unstable();
         }
         let count = newly_mapped.len();
         if count > 0 {
@@ -2314,7 +2398,15 @@ pub(in crate::hle::d3d12x) fn retry_owed_buffers(force: bool) -> usize {
     if !force {
         let rec_ep = super::super::vram::local_budget_sparse_reclaim_open_epoch();
         if rec_ep == OWED_LAST_RECLAIM_EPOCH.load(Ordering::Acquire) {
-            return 0;
+            // (a part of a window that could not be mapped is nobody's budget: asked for again as
+            // soon as it may be, and pool tiles once in a while unless those are short)
+            static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+            let now = std::time::Instant::now();
+            let due = super::super::view_parts::global().is_some_and(|p| p.take_due(now) || super::super::view_parts::retry_due(&LAST, now));
+            if !due {
+                return 0;
+            }
+            return unsafe { retry_owed_buffers_in(&STATE, &FORGOTTEN, &OWED_BUFFERS, Some(&OWED_BUFFERS_COUNT), false) };
         }
     }
     unsafe {
@@ -2493,7 +2585,8 @@ pub(super) unsafe fn place_buffer_in_with_owed(
     // view a tile of a GPU view shows)
     let epoch_before = super::super::vram::local_budget_sparse_reclaim_open_epoch();
     let tiles = s.buffer_tiles(start, delta + bytes);
-    let missing_tiles: Vec<usize> = if super::super::vram::local_budget_enabled() {
+    // (a part of the window that is not mapped yet, `view_parts`, is mapped later too)
+    let missing_tiles: Vec<usize> = if super::super::vram::local_budget_enabled() || s.parts.is_some() {
         let mapped_set: FxHashSet<usize> = tiles.iter().map(|&(t, _)| t).collect();
         (start..start + delta + bytes)
             .step_by(TILE)

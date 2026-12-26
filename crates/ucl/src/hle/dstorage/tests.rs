@@ -12,6 +12,19 @@ fn request(options: u64, dst: u64, dst_size: u32, src: u64, offset: u64, src_siz
     b
 }
 
+#[test]
+fn idle_lines_come_after_ten_seconds_then_every_minute() {
+    let mut i = idle_state::Idle::default();
+    assert_eq!(i.due(0, 50_000), None, "nothing was ever read");
+    assert_eq!(i.due(7, 52_000), None);
+    assert_eq!(i.due(7, 61_999), None);
+    assert_eq!(i.due(7, 62_000), Some(10_000));
+    assert_eq!(i.due(7, 121_999), None);
+    assert_eq!(i.due(7, 122_000), Some(70_000));
+    assert_eq!(i.due(8, 124_000), None, "a request starts it again");
+    assert_eq!(i.due(8, 134_000), Some(10_000));
+}
+
 /// A queue the newer factory makes with `AutoSubmitDisabled` runs its requests at `Submit`
 /// only, not when it is half full; one made without the option still submits by itself.
 #[test]
@@ -150,6 +163,36 @@ fn requests_are_checked_like_the_console() {
     assert_eq!(Request::parse(&request(7 << BCPACK_SHIFT, 0x1000, 24, 0x2000, 0, 20)).check(false), Err(E_DESTINATION_SIZE), "BCPack BC7 part block");
     assert_eq!(Request::parse(&request(4 << BCPACK_SHIFT, 0x1000, 12, 0x2000, 0, 20)).check(false), Err(E_DESTINATION_SIZE), "BCPack BC4 part block");
     assert_eq!(Request::parse(&request(0, 0, 64, 0x2000, 0, 64)).check(false), Err(E_ACCESS_VIOLATION));
+}
+
+/// A page taken away to another of its addresses between the two steps comes back for the write;
+/// memory that is gone is refused after one more try, and nobody tries for ever.
+#[test]
+fn a_page_taken_away_meanwhile_comes_back() {
+    let run = |back: &[bool], used: &[bool]| {
+        let (mut b, mut u) = (back.iter().copied(), used.iter().copied());
+        let r = retry_with(|| b.next().unwrap_or(false), || u.next().unwrap_or(false));
+        (r, b.len(), u.len())
+    };
+    assert_eq!(run(&[false], &[true]), ((true, 1), 0, 0), "there at once");
+    assert_eq!(run(&[false, true], &[false, true]), ((true, 2), 0, 0), "taken away, brought back");
+    assert_eq!(run(&[true, true, true], &[false, false, true]), ((true, 3), 0, 0));
+    assert_eq!(run(&[false, false], &[false, true]), ((true, 2), 0, 0), "another thread brought it back");
+    assert_eq!(run(&[false, false, true], &[false, false, true]), ((false, 2), 1, 1), "gone");
+    assert_eq!(run(&[true; 20], &[false; 20]), ((false, 8), 12, 12), "bounded");
+}
+
+/// A write behind the copy of a page that moves is done again, and nobody tries for ever.
+#[test]
+fn a_write_during_a_move_is_done_again() {
+    let run = |moves: &[u64], wrote: &[bool]| {
+        let (m, mut w) = (std::cell::RefCell::new(moves.iter().copied()), wrote.iter().copied());
+        until_still(|| m.borrow_mut().next().unwrap_or(9), || w.next().unwrap_or(true))
+    };
+    assert_eq!(run(&[4, 4], &[true]), (true, 1), "nothing moved");
+    assert_eq!(run(&[4, 5, 5], &[true, true]), (true, 2), "moved once");
+    assert_eq!(run(&[4, 5], &[true, false]), (false, 2), "and is gone");
+    assert_eq!(run(&[0, 1, 2, 3, 4, 5, 6, 7, 8], &[true; 9]), (true, 8), "bounded");
 }
 
 /// A destination (or memory source) in a GPU view of the title's memory is reached at the CPU

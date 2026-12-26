@@ -1766,3 +1766,812 @@ fn flush_bounded_never_waits_for_stands_past_hard_deadline() {
     assert!(second.released().is_some());
     assert!(late.held.lock().unwrap().is_empty());
 }
+
+/// Claude #4165 (a): BOTH `Dead::OwnedResource(raw)` and `Dead::Resource { res, backing: Some(raw), .. }`
+/// MUST call `small_tex::gone(raw)` strictly BEFORE dropping the COM object, so a concurrent thread
+/// reusing the freed address immediately during native `Release` never has its new slot freed.
+#[test]
+fn small_tex_gone_runs_before_release_under_concurrent_address_reuse() {
+    const CHILD: &str = "UCL_TEST_SMALL_TEX_GONE_ORDER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::small_tex_gone_runs_before_release_under_concurrent_address_reuse",
+            CHILD,
+            "small_tex gone order before COM release",
+        );
+        return;
+    }
+
+    use std::sync::atomic::AtomicU32;
+    use std::sync::mpsc;
+
+    std::env::set_var("UCL_SMALL_TEXTURES", "1");
+    std::env::set_var("UCL_LATE_RELEASE", "1");
+
+    #[repr(C)]
+    struct MockHeap {
+        vt: *const usize,
+    }
+    unsafe extern "system" fn heap_release(this: *mut c_void) -> u32 {
+        drop(Box::from_raw(this.cast::<MockHeap>()));
+        0
+    }
+    fn make_mock_heap() -> ID3D12Heap {
+        static VT: std::sync::OnceLock<[usize; 3]> = std::sync::OnceLock::new();
+        let vt = VT.get_or_init(|| [0, 0, heap_release as usize]).as_ptr();
+        let p = Box::into_raw(Box::new(MockHeap { vt }));
+        unsafe { ID3D12Heap::from_raw(p.cast()) }
+    }
+
+    struct HookState {
+        raw: usize,
+        saw_gone_before_release: bool,
+        reused_tx: Option<mpsc::Sender<()>>,
+        resume_rx: Option<mpsc::Receiver<()>>,
+    }
+    static HOOK: Mutex<Option<HookState>> = Mutex::new(None);
+
+    #[repr(C)]
+    struct FakeRes {
+        vt: *const usize,
+        refs: AtomicU32,
+    }
+    unsafe extern "system" fn fake_add_ref(this: *mut c_void) -> u32 {
+        (*(this as *const FakeRes)).refs.fetch_add(1, Ordering::SeqCst) + 1
+    }
+    unsafe extern "system" fn fake_res_release(this: *mut c_void) -> u32 {
+        let f = &*(this as *const FakeRes);
+        let r = f.refs.fetch_sub(1, Ordering::SeqCst) - 1;
+        let (tx, rx) = {
+            let mut g = HOOK.lock().unwrap();
+            if let Some(st) = g.as_mut().filter(|s| s.raw == this as usize) {
+                st.saw_gone_before_release = !super::super::small_tex::is_placed(st.raw);
+                (st.reused_tx.take(), st.resume_rx.take())
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(tx) = tx {
+            tx.send(()).unwrap();
+        }
+        if let Some(rx) = rx {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        r
+    }
+    unsafe extern "system" fn fake_res_desc(_this: *mut c_void, out: *mut D3D12_RESOURCE_DESC) -> *mut D3D12_RESOURCE_DESC {
+        *out = D3D12_RESOURCE_DESC::default();
+        out
+    }
+
+    let orig_vt = [0usize, fake_add_ref as usize, fake_res_release as usize];
+    let mut ext_vt = [0usize; 12];
+    ext_vt[0] = orig_vt.as_ptr() as usize;
+    ext_vt[11] = fake_res_desc as usize;
+
+    for case in ["owned", "backing"] {
+        let fake_backing = Box::new(FakeRes { vt: orig_vt.as_ptr(), refs: AtomicU32::new(1) });
+        let backing_raw = &*fake_backing as *const FakeRes as usize;
+        let fake_adopted = Box::new(FakeRes { vt: unsafe { ext_vt.as_ptr().add(1) }, refs: AtomicU32::new(1) });
+        let adopted_raw = &*fake_adopted as *const FakeRes as usize;
+
+        super::super::small_tex::register_test_placement(0xD00D, make_mock_heap(), backing_raw, 0, 2);
+        assert_eq!(super::super::small_tex::slot_of(backing_raw), Some((0, 0, 2)));
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        *HOOK.lock().unwrap() = Some(HookState {
+            raw: backing_raw,
+            saw_gone_before_release: false,
+            reused_tx: Some(entered_tx),
+            resume_rx: Some(resume_rx),
+        });
+
+        let late = Late::default();
+        let dead = if case == "owned" {
+            Dead::OwnedResource(backing_raw)
+        } else {
+            Dead::Resource { res: adopted_raw, backing: Some(backing_raw), stage: ResourceStage::Initial }
+        };
+        let worker = std::thread::spawn(move || unsafe {
+            let _ = late.dispose_step(dead);
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(5)).expect("Release callback did not fire");
+        // Simulate allocator immediately reusing the exact same raw pointer address on Thread B.
+        super::super::small_tex::register_test_placement(0xD00D, make_mock_heap(), backing_raw, 4, 3);
+        resume_tx.send(()).unwrap();
+        worker.join().unwrap();
+
+        let saw_gone = HOOK.lock().unwrap().take().unwrap().saw_gone_before_release;
+        assert!(saw_gone, "{case}: small_tex::gone(raw) must execute strictly BEFORE COM Release");
+        assert_eq!(
+            super::super::small_tex::slot_of(backing_raw),
+            Some((0, 4, 3)),
+            "{case}: concurrently reused placement at the same raw address must stay intact"
+        );
+        super::super::small_tex::gone(backing_raw);
+        drop(fake_adopted);
+        drop(fake_backing);
+    }
+}
+
+/// Shared harness for Commit C real-GPU unsubmitted command-list hold tests.
+unsafe fn setup_list_hold_gpu() -> Option<(
+    ID3D12Device,
+    ID3D12CommandQueue,
+    ID3D12CommandAllocator,
+    ID3D12GraphicsCommandList,
+    ID3D12DescriptorHeap,
+)> {
+    std::env::set_var("UCL_LATE_RELEASE", "1");
+    let dev = crate::gpu::agility::create_device(
+        None,
+        windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
+    )
+    .ok()?;
+    super::super::real::adopt(dev.as_raw(), super::super::real::Kind::Device);
+    let queue: ID3D12CommandQueue = dev
+        .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })
+        .unwrap();
+    super::super::real::adopt(queue.as_raw(), super::super::real::Kind::CommandQueue);
+    super::super::list_x::on_queue_create(
+        queue.as_raw() as usize,
+        dev.as_raw() as usize,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+    );
+    super::super::present::track_queue(queue.as_raw() as usize);
+    let alloc: ID3D12CommandAllocator = dev
+        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        .unwrap();
+    super::super::real::adopt(alloc.as_raw(), super::super::real::Kind::CommandAllocator);
+    let list: ID3D12GraphicsCommandList = dev
+        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        .unwrap();
+    super::super::real::adopt(list.as_raw(), super::super::real::Kind::CommandList);
+    super::super::list_x::on_create(
+        list.as_raw(),
+        alloc.as_raw() as usize,
+        0,
+        D3D12_COMMAND_LIST_TYPE_DIRECT,
+    );
+    let rtv_heap: ID3D12DescriptorHeap = dev
+        .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            NumDescriptors: 8,
+            ..Default::default()
+        })
+        .unwrap();
+    Some((dev, queue, alloc, list, rtv_heap))
+}
+
+unsafe fn create_rt_tex(dev: &ID3D12Device, w: u64, h: u32, adopt: bool) -> ID3D12Resource {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: h,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ..Default::default()
+    };
+    let mut res: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE,
+        &desc,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        None,
+        &mut res,
+    )
+    .unwrap();
+    let res = res.unwrap();
+    if adopt {
+        super::super::real::adopt(res.as_raw(), super::super::real::Kind::Resource);
+    }
+    res
+}
+
+unsafe fn wait_queue_idle(dev: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+    queue.Signal(&fence, 1).unwrap();
+    fence
+        .SetEventOnCompletion(1, windows::Win32::Foundation::HANDLE::default())
+        .unwrap();
+}
+
+unsafe fn wait_until_gone(raw: usize, dev: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(5) {
+        wait_queue_idle(dev, queue);
+        drain_known(true);
+        if !is_waited_by_late_release(raw) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+/// Commit C test 1: RTV clear on an unsubmitted list holds the resource through late_release
+/// drains and queue idles; submitting + fence completion releases it.
+#[test]
+fn list_hold_rtv_clear_lives_until_submit_and_fence() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_RTV_CLEAR_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_rtv_clear_lives_until_submit_and_fence",
+            CHILD,
+            "list_hold RTV clear child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let dummy = create_rt_tex(&dev, 4, 4, true);
+        let rt_raw = rt.as_raw() as usize;
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&rt, None, rtv);
+        list.ClearRenderTargetView(rtv, &[0.2, 0.4, 0.6, 1.0], None);
+        // Overwrite RTV slot so `present::RTVS` drops its strong ref (matches real slot reuse).
+        dev.CreateRenderTargetView(&dummy, None, rtv);
+
+        // Title's last Release while the list is still unsubmitted.
+        drop(rt);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(rt_raw),
+            "RTV-cleared resource must stay held in late_release while its list is unsubmitted"
+        );
+        assert!(
+            is_waited_by_late_release(rt_raw),
+            "RTV-cleared resource must still be tracked in late_release"
+        );
+
+        // Now submit the list and wait for GPU fence completion.
+        list.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(list.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        assert!(
+            wait_until_gone(rt_raw, &dev, &queue),
+            "RTV-cleared resource must be released once its list is submitted and GPU completes"
+        );
+    }
+}
+
+/// Commit C test 2: Copy destination, materialized deferred backing, and superseded target
+/// (`Unmap`) all stay held while named by an unsubmitted list and release after submit + fence.
+#[test]
+fn list_hold_copy_dst_deferred_and_superseded_target() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_MULTI_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_copy_dst_deferred_and_superseded_target",
+            CHILD,
+            "list_hold copy/deferred/unmap child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let src = create_rt_tex(&dev, 64, 64, true);
+        let dst = create_rt_tex(&dev, 64, 64, true);
+        let dst_raw = dst.as_raw() as usize;
+
+        // (a) Copy destination (invoke console vtable slot handler directly)
+        super::super::list_x::copy_resource_x(list.as_raw(), dst_raw, src.as_raw() as usize);
+        drop(dst);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(dst_raw),
+            "copy destination must stay held while its list is unsubmitted"
+        );
+
+        // (b) Materialized deferred texture backing (placeholder + backing via hold_resource_with_backing)
+        let placeholder = create_rt_tex(&dev, 64, 64, true);
+        let p_raw = placeholder.as_raw() as usize;
+        let backing = create_rt_tex(&dev, 64, 64, false);
+        let b_raw = backing.as_raw() as usize;
+        // Record a transition barrier naming the materialized backing handle through console slot handler.
+        let raw_barrier: [[u32; 8]; 1] = [[
+            0,
+            0,
+            b_raw as u32,
+            (b_raw as u64 >> 32) as u32,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32,
+            D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32,
+            0,
+        ]];
+        super::super::list_x::resource_barrier_x(list.as_raw(), 1, raw_barrier.as_ptr());
+        std::mem::forget(placeholder);
+        hold_resource_with_backing(p_raw, false, None, Some((backing, dev.as_raw() as usize, 64 * 64 * 4)));
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(b_raw),
+            "materialized deferred backing must stay held while its list is unsubmitted"
+        );
+
+        // (c) Superseded target (`Unmap`)
+        let target = create_rt_tex(&dev, 64, 64, true);
+        let t_raw = target.as_raw() as usize;
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&target, None, rtv);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+        hold_unmap(target.clone());
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(t_raw),
+            "superseded target Unmap must stay held while its list is unsubmitted"
+        );
+
+        // Submit list and confirm all three release after GPU completion.
+        list.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(list.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        assert!(wait_until_gone(dst_raw, &dev, &queue), "copy dst must release after submit + fence");
+        assert!(wait_until_gone(b_raw, &dev, &queue), "deferred backing must release after submit + fence");
+        assert!(wait_until_gone(t_raw, &dev, &queue), "superseded target Unmap must release after submit + fence");
+        // Drop `target` after its `Unmap` finished so its final release doesn't leak.
+        drop(target);
+        let _ = wait_until_gone(t_raw, &dev, &queue);
+        drop(src);
+    }
+}
+
+/// Commit C test 3: Resetting a list without submitting releases the resources it named.
+#[test]
+fn list_hold_reset_without_submit_releases_resource() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_RESET_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_reset_without_submit_releases_resource",
+            CHILD,
+            "list_hold reset without submit child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let dummy = create_rt_tex(&dev, 4, 4, true);
+        let rt_raw = rt.as_raw() as usize;
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&rt, None, rtv);
+        list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None);
+        // Overwrite RTV slot so `present::RTVS` drops its strong ref.
+        dev.CreateRenderTargetView(&dummy, None, rtv);
+
+        drop(rt);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(is_held_for_lists(rt_raw), "resource must stay held before list Reset");
+
+        list.Close().unwrap();
+        list.Reset(&alloc, None).unwrap();
+        assert!(
+            wait_until_gone(rt_raw, &dev, &queue),
+            "resource must be released after list Reset without submission"
+        );
+    }
+}
+
+/// Commit C test 4: A never-submitted list holds only its own resources and never blocks unrelated releases.
+#[test]
+fn list_hold_never_submitted_does_not_block_unrelated_releases() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_ISOLATION_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_never_submitted_does_not_block_unrelated_releases",
+            CHILD,
+            "list_hold isolation child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let r1 = create_rt_tex(&dev, 64, 64, true);
+        let dummy = create_rt_tex(&dev, 4, 4, true);
+        let r1_raw = r1.as_raw() as usize;
+        let r2 = create_rt_tex(&dev, 64, 64, true);
+        let r2_raw = r2.as_raw() as usize;
+
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&r1, None, rtv);
+        list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
+        // Overwrite RTV slot so `present::RTVS` drops its strong ref on r1.
+        dev.CreateRenderTargetView(&dummy, None, rtv);
+
+        // Release both: r1 is named by the never-submitted list; r2 is unrelated.
+        drop(r1);
+        drop(r2);
+
+        assert!(
+            wait_until_gone(r2_raw, &dev, &queue),
+            "unrelated resource r2 must release promptly even while r1 is held by a never-submitted list"
+        );
+        assert!(
+            is_held_for_lists(r1_raw),
+            "r1 must remain held while its list is neither submitted nor reset"
+        );
+
+        // Clean up the unsubmitted list so no leak remains.
+        list.Close().unwrap();
+        list.Reset(&alloc, None).unwrap();
+        assert!(wait_until_gone(r1_raw, &dev, &queue));
+    }
+}
+
+/// Test 5 (`rev#4244` 3a): Stage 2 entry with a nulled shared-heap view while a list names it;
+/// name cleared at the exact boundary before Stage 2 enqueue -> entry must release cleanly and
+/// the seal-tick safety sweep must stay at 0.
+#[test]
+fn list_hold_stage2_nulled_view_clears_during_race_window() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_STAGE2_RACE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_stage2_nulled_view_clears_during_race_window",
+            CHILD,
+            "list_hold stage2 race child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc, _list, _rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let rt_raw = rt.as_raw() as usize;
+        let Some(slot_idx) = super::super::console_heap::note_test_shared_view(&dev, rt_raw) else {
+            crate::gpu::recomp::runner::child_skip("shared descriptor heap unavailable");
+        };
+        assert_eq!(super::super::console_heap::test_shared_view_name(slot_idx), rt_raw);
+
+        // Simulate a list naming `rt_raw` while Stage 1 runs and nulls the shared-heap view.
+        let fake_list = 0x57A6_E201usize;
+        list_named_add(fake_list, rt_raw, Instant::now(), list_use::BARRIER);
+        let sweep_before = list_hold_sweep_moved();
+        set_test_before_stage2_enqueue(move |raw| {
+            let t = std::thread::spawn(move || list_named_clear(fake_list, &[raw]));
+            t.join().unwrap();
+        });
+
+        // Push the resource directly into `open` (already past title Release, heading into Stage 1).
+        std::mem::forget(rt);
+        {
+            let mut held = LATE.held.lock().unwrap();
+            held.push_open(Dead::resource(rt_raw));
+        }
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert_eq!(
+            super::super::console_heap::test_shared_view_name(slot_idx),
+            super::super::console_heap::GONE,
+            "Stage 1 must have nulled the shared-heap view"
+        );
+        assert!(
+            wait_until_gone(rt_raw, &dev, &queue),
+            "Stage 2 entry cleared during the race window must not stay held forever"
+        );
+        assert_eq!(
+            list_hold_sweep_moved(),
+            sweep_before,
+            "safety-net sweep must not be needed (no lost wake-up)"
+        );
+    }
+}
+
+/// Test 6 (`rev#4244` 3b): A heap retired after a resource held for an unsubmitted list waits
+/// behind it, is counted in `heaps_wait`, and both release once the list submits and completes.
+#[test]
+fn list_hold_heap_retired_after_held_resource_waits_and_reports_metric() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_HEAP_WAIT_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_heap_retired_after_held_resource_waits_and_reports_metric",
+            CHILD,
+            "list_hold heap wait child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let dummy = create_rt_tex(&dev, 4, 4, true);
+        let rt_raw = rt.as_raw() as usize;
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&rt, None, rtv);
+        list.ClearRenderTargetView(rtv, &[0.1, 0.2, 0.3, 1.0], None);
+        dev.CreateRenderTargetView(&dummy, None, rtv);
+
+        drop(rt);
+        assert!(is_held_for_lists(rt_raw), "rt must be held for unsubmitted list");
+
+        let mut heap: Option<ID3D12Heap> = None;
+        dev.CreateHeap(
+            &D3D12_HEAP_DESC {
+                SizeInBytes: 64 * 1024,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            },
+            &mut heap,
+        )
+        .unwrap();
+        let heap = heap.unwrap();
+        hold_heap_with_bytes(heap, dev.as_raw() as usize, 64 * 1024);
+
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(!held_empty_for_test(), "heap retired after held resource must wait behind it");
+        assert!(is_waited_by_late_release(rt_raw));
+        let line = list_holds_status_line().unwrap();
+        assert!(
+            line.contains("heaps_wait=1/"),
+            "expected heaps_wait=1/ in status line, got: {line}"
+        );
+
+        list.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(list.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            wait_queue_idle(&dev, &queue);
+            drain_known(true);
+            if held_empty_for_test() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(held_empty_for_test(), "both rt and heap must release after submit + fence");
+        let after = list_holds_status_line().unwrap();
+        assert!(
+            after.contains("heaps_wait=0/"),
+            "expected heaps_wait=0/ after release, got: {after}"
+        );
+        assert!(
+            after.contains("live(names_add="),
+            "expected live(...) liveness counters in status line, got: {after}"
+        );
+        assert!(
+            !after.contains("live(names_add=0 "),
+            "expected names_add > 0 after RTV clear, got: {after}"
+        );
+        assert!(
+            !after.contains("sub_named=0 "),
+            "expected sub_named > 0 after submit, got: {after}"
+        );
+        assert!(
+            !after.contains("chk=res:0/"),
+            "expected chk=res > 0 after resource release, got: {after}"
+        );
+    }
+}
+
+/// Test 7 (`rev#4244` 3c): A bundle executed on a parent list keeps its named resources held
+/// even after the parent is submitted and finishes, until the bundle itself is reset.
+#[test]
+fn list_hold_bundle_parent_submitted_bundle_not_reset() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_BUNDLE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_bundle_parent_submitted_bundle_not_reset",
+            CHILD,
+            "list_hold bundle child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc, parent, _rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let b_alloc: ID3D12CommandAllocator = dev
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_BUNDLE)
+            .unwrap();
+        super::super::real::adopt(b_alloc.as_raw(), super::super::real::Kind::CommandAllocator);
+        let bundle: ID3D12GraphicsCommandList = dev
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_BUNDLE, &b_alloc, None)
+            .unwrap();
+        super::super::real::adopt(bundle.as_raw(), super::super::real::Kind::CommandList);
+        super::super::list_x::on_create(
+            bundle.as_raw(),
+            b_alloc.as_raw() as usize,
+            0,
+            D3D12_COMMAND_LIST_TYPE_BUNDLE,
+        );
+
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let rt_raw = rt.as_raw() as usize;
+        // D3D12 bundles forbid CopyResource/ClearRTV; record the bundle's list-named hold directly
+        // to test bundle->parent propagation, survival after parent submit, and release on bundle Reset.
+        super::super::list_x::note_list_named_use(bundle.as_raw() as usize, rt_raw, list_use::COPY);
+        bundle.Close().unwrap();
+
+        super::super::list_x::execute_bundle(parent.as_raw(), bundle.as_raw());
+        drop(rt);
+
+        parent.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(parent.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(rt_raw),
+            "resource named by bundle must stay held even after parent submission while bundle is not reset"
+        );
+
+        bundle.Reset(&b_alloc, None).unwrap();
+        assert!(
+            wait_until_gone(rt_raw, &dev, &queue),
+            "resource named by bundle must release after bundle Reset"
+        );
+    }
+}
+
+/// Test 8 (`rev#4245` Point 1): On `KickoffX`'s `else { this }` same-list branch, the common tail
+/// re-seeds bound render targets after `restore_bindings` AND clears `submitted_since_reset`.
+#[test]
+fn list_hold_kickoff_same_list_reseeds_bound_rt() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_KICKOFF_SAME_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_kickoff_same_list_reseeds_bound_rt",
+            CHILD,
+            "list_hold kickoff same-list child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, alloc, list, rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let list_raw = list.as_raw();
+        let alloc_raw = alloc.as_raw() as usize;
+        let q_raw = queue.as_raw() as usize;
+        super::super::bind::reset(list_raw, alloc_raw, 0);
+        super::super::list_x::note_queue_for_lists(q_raw, &[list_raw]);
+
+        let rt = create_rt_tex(&dev, 64, 64, true);
+        let dummy = create_rt_tex(&dev, 4, 4, true);
+        let rt_raw = rt.as_raw() as usize;
+        let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+        dev.CreateRenderTargetView(&rt, None, rtv);
+        list.OMSetRenderTargets(1, Some(&rtv), false, None);
+
+        let same_before = kickoff_branch_counts()[kickoff_branch::SAME];
+        let resub_before = list_resubmit_without_reset_count();
+        let sweep_before = list_hold_sweep_moved();
+
+        super::super::list_x::kickoff_x(list_raw);
+        assert!(
+            kickoff_branch_counts()[kickoff_branch::SAME] > same_before,
+            "KickoffX must take and count the same-list branch"
+        );
+
+        // Overwrite RTV slot with dummy so `present::RTVS` drops its strong ref, then release `rt`
+        // WITHOUT issuing a new OMSetRenderTargets or ClearRenderTargetView after KickoffX.
+        dev.CreateRenderTargetView(&dummy, None, rtv);
+        drop(rt);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(rt_raw),
+            "bound RT must stay held after KickoffX same-list branch without a new OMSetRenderTargets"
+        );
+
+        list.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(list.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        assert_eq!(
+            list_resubmit_without_reset_count(),
+            resub_before,
+            "KickoffX same-list branch must clear submitted_since_reset"
+        );
+        assert!(
+            wait_until_gone(rt_raw, &dev, &queue),
+            "bound RT must release after post-KickoffX list submission and fence completion"
+        );
+        assert_eq!(list_hold_sweep_moved(), sweep_before, "safety-net sweep must stay untouched");
+        drop(dummy);
+    }
+}
+
+/// Test 9 (`rev#4245` Point 2): `move_list_state(from, to)` clears `dropped_old.list_named` under
+/// `to` (via `LISTS.replace`) and re-keys `from`'s named resources to `to`, so they release cleanly
+/// when `to` is submitted.
+#[test]
+fn list_hold_move_list_state_rekeys_and_releases_on_new_list_submit() {
+    const CHILD: &str = "UCL_TEST_LIST_HOLD_MOVE_STATE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::late_release::tests::list_hold_move_list_state_rekeys_and_releases_on_new_list_submit",
+            CHILD,
+            "list_hold move_list_state child test failed",
+        );
+        return;
+    }
+    unsafe {
+        let Some((dev, queue, _alloc_from, from_list, _rtv_heap)) = setup_list_hold_gpu() else {
+            crate::gpu::recomp::runner::child_skip("no GPU");
+        };
+        let alloc_to: ID3D12CommandAllocator = dev
+            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+            .unwrap();
+        super::super::real::adopt(alloc_to.as_raw(), super::super::real::Kind::CommandAllocator);
+        let to_list: ID3D12GraphicsCommandList = dev
+            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc_to, None)
+            .unwrap();
+        super::super::real::adopt(to_list.as_raw(), super::super::real::Kind::CommandList);
+        super::super::list_x::on_create(
+            to_list.as_raw(),
+            alloc_to.as_raw() as usize,
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+        );
+
+        let rt_moved = create_rt_tex(&dev, 64, 64, true);
+        let rt_replaced = create_rt_tex(&dev, 64, 64, true);
+        let moved_raw = rt_moved.as_raw() as usize;
+        let replaced_raw = rt_replaced.as_raw() as usize;
+        let sweep_before = list_hold_sweep_moved();
+
+        super::super::list_x::note_list_named_use(from_list.as_raw() as usize, moved_raw, list_use::COPY);
+        super::super::list_x::note_list_named_use(to_list.as_raw() as usize, replaced_raw, list_use::COPY);
+
+        super::super::list_x::move_list_state_for_test(
+            from_list.as_raw() as usize,
+            to_list.as_raw() as usize,
+        );
+
+        drop(rt_replaced);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            !is_held_for_lists(replaced_raw),
+            "replaced list's old named resource must be cleared by LISTS.replace"
+        );
+        assert!(
+            wait_until_gone(replaced_raw, &dev, &queue),
+            "replaced list's old named resource must release cleanly"
+        );
+
+        drop(rt_moved);
+        wait_queue_idle(&dev, &queue);
+        drain_known(true);
+        assert!(
+            is_held_for_lists(moved_raw),
+            "moved list's named resource must stay held under `to`"
+        );
+
+        to_list.Close().unwrap();
+        let exec: [Option<ID3D12CommandList>; 1] = [Some(to_list.cast().unwrap())];
+        queue.ExecuteCommandLists(&exec);
+        assert!(
+            wait_until_gone(moved_raw, &dev, &queue),
+            "moved named resource must release when `to` is submitted"
+        );
+        assert_eq!(list_hold_sweep_moved(), sweep_before, "safety-net sweep must stay untouched");
+        let _ = from_list.Close();
+    }
+}

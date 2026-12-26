@@ -128,6 +128,152 @@ fn a_page_away_moves_on_without_going_home() {
     }
 }
 
+/// While a page moves on, the title cannot store to the address it leaves (it would go with it);
+/// a store of UCL's own there lands and moves too. The address can be written once it is back.
+#[test]
+fn the_address_a_page_leaves_is_closed_before_the_copy() {
+    unsafe fn right(at: usize) -> u32 {
+        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        mem::VirtualQuery(at as *const c_void, &mut m, std::mem::size_of_val(&m));
+        m.Protect
+    }
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        for own_store in [false, true] {
+            let mut n = 1usize;
+            let mut pages = [0usize; 1];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let (a, b) = (r as *mut c_void, (r + PHYS_PAGE) as *mut c_void);
+            let mut one = [pages[0] as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(&a, 1, one.as_mut_ptr()), 1);
+            *(a as *mut u32) = 7;
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = seen.clone();
+            BEFORE_MOVE_COPY.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |from, _| {
+                    log.borrow_mut().push((from, right(from)));
+                    if own_store {
+                        std::ptr::write_volatile((from + 64) as *mut u32, 9);
+                    }
+                }));
+            });
+            let moved = XMemMapPhysicalPagesScatter(&b, 1, one.as_mut_ptr());
+            BEFORE_MOVE_COPY.with(|h| *h.borrow_mut() = None);
+            assert_eq!(moved, 1);
+            assert_eq!(seen.borrow().first(), Some(&(r, mem::PAGE_READONLY)));
+            assert_eq!((*(b as *const u32), *((b as usize + 64) as *const u32)), (7, if own_store { 9 } else { 0 }));
+            assert!(bring_back(r + 12, 4) && right(r) == mem::PAGE_READWRITE);
+            *(a as *mut u32) = 8;
+            assert!(!lazy::is_marked(r) && *(a as *const u32) == 8);
+            assert!(!page_map::reopen(r), "a page that is there is not one that leaves");
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+/// A page that comes back to an address in use shows no zeros there before its bytes have come:
+/// another thread waits; UCL's own use, which cannot, opens it and the bytes still come.
+#[test]
+fn a_page_that_comes_back_is_closed_until_its_bytes_are_there() {
+    unsafe fn right(at: usize) -> u32 {
+        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+        mem::VirtualQuery(at as *const c_void, &mut m, std::mem::size_of_val(&m));
+        m.Protect
+    }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_MOVE_COPY.with(|h| *h.borrow_mut() = None);
+            coming_back::ENABLED_FOR_TEST.with(|c| c.set(None));
+        }
+    }
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        let _reset = Reset;
+        for (closed, own_use) in [(false, false), (true, false), (true, true)] {
+            coming_back::ENABLED_FOR_TEST.with(|c| c.set(Some(closed)));
+            let mut n = 1usize;
+            let mut pages = [0usize; 1];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let (a, b) = (r as *mut c_void, (r + PHYS_PAGE) as *mut c_void);
+            let mut one = [pages[0] as u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(&a, 1, one.as_mut_ptr()), 1);
+            for i in 0..PHYS_PAGE / 4 {
+                *(a as *mut u32).add(i) = 7 + i as u32;
+            }
+            assert_eq!(XMemMapPhysicalPagesScatter(&b, 1, one.as_mut_ptr()), 1);
+            assert_eq!(right(b as usize), mem::PAGE_READWRITE, "the title's own call does not close");
+            let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let threads = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (log, started) = (seen.clone(), threads.clone());
+            BEFORE_MOVE_COPY.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |_, to| {
+                    log.borrow_mut().push((to, right(to)));
+                    if own_use {
+                        assert_eq!(std::ptr::read_volatile((to + 64) as *const u32), 0);
+                    }
+                    if started.borrow().is_empty() {
+                        started.borrow_mut().push(std::thread::spawn(move || (bring_back(to + 12, 4), *((to + 0xFFFC) as *const u32))));
+                        std::thread::sleep(std::time::Duration::from_millis(30));
+                    }
+                }));
+            });
+            assert!(bring_back(r + 12, 4));
+            BEFORE_MOVE_COPY.with(|h| *h.borrow_mut() = None);
+            assert_eq!(seen.borrow().first(), Some(&(r, if closed { mem::PAGE_NOACCESS } else { mem::PAGE_READWRITE })));
+            for t in threads.take() {
+                assert_eq!(t.join().unwrap(), (true, 7 + 0x3FFF), "closed {closed}: the other thread waits for the bytes");
+            }
+            assert_eq!(right(r), mem::PAGE_READWRITE);
+            assert!((0..PHYS_PAGE / 4).all(|i| *(a as *const u32).add(i) == 7 + i as u32), "closed {closed}, own use {own_use}");
+            *(a as *mut u32) = 1;
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
+/// The title maps one page at three addresses in one call and uses them in any order: each has
+/// the page's bytes when it is used. An address the title unmapped stays without the page.
+#[test]
+fn a_page_mapped_at_several_addresses_comes_back_to_the_one_in_use() {
+    unsafe {
+        let Some(_) = crate::gpu::uma::get() else { return };
+        for used in [true, false] {
+            let mut n = 1usize;
+            let mut pages = [0usize; 1];
+            assert_eq!(AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, pages.as_mut_ptr()), 1);
+            let r = mem::VirtualAlloc(std::ptr::null(), 3 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+            let at: Vec<*mut c_void> = (0..3).map(|i| (r + i * PHYS_PAGE) as *mut c_void).collect();
+            let mut ids = [pages[0] as u64; 3];
+            assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 1, ids.as_mut_ptr()), 1);
+            if used {
+                *(at[0] as *mut u32) = 7;
+            }
+            assert_eq!(XMemMapPhysicalPagesScatter(at.as_ptr(), 3, ids.as_mut_ptr()), 1);
+            let mut want = if used { 7 } else { 0 };
+            for i in [1usize, 0, 2, 1] {
+                let a = at[i] as usize;
+                assert!(committed_page(a) || lazy::is_marked(a) || bring_back(a + 12, 4), "address {i}, used {used}");
+                assert_eq!(*(a as *const u32), want, "address {i}, used {used}");
+                want += 1;
+                *(a as *mut u32) = want;
+            }
+            // unmapped at 0 by the title: nothing comes back there, the page stays at 1
+            let mut zero = [0u64];
+            assert_eq!(XMemMapPhysicalPagesScatter(&at[0], 1, zero.as_mut_ptr()), 1);
+            assert!(!bring_back(at[0] as usize, 4) && !committed_page(at[0] as usize));
+            assert_eq!(*(at[1] as *const u32), want);
+            assert_eq!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, pages.as_mut_ptr()), 1);
+            assert!(!bring_back(r, 3 * PHYS_PAGE), "a freed page came back");
+            mem::VirtualFree(r as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+}
+
 /// A move whose destination cannot be committed fails with the page still mapped away where
 /// it was: its bytes and both lookups are kept.
 #[test]

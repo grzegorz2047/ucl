@@ -205,6 +205,18 @@ thread_local! {
 /// weak gate cache (falling back to one `wait_gates()` lookup on cold thread/queue misses and
 /// populating the weak cache without extending any `ID3D12Device` lifetime).
 #[inline]
+/// Whether the queue waits for every tile mapping of video memory made so far.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn ordered_for_test(queue_key: usize) -> bool {
+    is_queue_synced_fast(queue_key, current_submit_work_gen())
+}
+
+/// A tile mapping of video memory was made, as compaction makes them.
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn mapping_made_for_test() {
+    bump_submit_work_gen();
+}
+
 fn is_queue_synced_fast(queue_key: usize, cur_gen: u64) -> bool {
     if cur_gen == 0 {
         return false;
@@ -1162,6 +1174,33 @@ pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_voi
     reclaim_under_pressure(dev, dev.as_raw() as usize);
 }
 
+/// [`reclaim_and_retry`] for callers outside `vram`.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_and_retry_for<T>(
+    this: *mut c_void,
+    retry: impl FnOnce() -> T,
+    worked: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let dev = ID3D12Device::from_raw_borrowed(&this)?;
+    reclaim_and_retry(dev, dev.as_raw() as usize, retry, worked)
+}
+
+/// A full OOM pass unless earlier ones did not help and still rest. For a caller with a fallback
+/// that asks through [`reclaim_and_retry_for`] next: that one records whether it helped.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_unless_resting_for(this: *mut c_void) {
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
+    let key = dev.as_raw() as usize;
+    let run = !oom_rest_enabled()
+        || oom_rests()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .may_run(std::time::Instant::now());
+    if run {
+        reclaim_under_pressure(dev, key);
+    }
+}
+
 /// Rate-limited soft-budget refusal reclaim entry point for external callers (`device_x`,
 /// `small_tex`). Returns `true` when one reclaim pass ran, or `false` when suppressed or `this`
 /// is null. Genuine `E_OUTOFMEMORY` failures must still call [`reclaim_under_pressure_for`].
@@ -1899,6 +1938,95 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
     SoftReclaimOutcome::Ran { freed_bytes }
 }
 
+/// Rests the full OOM reclaim after passes that did not help, for callers that can do without the
+/// memory for now (a deferred texture keeps its placeholder and is asked for again by a later use).
+/// With memory at its end every such texture ran a full pass of up to a second, for nothing: one
+/// PS5 run spent 573 of its 941 seconds that way. The rest is measured, not fixed: a multiple of
+/// what the failed pass took, so useless passes keep a bounded share of the time on any machine.
+/// It goes by whether the retry got its memory, not by the bytes the pass counted.
+#[derive(Debug, Default)]
+pub(super) struct OomRest {
+    until: Option<std::time::Instant>,
+    failures: u32,
+    skipped: u64,
+}
+
+impl OomRest {
+    pub(super) const MIN: std::time::Duration = std::time::Duration::from_millis(250);
+    pub(super) const MAX: std::time::Duration = std::time::Duration::from_secs(10);
+
+    pub(super) const fn new() -> Self {
+        Self { until: None, failures: 0, skipped: 0 }
+    }
+
+    /// Whether a full pass may run at `now`.
+    pub(super) fn may_run(&mut self, now: std::time::Instant) -> bool {
+        if self.until.is_some_and(|u| now < u) {
+            self.skipped += 1;
+            return false;
+        }
+        true
+    }
+
+    /// A pass of `took` ended at `now`; `helped`: the allocation it ran for worked afterwards.
+    pub(super) fn done(&mut self, now: std::time::Instant, took: std::time::Duration, helped: bool) {
+        if helped {
+            self.until = None;
+            self.failures = 0;
+            return;
+        }
+        let rest = took.saturating_mul(4 << self.failures.min(3)).clamp(Self::MIN, Self::MAX);
+        self.failures = self.failures.saturating_add(1);
+        self.until = Some(now + rest);
+    }
+
+    pub(super) fn skipped(&self) -> u64 {
+        self.skipped
+    }
+}
+
+fn oom_rests() -> &'static Mutex<HashMap<usize, OomRest>> {
+    static RESTS: OnceLock<Mutex<HashMap<usize, OomRest>>> = OnceLock::new();
+    RESTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// `UCL_OOM_REST=0`: every failed allocation runs a full pass, as before.
+fn oom_rest_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_OOM_REST").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Run a full OOM reclaim and then `retry`, unless earlier passes did not help and still rest:
+/// then `None`, and the caller keeps its first failure. `worked` tells whether the retry got its
+/// memory. No lock is held across the pass or the retry.
+pub(super) unsafe fn reclaim_and_retry<T>(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    retry: impl FnOnce() -> T,
+    worked: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let rests = || oom_rests().lock().unwrap_or_else(|e| e.into_inner());
+    if oom_rest_enabled() {
+        let mut g = rests();
+        let r = g.entry(dev_key).or_default();
+        if !r.may_run(std::time::Instant::now()) {
+            let n = r.skipped();
+            drop(g);
+            if n.is_power_of_two() {
+                crate::xlog_info!("D3D12.X: {n} full OOM reclaims skipped: earlier ones did not help");
+            }
+            return None;
+        }
+    }
+    let begun = std::time::Instant::now();
+    reclaim_under_pressure(dev, dev_key);
+    let took = begun.elapsed();
+    let got = retry();
+    let helped = worked(&got);
+    rests().entry(dev_key).or_default().done(std::time::Instant::now(), took, helped);
+    Some(got)
+}
+
 /// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped_with_cause`] with
 /// [`ReclaimScope::ALL`] and [`ReclaimCause::Oom`] unconditionally, and resets `local_budget`'s
 /// zero-yield backoff streak so a fresh OOM never inherits a prior local-only backoff delay.
@@ -2475,6 +2603,9 @@ pub(super) fn can_mark_submit_synced(
 /// `mapped_dirty` insertion, or physical remap since `queue`'s last clean [`before_execute`]).
 /// Returns `true` iff `queue` is provably ordered behind all live page mappings on its device.
 pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12CommandQueue) -> bool {
+    if !super::super::small_tex::wait_zero_copies(queue) {
+        return false;
+    }
     let queue_key = queue.as_raw() as usize;
     let cur_gen = current_submit_work_gen();
     if cur_gen != 0
@@ -2495,6 +2626,9 @@ pub(in crate::hle::d3d12x) unsafe fn before_execute_for_upload(queue: &ID3D12Com
 /// returns `false` (and records failure for `real.rs`'s final submission-turn gate) when the
 /// device remains `compaction_sync_unordered` or `native_queue_wait` fails.
 pub(in crate::hle::d3d12x) unsafe fn before_execute(queue: &ID3D12CommandQueue) -> bool {
+    if !super::super::small_tex::wait_zero_copies(queue) {
+        return false;
+    }
     super::super::real::register_vram_submit_verifier(verify_pages_ordered_for_submit_raw);
     let queue_key = queue.as_raw() as usize;
     let cur_gen = current_submit_work_gen();

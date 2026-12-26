@@ -23,7 +23,7 @@ fn a_gpu_write_counts_from_the_submit_of_its_list() {
         let res = 0x7E57_0000_5000usize;
         let known: texture_upload::Known = Default::default();
         texture_upload::all_sent(&known, gpu, PAGE);
-        let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, in_view: false, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, committed_reason: CommittedReason::None, gpu_writers: Vec::new(), cpu_backed: true };
+        let e = Entry { device: 0, va: gpu, src: gpu, in_gpu_view: true, in_view: false, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None, committed_bytes: 0, committed_reason: CommittedReason::None, gpu_writers: Vec::new(), cpu_backed: true };
         TEXTURES.lock().unwrap().insert(res, e);
         TEXTURES_LEN.fetch_add(1, Ordering::Relaxed);
         let state = || TEXTURES.lock().unwrap().by_res.get(&res).map(|e| (e.gpu_written, e.written_call)).unwrap();
@@ -73,7 +73,7 @@ fn a_texture_back_from_the_gpu_is_not_known() {
     let tex = Arc::new(xg::Texture::new(&console_desc(3, 256, 256, 1, 1, 28, 0x105)).unwrap());
     let (src, size) = (0x7E58_0000_0000usize, tex.size() as usize);
     let known: texture_upload::Known = Default::default();
-    let mut e = Entry { device: 0, va: src, src, in_gpu_view: true, in_view: false, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, committed_bytes: 0, committed_reason: CommittedReason::None, gpu_writers: Vec::new(), cpu_backed: true };
+    let mut e = Entry { device: 0, va: src, src, in_gpu_view: true, in_view: false, paged: true, tex, states: vec![D3D12_RESOURCE_STATE_COMMON], pending: false, gpu_written: false, written_call: 0, placed: false, unmapped: false, generation: 0, known: Arc::clone(&known), target: false, dead_ended: false, revival_gen: 0, revived_while_shadowed: false, ever_written: false, active_order: 0, ever_covered: false, revive_track: None, committed_bytes: 0, committed_reason: CommittedReason::None, gpu_writers: Vec::new(), cpu_backed: true };
     let zeros = |part| texture_upload::held_zeros(&known, src, size, part);
     texture_upload::all_zero(&known, src, size);
     assert!(mapping_changed(&mut e, 1, vec![(0, 0x1_0000)], true));

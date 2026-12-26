@@ -13,6 +13,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
+pub mod sites;
+
 /// What the wrapper does when the inner allocator fails (a seam for the tests).
 pub trait OnFailure {
     /// Give memory back so the allocation can be asked again: true when the ballast was freed for
@@ -46,31 +48,50 @@ unsafe impl<A: GlobalAlloc, H: OnFailure> GlobalAlloc for UclAlloc<A, H> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { self.inner.alloc(layout) };
         if !p.is_null() {
+            sites::made(p, layout.size());
             return p;
         }
-        self.after_failure(layout, || unsafe { self.inner.alloc(layout) })
+        let p = self.after_failure(layout, || unsafe { self.inner.alloc(layout) });
+        if !p.is_null() {
+            sites::made(p, layout.size());
+        }
+        p
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         let p = unsafe { self.inner.alloc_zeroed(layout) };
         if !p.is_null() {
+            sites::made(p, layout.size());
             return p;
         }
-        self.after_failure(layout, || unsafe { self.inner.alloc_zeroed(layout) })
+        let p = self.after_failure(layout, || unsafe { self.inner.alloc_zeroed(layout) });
+        if !p.is_null() {
+            sites::made(p, layout.size());
+        }
+        p
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        sites::gone(ptr, layout.size());
         unsafe { self.inner.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        sites::gone(ptr, layout.size());
         let p = unsafe { self.inner.realloc(ptr, layout, new_size) };
         if !p.is_null() {
+            sites::made(p, new_size);
             return p;
         }
         // (a failed realloc leaves `ptr` as it was, so it can be asked again)
         let wanted = Layout::from_size_align(new_size, layout.align()).unwrap_or(layout);
-        self.after_failure(wanted, || unsafe { self.inner.realloc(ptr, layout, new_size) })
+        let p = self.after_failure(wanted, || unsafe { self.inner.realloc(ptr, layout, new_size) });
+        if !p.is_null() {
+            sites::made(p, new_size);
+        } else {
+            sites::made(ptr, layout.size());
+        }
+        p
     }
 }
 

@@ -164,6 +164,7 @@ pub(super) fn is_cpu_readback_buffer(props: &D3D12_HEAP_PROPERTIES, state: u32, 
 
 pub(in crate::hle::d3d12x) fn insert_uma_buffer(res: usize, p: usize, bytes: usize, owned: bool) {
     forget_pc_buffer_va(res);
+    crate::hle::kernelx::window_use::buffer(p, bytes, owned);
     record_uma_buffer(res, p, bytes, owned);
 }
 

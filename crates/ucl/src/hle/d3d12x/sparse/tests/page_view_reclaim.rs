@@ -20,7 +20,7 @@ fn view_worker_wait_policy_matches_all_states() {
         pv.stopped = true;
         // Unasked batch while `stopped == true`: `has_active_gone()` treats `gone` as empty.
         pv.gone.push_back(ViewBatch::new(
-            vec![(0x10000, View { c: 0x20000, at: 0x30000, offset: 0x10000, epoch: 1 })],
+            vec![(0x10000, View { c: 0x20000, at: 0x30000, shown: super::super::super::page_view::ViewRef { offset: 0x10000, id: 1 }, refusals: 0, epoch: 1 })],
             1,
             0,
             Behind::new((fence.clone(), 1), None),
@@ -277,7 +277,7 @@ fn views_decommits_reclaims_two_stages_vram_pressure_and_away_safety() {
                     .unwrap();
                 s.link_mirror(w0, c0);
                 let ep0 = s.mirror_link_epoch.get(&w0).copied().unwrap_or(0);
-                s.page_views.as_mut().unwrap().live.insert(w0, View { c: c0, at, offset: offs[0], epoch: ep0 });
+                s.page_views.as_mut().unwrap().live.insert(w0, View { c: c0, at, shown: offs[0], refusals: 0, epoch: ep0 });
                 s.source_decommitted_in(c0, TILE);
                 assert_eq!(s.flush_views(), 1);
             }
@@ -862,6 +862,41 @@ fn reclaim_drop_backoff_worker_reread_and_lost_device_or_signal_retry() {
             assert!(pv.gone.is_empty());
             assert!(pv.leaving.contains_key(&(w0 + TILE)));
             assert_eq!(pv.counts.good_views_unmapped_by_reclaim, 0);
+        }
+
+        // 1b) A view that Wine refused and that is asked again only after the limit: under-STATE
+        //     reclaim does not wait for it, still drops a ready one, and leaves it its id.
+        {
+            let Some(mut v) = Views::new(4) else {
+                return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+            };
+            let ctrl = v.attach_fake();
+            let (w0, c0) = (v.w, v.c);
+            let _snap = set_test_completion_snapshot(|| super::super::super::present::QueueCompletionTry::Ready {
+                active: Vec::new(),
+                retiring: Vec::new(),
+            });
+            let (_, off0) = v.insert_live_view(w0, c0);
+            v.s.source_decommitted_in(c0, TILE);
+            assert_eq!(v.s.flush_views(), 1);
+            assert!(v.s.wait_for(v.s.value));
+            ctrl.set_force_refuse_next_drops(1);
+            assert_eq!(v.s.views_pass(), 0);
+            v.s.page_views.as_mut().unwrap().gone[0].retry_at = Some(Instant::now() + Duration::from_secs(60));
+            let calls = ctrl.drop_calls();
+            let t0 = Instant::now();
+            assert!(!v.s.reclaim_views_under_state(Duration::from_secs(5)));
+            assert!(t0.elapsed() < Duration::from_secs(2), "must not wait for a retry past the limit");
+            assert_eq!(ctrl.drop_calls(), calls);
+
+            let (_, off1) = v.insert_live_view(w0 + TILE, c0 + TILE);
+            v.s.source_decommitted_in(c0 + TILE, TILE);
+            assert!(v.s.reclaim_views_under_state(Duration::from_secs(5)));
+            assert_eq!((ctrl.count_of(off0), ctrl.count_of(off1)), (1, 0));
+
+            v.s.page_views.as_mut().unwrap().gone[0].retry_at = None;
+            assert_eq!(v.s.views_pass(), 1);
+            assert_eq!(ctrl.count_of(off0), 0);
         }
 
         // 2) Single batch of 8 * MAX_BATCH (2048) views with 3 transient DROP failures:

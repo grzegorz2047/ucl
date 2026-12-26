@@ -321,6 +321,17 @@ unsafe fn translated_dispatch(
         let (layout, args, view_heap) = with(this, |s| (s.layout.clone(), s.args.clone(), s.heaps[0]));
         super::super::tiny_uav_probe::after_compute_dispatch(this, list, pso, mode, [x, y, z], layout.as_ref(), &args, view_heap);
     }
+    if ran.is_ok() && super::super::hdr_target_scan::recording() {
+        let mode_label = if whole.is_some() || super::super::real::dispatch_chain::direct_uses_whole(pso) {
+            "direct-whole"
+        } else if super::super::real::dispatch_chain::is_split(pso) {
+            "direct-split"
+        } else {
+            "direct-plain"
+        };
+        let (layout, args, view_heap) = with(this, |s| (s.layout.clone(), s.args.clone(), s.heaps[0]));
+        super::super::hdr_target_scan::after_compute_dispatch(this, list, pso, mode_label, [x, y, z], layout.as_ref(), &args, view_heap);
+    }
     ran
 }
 

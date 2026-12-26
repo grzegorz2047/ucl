@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{mpsc, Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -477,6 +477,7 @@ unsafe fn present_x_frame(
     super::pso_async::on_present();
     super::barrier_stats::on_present(frames);
     super::tiny_uav_probe::present(frames);
+    super::hdr_target_scan::present(frames);
     {
         let _bvh = present_part(true, PresentPart::Bvh);
         super::bvh_tile_demand::frame();
@@ -583,6 +584,147 @@ pub unsafe fn note_rtv(handle: usize, res: *mut c_void) {
     let old = if res.is_null() { m.remove(&handle) } else { m.insert(handle, res as usize) };
     if let Some(o) = old {
         release(o);
+    }
+}
+
+/// The RTV handle increment of `dev`, read once.
+unsafe fn rtv_increment(dev: *mut c_void) -> u64 {
+    static INC: AtomicU32 = AtomicU32::new(0);
+    let mut inc = INC.load(Ordering::Relaxed);
+    if inc == 0 {
+        let Some(d) = ID3D12Device::from_raw_borrowed(&dev) else { return 0 };
+        inc = d.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        INC.store(inc, Ordering::Relaxed);
+    }
+    inc as u64
+}
+
+/// Copy `n` RTV entries in `map` from `src` to `dst` with stride `inc`.
+/// Snapshots all sources first so overlapping ranges propagate faithfully, skips no-op
+/// copies to avoid refcount churn, and returns overwritten resource pointers to release outside
+/// `RTVS`.
+fn copy_rtvs_in_map(
+    map: &mut HashMap<usize, usize>,
+    n: u32,
+    dst: u64,
+    src: u64,
+    inc: u64,
+    mut on_add_ref: impl FnMut(usize),
+) -> Vec<usize> {
+    if n == 0 || inc == 0 {
+        return Vec::new();
+    }
+    let mut snapshot = Vec::with_capacity(n as usize);
+    for k in 0..n as u64 {
+        let to = (dst + k * inc) as usize;
+        let from = (src + k * inc) as usize;
+        snapshot.push((to, map.get(&from).copied()));
+    }
+    let mut to_release = Vec::new();
+    for (to, new_res) in snapshot {
+        let cur = map.get(&to).copied();
+        if cur == new_res {
+            continue;
+        }
+        match new_res {
+            Some(r) => {
+                on_add_ref(r);
+                map.insert(to, r);
+            }
+            None => {
+                map.remove(&to);
+            }
+        }
+        if let Some(old) = cur {
+            to_release.push(old);
+        }
+    }
+    to_release
+}
+
+/// Destination and source descriptor ranges cut where either one ends: `(dst, src, n)` runs.
+fn rtv_pieces(dsts: &[(u64, u32)], srcs: &[(u64, u32)], inc: u64) -> Vec<(u64, u64, u32)> {
+    let (mut out, mut d, mut s, mut dk, mut sk) = (Vec::new(), 0, 0, 0u32, 0u32);
+    while d < dsts.len() && s < srcs.len() {
+        let n = (dsts[d].1 - dk).min(srcs[s].1 - sk);
+        if n > 0 {
+            out.push((dsts[d].0 + dk as u64 * inc, srcs[s].0 + sk as u64 * inc, n));
+        }
+        dk += n;
+        sk += n;
+        if dk == dsts[d].1 {
+            (d, dk) = (d + 1, 0);
+        }
+        if sk == srcs[s].1 {
+            (s, sk) = (s + 1, 0);
+        }
+    }
+    out
+}
+
+/// Mirror `CopyDescriptorsSimple` for RTV descriptors while preserving AddRef/Release balance.
+pub(super) unsafe fn rtvs_copied(dev: *mut c_void, n: u32, dst: u64, src: u64) {
+    if !enabled() || n == 0 {
+        return;
+    }
+    let inc = rtv_increment(dev);
+    if inc == 0 {
+        return;
+    }
+    let to_release = {
+        let mut g = RTVS.lock().unwrap();
+        let Some(m) = g.as_mut() else { return };
+        if m.is_empty() {
+            return;
+        }
+        copy_rtvs_in_map(m, n, dst, src, inc, |r| add_ref(r))
+    };
+    for old in to_release {
+        release(old);
+    }
+}
+
+/// Mirror `CopyDescriptors` for RTV descriptor ranges while preserving AddRef/Release balance.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn rtv_ranges_copied(
+    dev: *mut c_void,
+    nd: u32,
+    dsts: *const u64,
+    dsizes: *const u32,
+    ns: u32,
+    srcs: *const u64,
+    ssizes: *const u32,
+) {
+    if !enabled() || nd == 0 || ns == 0 || dsts.is_null() || srcs.is_null() {
+        return;
+    }
+    let inc = rtv_increment(dev);
+    if inc == 0 {
+        return;
+    }
+    let ranges = |starts: *const u64, sizes: *const u32, count: u32| -> Vec<(u64, u32)> {
+        (0..count as usize)
+            .map(|r| (*starts.add(r), if sizes.is_null() { 1 } else { *sizes.add(r) }))
+            .collect()
+    };
+    let pieces = rtv_pieces(&ranges(dsts, dsizes, nd), &ranges(srcs, ssizes, ns), inc);
+    if pieces.is_empty() {
+        return;
+    }
+    let mut to_release = Vec::new();
+    {
+        let mut g = RTVS.lock().unwrap();
+        let Some(m) = g.as_mut() else { return };
+        if m.is_empty() {
+            return;
+        }
+        for (dst, src, n) in pieces {
+            let released = copy_rtvs_in_map(m, n, dst, src, inc, |r| add_ref(r));
+            to_release.extend(released);
+        }
+    }
+    for old in to_release {
+        release(old);
     }
 }
 
@@ -1713,6 +1855,7 @@ pub(super) fn invalidate_queue_caches(id: QueueId) {
     super::cpu_writes::forget_queue(id);
     super::late_release::forget_queue(id);
     super::sparse::forget_queue(id);
+    super::small_tex::forget_queue(id);
     super::title_textures::forget_queue(id);
     super::vram::forget_queue(id);
 }
@@ -3774,6 +3917,7 @@ unsafe fn present_now(
         let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)];
         p.list.ResourceBarrier(&b1);
         if desc.Width as u32 == p.w && desc.Height == p.h {
+            super::vram::check_pc_resource_not_placeholder("present::CopyResource", 0, "src", src.as_raw() as usize);
             p.list.CopyResource(&bb, src);
         } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
             let cw = (desc.Width as u32).min(p.w);
@@ -3789,12 +3933,14 @@ unsafe fn present_now(
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
             };
             let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+            super::vram::check_pc_resource_not_placeholder("present::CopyTextureRegion", 0, "src", src.as_raw() as usize);
             p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
             let _ = ManuallyDrop::into_inner(dst.pResource);
             let _ = ManuallyDrop::into_inner(src_loc.pResource);
         }
         if let Some(snap_tex) = capture_snap_tex.as_ref() {
             if desc.Width as u32 == p.w && desc.Height == p.h {
+                super::vram::check_pc_resource_not_placeholder("present::snap::CopyResource", 0, "src", src.as_raw() as usize);
                 p.list.CopyResource(snap_tex, src);
                 captured_snap = true;
             } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
@@ -3811,6 +3957,7 @@ unsafe fn present_now(
                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
                 };
                 let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+                super::vram::check_pc_resource_not_placeholder("present::snap::CopyTextureRegion", 0, "src", src.as_raw() as usize);
                 p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
                 let _ = ManuallyDrop::into_inner(dst.pResource);
                 let _ = ManuallyDrop::into_inner(src_loc.pResource);
@@ -4139,6 +4286,7 @@ unsafe fn present_overlay_refresh() {
                 transition(bg_tex, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST),
             ]);
+            super::vram::check_pc_resource_not_placeholder("present::compile_overlay", 0, "src", bg_tex.as_raw() as usize);
             p.list.CopyResource(&bb, bg_tex);
             p.list.ResourceBarrier(&[
                 transition(bg_tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -4389,6 +4537,7 @@ unsafe fn readback_copy(list: &ID3D12GraphicsCommandList, src: &ID3D12Resource, 
     let rb = rb?;
     let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp } };
     let s = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(src), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 } };
+    super::vram::check_pc_resource_not_placeholder("present::readback_copy", 0, "src", src.as_raw() as usize);
     list.CopyTextureRegion(&dst, 0, 0, 0, &s, None);
     Some((rb, fp))
 }
@@ -4586,6 +4735,9 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
     let n = PRESENTS.load(Ordering::Relaxed);
     // `UCL_TRACE_FRAME` also dumps intermediate targets; only the presented image belongs here.
     if tag == "frame" {
+        if super::picture_check::enabled() {
+            super::picture_check::observe_bmp_bgr24(n, ow, oh, row, &bmp[54..]);
+        }
         if let Ok(mut last) = LAST_FRAME_DUMP.lock() {
             *last = Some(FrameDumpSample {
                 frame: n,
@@ -4606,8 +4758,10 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
         crate::xlog_warn!("present: failed to write {tag} {n} to {}: {e}", path.display());
         return;
     }
+    let (srv_wait, srv_oldest_ms, since_drain_s) = super::vram::deferred_srv_rewrite_picture_stats();
+    let since_s = since_drain_s.map_or_else(|| "never".to_string(), |s| format!("{s:.1}s"));
     crate::xlog_info!(
-        "present: {tag} {n} ({w}x{h}, format {}) written to {} – {lit} of {} samples not black{}",
+        "present: {tag} {n} ({w}x{h}, format {}) written to {} – {lit} of {} samples not black{} | srv_wait={srv_wait} oldest={srv_oldest_ms}ms since_drain={since_s}",
         format.0,
         path.display(),
         ow * oh,
@@ -5470,5 +5624,80 @@ mod fastpath_tests {
         assert_eq!(unique_compositor_plane_indices(&[0x1000, 0x2000], 0x3000), vec![0, 1]);
         assert_eq!(unique_compositor_plane_indices(&[0x1000, 0x1000, 0x2000], 0x3000), vec![0, 2]);
         assert_eq!(unique_compositor_plane_indices(&[0, 0x3000, 0x2000], 0x3000), vec![2]);
+    }
+
+    #[test]
+    fn copy_rtvs_in_map_balances_refcounts_and_handles_overlap_and_ranges() {
+        let mut map = HashMap::new();
+        let mut refs: HashMap<usize, i32> = HashMap::new();
+        fn apply(
+            m: &mut HashMap<usize, usize>,
+            refs: &mut HashMap<usize, i32>,
+            n: u32,
+            dst: u64,
+            src: u64,
+            inc: u64,
+        ) {
+            let rel = copy_rtvs_in_map(m, n, dst, src, inc, |r| {
+                *refs.entry(r).or_insert(0) += 1;
+            });
+            for old in rel {
+                *refs.entry(old).or_insert(0) -= 1;
+            }
+        }
+
+        // Seed [0x100]=1, [0x110]=2, [0x120]=empty, [0x200]=9
+        map.insert(0x100, 1);
+        refs.insert(1, 1);
+        map.insert(0x110, 2);
+        refs.insert(2, 1);
+        map.insert(0x200, 9);
+        refs.insert(9, 1);
+
+        // Populated copy + overwrite: dst=0x200 gets src=0x100 (1); old 9 released.
+        apply(&mut map, &mut refs, 1, 0x200, 0x100, 0x10);
+        assert_eq!(map.get(&0x200), Some(&1));
+        assert_eq!(refs[&1], 2);
+        assert_eq!(refs[&9], 0);
+
+        // Empty source clears dst and releases old entry.
+        apply(&mut map, &mut refs, 1, 0x200, 0x120, 0x10);
+        assert_eq!(map.get(&0x200), None);
+        assert_eq!(refs[&1], 1);
+
+        // Self-copy is a no-op.
+        apply(&mut map, &mut refs, 2, 0x100, 0x100, 0x10);
+        assert_eq!(refs[&1], 1);
+        assert_eq!(refs[&2], 1);
+
+        // Overlapping forward copy: [0x100, 0x110] -> [0x110, 0x120].
+        // Snapshot ensures [0x120] receives original [0x110]=2, not newly copied 1.
+        apply(&mut map, &mut refs, 2, 0x110, 0x100, 0x10);
+        assert_eq!(map.get(&0x100), Some(&1));
+        assert_eq!(map.get(&0x110), Some(&1));
+        assert_eq!(map.get(&0x120), Some(&2));
+        assert_eq!(refs[&1], 2);
+        assert_eq!(refs[&2], 1);
+
+        // Verify live map matches tracked refcount totals exactly.
+        let mut live: HashMap<usize, i32> = HashMap::new();
+        for &r in map.values() {
+            *live.entry(r).or_insert(0) += 1;
+        }
+        for (&r, &cnt) in &refs {
+            assert_eq!(cnt, *live.get(&r).unwrap_or(&0), "refcount mismatch for res {r}");
+        }
+
+        // Multi-range copy piece splitting.
+        let pieces = rtv_pieces(&[(0x300, 2), (0x400, 1)], &[(0x100, 1), (0x110, 2)], 0x10);
+        assert_eq!(pieces, vec![(0x300, 0x100, 1), (0x310, 0x110, 1), (0x400, 0x120, 1)]);
+        for (dst, src, n) in pieces {
+            apply(&mut map, &mut refs, n, dst, src, 0x10);
+        }
+        assert_eq!(map.get(&0x300), Some(&1));
+        assert_eq!(map.get(&0x310), Some(&1));
+        assert_eq!(map.get(&0x400), Some(&2));
+        assert_eq!(refs[&1], 4);
+        assert_eq!(refs[&2], 2);
     }
 }

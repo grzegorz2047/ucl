@@ -70,6 +70,7 @@ fn test_mapping_observation_includes_level_group_owners() {
         texels: None,
         recycle: None,
         touch_mask: 0,
+        upload_skipped_while_unmapped: false,
     };
 
     assert_eq!(target_page_keys(&target), (vec![0x1000], vec![(0x2000, 1)]));

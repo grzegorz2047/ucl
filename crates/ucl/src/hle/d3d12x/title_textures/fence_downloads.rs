@@ -4,7 +4,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct DownloadWrite { pub(super) subresource: u32, state: D3D12_RESOURCE_STATES, writer: GpuWriter }
 
-pub(in crate::hle::d3d12x) struct ReadyDownload { pub(super) res: usize, pub(super) generation: u64, pub(super) target: usize, pub(super) format: u32, pub(super) writes: Vec<DownloadWrite>, pub(super) ticket: PendingDownload }
+pub(in crate::hle::d3d12x) struct ReadyDownload { pub(super) res: usize, pub(super) generation: u64, pub(super) target: usize, pub(super) format: u32, pub(super) writes: Vec<DownloadWrite>, pub(super) ticket: PendingDownload, pub(super) since: u64 }
 
 struct FenceDownloads { fence: ID3D12Fence, value: u64, downloads: Vec<Option<ReadyDownload>> }
 
@@ -57,6 +57,7 @@ static FENCE_DOWNLOADS: Mutex<FenceDownloadState> = Mutex::new(FenceDownloadStat
 });
 static FENCE_DOWNLOADS_CV: std::sync::Condvar = std::sync::Condvar::new();
 static DOWNLOADS_PENDING: AtomicBool = AtomicBool::new(false);
+static SCHEDULED_DOWNLOADS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static SAFE_VALUE_EPOCH: AtomicU64 = AtomicU64::new(1);
 static FENCE_WAIT_SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static FENCE_WAIT_SHUTDOWN_EVENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -70,6 +71,33 @@ static FENCE_WAIT_DEVICE_REMOVED: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_WORKER_STOPPED: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_CANCELLED: AtomicU64 = AtomicU64::new(0);
 static FENCE_WAIT_WRAPPER_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+/// Deferred-source download counters: resolved to materialized backing vs unmaterialized/dropped.
+static DOWNLOAD_DEFERRED_RESOLVED: AtomicU64 = AtomicU64::new(0);
+static DOWNLOAD_DEFERRED_NOT_MAT: AtomicU64 = AtomicU64::new(0);
+
+/// `(resolved, not_materialized)` counts for fence downloads whose source was a deferred texture.
+pub(in crate::hle::d3d12x) fn download_deferred_stats() -> (u64, u64) {
+    (
+        DOWNLOAD_DEFERRED_RESOLVED.load(Ordering::Relaxed),
+        DOWNLOAD_DEFERRED_NOT_MAT.load(Ordering::Relaxed),
+    )
+}
+
+/// Whether `res` currently has an in-flight download reservation in `SCHEDULED_DOWNLOADS`.
+/// Safe to call while holding `TEXTURES.lock()` (matches `submit_prepared_downloads` lock order:
+/// `TEXTURES` -> `SCHEDULED_DOWNLOADS`).
+pub(super) fn has_scheduled_download(res: usize) -> bool {
+    if !DOWNLOADS_PENDING.load(Ordering::Acquire)
+        && SCHEDULED_DOWNLOADS_COUNT.load(Ordering::Acquire) == 0
+    {
+        return false;
+    }
+    SCHEDULED_DOWNLOADS
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|&(r, ..)| r == res)
+}
 
 /// Terminal outcome of waiting for `safe_fence_value(fence, native)` to reach `target`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -235,7 +263,14 @@ pub(super) fn download_writes(res: usize, entry: &Entry, queue: WriterQueueId) -
 struct DownloadSnapshot { res: usize, generation: u64, target: usize, format: u32, tex: Arc<xg::Texture>, device: ID3D12Device, source: ID3D12Resource, writes: Vec<DownloadWrite>, plan: Option<TextureDownloadPlan> }
 
 pub(in crate::hle::d3d12x) struct PreparedDownloads { id: WriterQueueId, snapshots: Vec<DownloadSnapshot> }
+#[cfg(test)]
+impl PreparedDownloads {
+    pub(super) fn snapshot_len(&self) -> usize {
+        self.snapshots.len()
+    }
+}
 
+#[derive(Debug)]
 pub(in crate::hle::d3d12x) enum SubmitDownloadsError { Stale, Failed(String) }
 
 pub(super) fn download_current(entry: &Entry, generation: u64, target: usize, writes: &[DownloadWrite]) -> bool {
@@ -256,16 +291,68 @@ pub(in crate::hle::d3d12x) unsafe fn prepare_downloads(queue: *mut c_void) -> Pr
             if writes.is_empty() { return None }
             let source = ID3D12Resource::from_raw_borrowed(&(res as *mut c_void))?.clone();
             let device = ID3D12Device::from_raw_borrowed(&(entry.device as *mut c_void))?.clone();
-            Some(DownloadSnapshot { res, generation: entry.generation, target: entry.src, format: source.GetDesc().Format.0 as u32,
+            // Do NOT call `source.GetDesc()` while holding `TEXTURES`: `res_get_desc` acquires
+            // `DEFERRED` (lock order forbids nesting `DEFERRED` inside `TEXTURES`).
+            Some(DownloadSnapshot { res, generation: entry.generation, target: entry.src, format: 0,
                 tex: Arc::clone(&entry.tex), device, source, writes, plan: None })
         }).collect()
     };
     let mut snapshots = Vec::new();
+    let mut unmaterialized_writes: Vec<(usize, u64, Vec<DownloadWrite>)> = Vec::new();
     for mut snapshot in candidates {
+        if super::super::vram::is_deferred(snapshot.res) {
+            let Some(real_src) = super::super::vram::materialized_resource(snapshot.res) else {
+                let state = super::super::vram::deferred_state_name(snapshot.res);
+                DOWNLOAD_DEFERRED_NOT_MAT.fetch_add(1, Ordering::Relaxed);
+                static LOG_NOT_MAT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if LOG_NOT_MAT.fetch_add(1, Ordering::Relaxed) < 8 {
+                    crate::xlog_warn!(
+                        "D3D12.X: fence download skipped unmaterialized deferred source {:#x} (va={:#x}, state={state}, writes={}); dropping stale gpu_writers",
+                        snapshot.res,
+                        snapshot.target,
+                        snapshot.writes.len(),
+                    );
+                }
+                unmaterialized_writes.push((snapshot.res, snapshot.generation, snapshot.writes));
+                continue;
+            };
+            DOWNLOAD_DEFERRED_RESOLVED.fetch_add(1, Ordering::Relaxed);
+            snapshot.source = real_src;
+        }
+        snapshot.format = snapshot.source.GetDesc().Format.0 as u32;
         let selected: Vec<_> = snapshot.writes.iter().map(|w| (w.subresource, w.state)).collect();
         let Ok(plan) = prepare_texture_download(&snapshot.device, &snapshot.source, queue_type, Arc::clone(&snapshot.tex), snapshot.format, &selected) else { continue };
         snapshot.plan = Some(plan);
         snapshots.push(snapshot);
+    }
+    if !unmaterialized_writes.is_empty() {
+        // With no materialized backing resource there are no GPU bytes to read back; clearing the
+        // exact matching writers prevents spinning on every subsequent Signal.
+        let mut table = TEXTURES.lock().unwrap();
+        for (res, generation, writes) in unmaterialized_writes {
+            let Some(entry) = table.by_res.get_mut(&res) else { continue };
+            if entry.generation != generation {
+                continue;
+            }
+            let n = subresource_count(&entry.tex);
+            if entry.gpu_writers.is_empty() {
+                continue;
+            }
+            if entry.gpu_writers.len() != n {
+                entry.gpu_writers = vec![entry.gpu_writers.first().copied().flatten(); n];
+            }
+            for w in writes {
+                if let Some(slot) = entry.gpu_writers.get_mut(w.subresource as usize) {
+                    if *slot == Some(w.writer) {
+                        *slot = None;
+                    }
+                }
+            }
+            if entry.gpu_writers.iter().all(Option::is_none) {
+                entry.gpu_writers.clear();
+                from_memory_again(entry);
+            }
+        }
     }
     PreparedDownloads { id, snapshots }
 }
@@ -299,6 +386,7 @@ pub(in crate::hle::d3d12x) unsafe fn submit_prepared_downloads(queue: *mut c_voi
         (snapshot.res, snapshot.generation, write.writer.queue.generation, write.subresource, write.writer.epoch)
     })).collect();
     for &key in &keys { scheduled.insert(key); }
+    SCHEDULED_DOWNLOADS_COUNT.store(scheduled.len(), Ordering::Release);
     drop(scheduled);
     drop(table);
     let mut ready = Vec::new();
@@ -308,7 +396,7 @@ pub(in crate::hle::d3d12x) unsafe fn submit_prepared_downloads(queue: *mut c_voi
             Err(error) => { rollback_reservations(&keys); return Err(SubmitDownloadsError::Failed(error)) }
         };
         if let Some(error) = submitted.signal_error { rollback_reservations(&keys); return Err(SubmitDownloadsError::Failed(format!("texture download completion signal failed: {error}"))) }
-        ready.push(ReadyDownload { res: snapshot.res, generation: snapshot.generation, target: snapshot.target, format: snapshot.format, writes: snapshot.writes, ticket: submitted.ticket });
+        ready.push(ReadyDownload { res: snapshot.res, generation: snapshot.generation, target: snapshot.target, format: snapshot.format, writes: snapshot.writes, ticket: submitted.ticket, since: crate::hle::kernelx::memory_changes::now() });
     }
     Ok(ready)
 }
@@ -316,6 +404,7 @@ pub(in crate::hle::d3d12x) unsafe fn submit_prepared_downloads(queue: *mut c_voi
 pub(super) fn rollback_reservations(keys: &[(usize, u64, u64, u32, u64)]) {
     let mut scheduled = SCHEDULED_DOWNLOADS.lock().unwrap();
     for key in keys { scheduled.remove(key); }
+    SCHEDULED_DOWNLOADS_COUNT.store(scheduled.len(), Ordering::Release);
 }
 
 /// Tie already-submitted readbacks to the title fence queued immediately after them.
@@ -344,6 +433,7 @@ pub(in crate::hle::d3d12x) unsafe fn tie_downloads(fence: *mut c_void, value: u6
         for download in &downloads { for write in &download.writes {
             scheduled.insert((download.res, download.generation, write.writer.queue.generation, write.subresource, write.writer.epoch));
         } }
+        SCHEDULED_DOWNLOADS_COUNT.store(scheduled.len(), Ordering::Release);
     }
     {
         let mut state = FENCE_DOWNLOADS.lock().unwrap();
@@ -421,6 +511,9 @@ fn publish_download(download: &ReadyDownload) -> Result<bool, String> {
     let mut table = TEXTURES.lock().unwrap();
     let Some(entry) = table.by_res.get_mut(&download.res) else { return Ok(true) };
     if !download_current(entry, download.generation, download.target, &download.writes) { return Ok(true) }
+    if super::super::readback_check::enabled() {
+        super::super::readback_check::download(download.since, at, size);
+    }
     if let Some(runs) = spans {
         unsafe { pt40_publish_runs(at, &console, runs); }
     } else if !unsafe { write_changed_pages(at, &current, &console) } { return Ok(false); }
@@ -591,6 +684,7 @@ fn unschedule(download: &ReadyDownload) {
 pub(super) fn unschedule_writes(res: usize, generation: u64, writes: &[DownloadWrite]) {
     let mut scheduled = SCHEDULED_DOWNLOADS.lock().unwrap();
     for write in writes { scheduled.remove(&(res, generation, write.writer.queue.generation, write.subresource, write.writer.epoch)); }
+    SCHEDULED_DOWNLOADS_COUNT.store(scheduled.len(), Ordering::Release);
 }
 
 pub(super) fn batch_ready(blocked: &mut bool, target: u64, completed: u64) -> bool {

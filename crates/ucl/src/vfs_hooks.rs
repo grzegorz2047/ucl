@@ -569,6 +569,8 @@ unsafe extern "system" fn hk_read_file(h: *mut c_void, buf: *mut c_void, n: u32,
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_READ_FILE as F);
     if !buf.is_null() {
+        // (the kernel's access to an address the page left fails, where the title's waits for it)
+        crate::hle::kernelx::bring_back(buf as usize, n as usize);
         tex_watch::read_started(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
     }
@@ -589,6 +591,8 @@ unsafe extern "system" fn hk_read_file_ex(h: *mut c_void, buf: *mut c_void, n: u
     type F = unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *mut c_void, *const c_void) -> i32;
     let orig = orig!(O_READ_FILE_EX as F);
     if !buf.is_null() {
+        // (the kernel's access to an address the page left fails, where the title's waits for it)
+        crate::hle::kernelx::bring_back(buf as usize, n as usize);
         tex_watch::read_started(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure(buf as usize, n as usize);
     }
@@ -605,6 +609,8 @@ unsafe extern "system" fn hk_write_file(h: *mut c_void, buf: *const c_void, n: u
     type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut u32, *mut c_void) -> i32;
     let orig = orig!(O_WRITE_FILE as F);
     if !buf.is_null() {
+        // (the kernel's access to an address the page left fails, where the title's waits for it)
+        crate::hle::kernelx::bring_back(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure_read(buf as usize, n as usize);
     }
     orig(h, buf, n, written, ov)
@@ -614,6 +620,8 @@ unsafe extern "system" fn hk_write_file_ex(h: *mut c_void, buf: *const c_void, n
     type F = unsafe extern "system" fn(*mut c_void, *const c_void, u32, *mut c_void, *const c_void) -> i32;
     let orig = orig!(O_WRITE_FILE_EX as F);
     if !buf.is_null() {
+        // (the kernel's access to an address the page left fails, where the title's waits for it)
+        crate::hle::kernelx::bring_back(buf as usize, n as usize);
         crate::hle::kernelx::lazy::ensure_read(buf as usize, n as usize);
     }
     orig(h, buf, n, ov, done)
@@ -653,6 +661,7 @@ unsafe fn ensure_segments(segs: *const u64, n: u32, is_write: bool) -> Vec<usize
         if p == 0 {
             break;
         }
+        crate::hle::kernelx::bring_back(p, SYSTEM_PAGE);
         if is_write {
             tex_watch::read_started(p, SYSTEM_PAGE);
             started.push(p);

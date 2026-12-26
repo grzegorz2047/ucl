@@ -122,6 +122,12 @@ pub(super) fn forget_title_coherent_alloc(base: usize) {
     }
 }
 
+/// The title's blocks in the coherent windows, sorted, merged and apart.
+pub(super) fn title_coherent_ranges() -> Vec<(usize, usize)> {
+    let g = TITLE_COHERENT_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+    merge_ranges(&g.iter().filter(|(_, m)| !m.noaccess_only).map(|(&b, m)| (b, m.size)).collect::<Vec<_>>())
+}
+
 pub(super) fn is_readable_protect(protect: u32) -> bool {
     if protect == 0 || protect & (mem::PAGE_NOACCESS | mem::PAGE_GUARD) != 0 {
         return false;
@@ -1004,7 +1010,7 @@ unsafe fn virtual_free(addr: *mut c_void, size: usize, t: u32) -> BOOL {
             return u.free(a) as BOOL;
         }
         if t & 0x4000 != 0 && size > 0 {
-            std::ptr::write_bytes(addr as *mut u8, 0, size);
+            window_use::zero(addr as *mut u8, size);
         }
         return 1;
     }

@@ -1092,7 +1092,7 @@ impl TilePool {
         self.fenced_cooling += 1;
     }
 
-    fn return_cooled_tile(&mut self, tile: Tile) {
+    pub(super) fn return_cooled_tile(&mut self, tile: Tile) {
         if self.quarantined.contains(&tile) {
             return;
         }
@@ -1386,6 +1386,10 @@ impl TilePool {
             for _ in 0..take {
                 let t = self.free_by_heap[h].pop().unwrap();
                 out.push((h as u32, t));
+            }
+            #[cfg(test)]
+            if take > 0 {
+                POOL_REUSED_TILES_FOR_TEST.fetch_add(take as u64, std::sync::atomic::Ordering::Relaxed);
             }
             self.free_total -= take;
         }
@@ -1838,6 +1842,10 @@ impl TilePool {
                     let t = free.pop().unwrap();
                     out_normal.push((h as u32, t));
                 }
+                #[cfg(test)]
+                if take > 0 {
+                    POOL_REUSED_TILES_FOR_TEST.fetch_add(take as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 self.free_total -= take;
                 continue;
             }
@@ -2119,6 +2127,8 @@ pub(super) struct HeldUnmap {
     /// Its pages cool at once (`unmap_superseded`), or stay for `IDLE` with what they hold
     /// (`unmap_superseded_target`).
     pub(super) immediate_cool: bool,
+    /// When this unmap was first held back by an active or in-flight upload (`#4116`).
+    pub(super) put_off_since: Option<std::time::Instant>,
 }
 
 /// Total `HeldUnmap` entries across all devices' `Pages::held_unmaps`. Keeps
@@ -2207,6 +2217,11 @@ impl<T> HeldUnmapList<T> {
     pub(super) fn iter(&self) -> std::slice::Iter<'_, T> {
         self.0.iter()
     }
+
+    #[cfg(test)]
+    pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, T> {
+        self.0.iter_mut()
+    }
 }
 
 impl<T> Drop for HeldUnmapList<T> {
@@ -2286,7 +2301,7 @@ pub(super) struct Pages {
     pub(super) placeholder_heap: Option<(ID3D12Heap, u64)>,
     /// Cached `GetResourceAllocationInfo` byte sizes for 4x4 deferred placeholders keyed by
     /// `(DXGI_FORMAT, array_size)`.
-    pub(super) placeholder_size_cache: std::collections::HashMap<(i32, u16), u64>,
+    pub(super) placeholder_size_cache: std::collections::HashMap<(i32, u32, u32, u16), u64>,
     /// pages (64 KiB each) per backing pool heap
     pub(super) pool_pages: u32,
     /// idle/cooling target-pool slack cap (`UCL_TARGET_SLACK_CAP_MB`, bytes; `0` = unbounded)
@@ -3035,8 +3050,16 @@ impl Pages {
         let mut i = 0;
         while i < self.held_unmaps.0.len() {
             if all_marks_complete(&self.held_unmaps.0[i].marks, &mut completed) {
+                let key = self.held_unmaps.0[i].res.as_raw() as usize;
+                if upload_pins::is_upload_busy(key) {
+                    upload_pins::note_unmap_put_off(&mut self.held_unmaps.0[i].put_off_since);
+                    i += 1;
+                    continue;
+                }
                 let held = self.held_unmaps.swap_remove(i);
-                let key = held.res.as_raw() as usize;
+                if let Some(since) = held.put_off_since {
+                    upload_pins::note_put_off_done(since);
+                }
                 if let Some(levels) = self.targets.get_mut(&key).and_then(|target| target.levels.as_mut()) {
                     LEVEL_STATS[2].fetch_sub(levels.mapped_tiles(), std::sync::atomic::Ordering::Relaxed);
                     levels.groups.iter_mut().for_each(|group| group.3 = false);
@@ -4937,6 +4960,11 @@ unsafe fn compact_one_draining_heap(
                 Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
             };
+            if check_deferred_placeholder_enabled() {
+                let ltype = list.GetType().0;
+                check_pc_resource_not_placeholder("vram::compact", ltype, "dst", tmp_dst.as_raw() as usize);
+                check_pc_resource_not_placeholder("vram::compact", ltype, "src", tmp_src.as_raw() as usize);
+            }
             list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
             std::mem::ManuallyDrop::drop(&mut dst_loc.pResource);
             std::mem::ManuallyDrop::drop(&mut src_loc.pResource);

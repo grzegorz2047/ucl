@@ -143,6 +143,8 @@ pub struct Texture {
     pub empty: bool,
     /// D3D12_RESOURCE_DIMENSION
     dimension: u32,
+    /// DXGI_FORMAT from the console resource description
+    pub format: u32,
 }
 
 /// (log2 bytes per element, pixels per element side) of a DXGI format; None for the 96-bit
@@ -286,7 +288,7 @@ impl Texture {
                 Plane { usage, offset: at, kind }
             })
             .collect();
-        Ok(Texture { planes, main: main_at, mips, empty, dimension: dim })
+        Ok(Texture { planes, main: main_at, mips, empty, dimension: dim, format })
     }
 
     /// A 3D texture: one plane of texels, 4KB_S unless the layout names a mode or it is a UAV
@@ -319,7 +321,7 @@ impl Texture {
         let chain = Chain::new_3d(l, width as u32, height, depth, side, mips);
         let first_tail = chain.levels.iter().position(|m| m.tail.is_some()).unwrap_or(chain.levels.len());
         let s = Surface { chain, mode, bpe: 1 << e, side, width: width as u32, height, array: 1, depth, first_tail };
-        Ok(Texture { planes: vec![Plane { usage: 1, offset: 0, kind: PlaneKind::Surface(s) }], main: 0, mips, empty: false, dimension: 4 })
+        Ok(Texture { planes: vec![Plane { usage: 1, offset: 0, kind: PlaneKind::Surface(s) }], main: 0, mips, empty: false, dimension: 4, format })
     }
 
     pub fn size(&self) -> u64 {

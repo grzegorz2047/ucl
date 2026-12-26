@@ -162,3 +162,25 @@ fn slicer_console_va_distinguishes_past_end_from_unbacked_and_raw_records_flag_t
     assert!(!plain.with_raw_records(false).raw_records());
     assert!(plain.with_raw_records(true).raw_records());
 }
+
+/// Each view window has a buffer cap of its own (`UCL_VIEW_WINDOW_MB=3072,2048`): a range that
+/// ends at the cap fits, one that crosses it does not, and the next window's cap does not apply.
+#[test]
+fn ranges_are_checked_against_the_cap_of_their_own_window() {
+    const BASE: u64 = 0x20_0000_0000;
+    const K64: u64 = 0x1_0000;
+    let cap = |k: usize| match k {
+        4 => 3072u64 << 20,
+        5 => 2048 << 20,
+        _ => 1 << 32,
+    };
+    let check = |k: u64, off: u64, bytes: u64| classify_window(BASE + (k << 32) + off, bytes, BASE, 16, cap, |_| Some(0x1000));
+    for k in [4u64, 5] {
+        let end = cap(k as usize);
+        assert_eq!(check(k, end - K64, K64), None, "window {k}: up to the cap");
+        assert_eq!(check(k, end - K64, 2 * K64), Some(Reason::PastEnd), "window {k}: across the cap");
+        assert_eq!(check(k, end, K64), Some(Reason::PastEnd), "window {k}: from the cap on");
+    }
+    assert_eq!(check(4, cap(5), K64), None, "window 5's cap says nothing about window 4");
+    assert_eq!(check(6, cap(4), K64), None, "a window without a cap is whole");
+}

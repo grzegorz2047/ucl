@@ -138,10 +138,10 @@ pub fn process_memory_info() -> Option<ProcessMemoryInfo> {
 }
 
 pub(super) fn process_commit() -> Option<u64> {
-    process_memory_info().map(|m| m.private_bytes)
+    process_memory_info().map(|m| m.private_bytes).filter(|&b| b > 0)
 }
 
-fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
+pub(super) fn video_memory(raw: *mut std::ffi::c_void) -> (Option<Segment>, Option<Segment>) {
     use windows::core::Interface;
     use windows::Win32::Graphics::Direct3D12::ID3D12Device;
     use windows::Win32::Graphics::Dxgi::*;
@@ -244,23 +244,51 @@ pub(in crate::hle::d3d12x) fn active_device_dedicated_vram_bytes() -> Option<u64
     }
 }
 
-/// The commit Windows charges for the process's D3D12 heaps: both DXGI segments less the coherent
-/// UMA windows that DXGI already counts alongside `"UMA window"` on `Kind::Commit`; 0 when either
-/// DXGI segment is unknown.
-fn heap_charge(local: Option<Segment>, non_local: Option<Segment>, uma_dxgi_shared: u64) -> u64 {
+/// The commit Windows charges for the process's D3D12 heaps: each DXGI segment less the coherent
+/// UMA bytes that the driver **actually counts** in that segment (measured once before/after UMA
+/// import in `uma_windows.rs`). Per-segment saturating subtraction guarantees an over-count in one
+/// segment can never borrow from the other segment. Returns 0 when either DXGI segment is unknown.
+pub(crate) fn heap_charge(
+    local: Option<Segment>,
+    non_local: Option<Segment>,
+    uma_non_local: u64,
+    uma_local: u64,
+) -> u64 {
     match (local, non_local) {
-        (Some(l), Some(n)) => l.usage.saturating_add(n.usage).saturating_sub(uma_dxgi_shared),
+        (Some(l), Some(n)) => l
+            .usage
+            .saturating_sub(uma_local)
+            .saturating_add(n.usage.saturating_sub(uma_non_local)),
         _ => 0,
     }
 }
 
-/// Where DXGI counts coherent system-memory UMA windows: non-local on a discrete GPU, or local on
-/// a single-segment adapter (no non-local budget: an integrated GPU).
-fn uma_segment(non_local: Option<Segment>) -> Kind {
-    if non_local.is_some_and(|n| n.budget > 0) {
-        Kind::NonLocal
+/// Pure classifier for empirically measured DXGI usage deltas before/after opening a coherent UMA
+/// window of `window_bytes`. Returns `(counted_non_local, counted_local)`, or `(0, 0)` if any of
+/// the four DXGI samples is missing (`None`).
+pub(crate) fn classify_uma_dxgi_charge(
+    window_bytes: u64,
+    before_local: Option<u64>,
+    before_non_local: Option<u64>,
+    after_local: Option<u64>,
+    after_non_local: Option<u64>,
+) -> (u64, u64) {
+    let (Some(bl), Some(bnl), Some(al), Some(anl)) =
+        (before_local, before_non_local, after_local, after_non_local)
+    else {
+        return (0, 0);
+    };
+    let half = window_bytes / 2;
+    let dl = al.saturating_sub(bl);
+    let dnl = anl.saturating_sub(bnl);
+    if half == 0 {
+        (0, 0)
+    } else if dl >= half {
+        (0, window_bytes)
+    } else if dnl >= half {
+        (window_bytes, 0)
     } else {
-        Kind::Video
+        (0, 0)
     }
 }
 
@@ -292,12 +320,11 @@ fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
     let (local, non_local) = video_memory(raw);
     let uma = crate::gpu::uma::existing().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
     let (uma_non_local, uma_local) = super::real::uma_dxgi_bytes_for(device);
-    let uma_dxgi_shared = uma_non_local.saturating_add(uma_local);
     let b = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut parts = vec![
         Part { owner: "UMA window", kind: Kind::Commit, bytes: uma },
         Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: b(sparse_commit) },
-        Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(local, non_local, uma_dxgi_shared) },
+        Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(local, non_local, uma_non_local, uma_local) },
         Part { owner: "target pages", kind: Kind::Video, bytes: b(pages) },
         Part { owner: "target pools empty", kind: Kind::Video, bytes: b(empty_targets) },
         Part { owner: "target slack incl cooling", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages).saturating_sub(empty_targets)) },
@@ -315,11 +342,13 @@ fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
         Part { owner: "depth twins", kind: Kind::Video, bytes: depth_twins },
         Part { owner: "late_release", kind: Kind::Video, bytes: late_release },
         Part { owner: "other committed DEFAULT", kind: Kind::Video, bytes: other_committed_default },
-        Part { owner: "UMA window", kind: uma_segment(non_local), bytes: uma_non_local },
         Part { owner: "L0 spilled textures", kind: Kind::NonLocal, bytes: l0_spilled_textures },
         Part { owner: "texture upload staging", kind: Kind::NonLocal, bytes: texture_upload_staging },
         Part { owner: "sparse staging/readback", kind: Kind::NonLocal, bytes: b(sparse_non_local) },
     ];
+    if uma_non_local > 0 {
+        parts.push(Part { owner: "UMA window", kind: Kind::NonLocal, bytes: uma_non_local });
+    }
     if uma_local > 0 {
         parts.push(Part { owner: "UMA window (local)", kind: Kind::Video, bytes: uma_local });
     }

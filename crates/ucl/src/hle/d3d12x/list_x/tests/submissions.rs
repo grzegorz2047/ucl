@@ -9,7 +9,7 @@ fn submission_plan_preserves_segment_and_effect_order() {
             ListState {
                 write64_signals: vec![(0x1000 + i as u64, 10 + i as u64)],
                 sparse_writes: vec![(0x2000 + i, 4 + i)],
-                texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false }],
+                texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false, overwrites_whole: false }],
                 texture_transitions: vec![super::super::super::title_textures::Transition {
                     res: 0x2600 + i,
                     generation: 30 + i as u64,
@@ -31,7 +31,7 @@ fn submission_plan_preserves_segment_and_effect_order() {
     for (i, effects) in plan.effects.iter().enumerate() {
         assert_eq!(effects.write64_signals, vec![(0x1000 + i as u64, 10 + i as u64)]);
         assert_eq!(effects.sparse_writes, vec![(0x2000 + i, 4 + i)]);
-        assert_eq!(effects.texture_writes, vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false }]);
+        assert_eq!(effects.texture_writes, vec![super::super::super::title_textures::GpuWrite { res: 0x2500 + i, generation: 20 + i as u64, subresource: i as u32, level_pages_only: false, overwrites_whole: false }]);
         assert_eq!(effects.texture_transitions.iter().map(|t| t.res).collect::<Vec<_>>(), vec![0x2600 + i]);
         match effects.cpu_writes.as_slice() {
             [super::super::super::cpu_writes::Write::Immediate(va, words)] => assert_eq!((*va, words.as_slice()), (0x3000 + i, &[i as u32][..])),
@@ -265,7 +265,7 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
             pending_waits: vec![old_wait],
             write64_signals: vec![(0x4000, 4)],
             sparse_writes: vec![(0x5000, 8)],
-            texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2, level_pages_only: false }],
+            texture_writes: vec![super::super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2, level_pages_only: false, overwrites_whole: false }],
             texture_transitions: vec![super::super::super::title_textures::Transition {
                 res: 0x5600,
                 generation: 4,
@@ -285,7 +285,7 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
         state.pending_waits = vec![PendingWait { value: 9, ..old_wait }];
         state.write64_signals = vec![(0x4000, 9)];
         state.sparse_writes = vec![(0x7000, 16)];
-        state.texture_writes = vec![super::super::super::title_textures::GpuWrite { res: 0x7500, generation: 9, subresource: 3, level_pages_only: false }];
+        state.texture_writes = vec![super::super::super::title_textures::GpuWrite { res: 0x7500, generation: 9, subresource: 3, level_pages_only: false, overwrites_whole: false }];
         state.texture_transitions = vec![super::super::super::title_textures::Transition {
             res: 0x7600,
             generation: 9,
@@ -302,7 +302,7 @@ fn submission_plan_is_isolated_from_reset_and_rerecord() {
     assert_eq!(effects.waits, vec![old_wait]);
     assert_eq!(effects.write64_signals, vec![(0x4000, 4)]);
     assert_eq!(effects.sparse_writes, vec![(0x5000, 8)]);
-    assert_eq!(effects.texture_writes, vec![super::super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2, level_pages_only: false }]);
+    assert_eq!(effects.texture_writes, vec![super::super::super::title_textures::GpuWrite { res: 0x5500, generation: 4, subresource: 2, level_pages_only: false, overwrites_whole: false }]);
     assert_eq!(effects.texture_transitions, vec![super::super::super::title_textures::Transition {
         res: 0x5600,
         generation: 4,

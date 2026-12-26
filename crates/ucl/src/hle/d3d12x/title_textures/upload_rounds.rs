@@ -1,6 +1,540 @@
 //! A round of uploads before the title's submit, and retrying the ones that failed.
 use super::*;
 
+/// Upload queue timing and batch counters (`rev#4204`).
+static TITLE_QUEUE_BATCHES: AtomicU64 = AtomicU64::new(0);
+static TITLE_QUEUE_US: AtomicU64 = AtomicU64::new(0);
+static OWN_QUEUE_BATCHES: AtomicU64 = AtomicU64::new(0);
+static OWN_QUEUE_US: AtomicU64 = AtomicU64::new(0);
+static OWED_INIT_BATCHES: AtomicU64 = AtomicU64::new(0);
+static OWED_INIT_US: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static TEST_TITLE_QUEUE_UPLOADS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static TEST_OWN_QUEUE_UPLOADS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static FORCE_OWED_INIT_STAGING_FAIL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(test)]
+static SKIP_OWED_INIT_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Outer serialization lock for owed-init flushes (`rev#4207` #3): held from reading `OWED_INIT`
+/// through batch submission, clearing paid debt, and recording the max fence value in `OWN_UPLOADS`.
+/// Never nested inside `TEXTURES`, `DEFERRED`, `PAGES`, or `OWN_WAITED`; dropped before
+/// `wait_for_own_uploads`.
+static OWED_INIT_FLUSH_LOCK: Mutex<()> = Mutex::new(());
+
+const RESIDUAL_BACKOFF_MIN_MS: u64 = 1_000;
+const RESIDUAL_BACKOFF_MAX_MS: u64 = 16_000;
+
+struct ResidualBackoff {
+    next_try: Option<std::time::Instant>,
+    step_ms: u64,
+}
+
+impl ResidualBackoff {
+    const fn new() -> Self {
+        Self {
+            next_try: None,
+            step_ms: RESIDUAL_BACKOFF_MIN_MS,
+        }
+    }
+}
+
+static OWED_RESIDUAL_BACKOFF: Mutex<ResidualBackoff> = Mutex::new(ResidualBackoff::new());
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn reset_owed_residual_backoff_for_test() {
+    *OWED_RESIDUAL_BACKOFF.lock().unwrap_or_else(|e| e.into_inner()) = ResidualBackoff::new();
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_force_owed_init_staging_fail_for_test(v: bool) {
+    FORCE_OWED_INIT_STAGING_FAIL.store(v, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn set_skip_owed_init_for_test(v: bool) {
+    SKIP_OWED_INIT_FOR_TEST.store(v, Ordering::Release);
+}
+
+fn is_memory_upload_err(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("memory")
+        || lower.contains("staging")
+        || lower.contains("alloc")
+        || lower.contains("0x8007000e")
+}
+
+/// Record `(fence, value)` in `OWN_UPLOADS` preserving the maximum value per fence (`rev#4207` #3).
+pub(super) fn record_own_uploads_fence(fence: &ID3D12Fence, value: u64) {
+    let mut g = OWN_UPLOADS.lock().unwrap();
+    match g.as_mut() {
+        Some((existing, existing_v)) if existing.as_raw() == fence.as_raw() => {
+            if value > *existing_v {
+                *existing_v = value;
+            }
+        }
+        _ => *g = Some((fence.clone(), value)),
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn upload_queue_counts_for_test() -> (u64, u64) {
+    (
+        TEST_TITLE_QUEUE_UPLOADS.load(Ordering::Relaxed),
+        TEST_OWN_QUEUE_UPLOADS.load(Ordering::Relaxed),
+    )
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn reset_upload_queue_counts_for_test() {
+    TEST_TITLE_QUEUE_UPLOADS.store(0, Ordering::Relaxed);
+    TEST_OWN_QUEUE_UPLOADS.store(0, Ordering::Relaxed);
+}
+
+pub fn upload_queue_timing_summary() -> String {
+    format!(
+        "upload-q: title {} ({} ms), own {} ({} ms), owed-init {} ({} ms)",
+        TITLE_QUEUE_BATCHES.load(Ordering::Relaxed),
+        TITLE_QUEUE_US.load(Ordering::Relaxed) / 1000,
+        OWN_QUEUE_BATCHES.load(Ordering::Relaxed),
+        OWN_QUEUE_US.load(Ordering::Relaxed) / 1000,
+        OWED_INIT_BATCHES.load(Ordering::Relaxed),
+        OWED_INIT_US.load(Ordering::Relaxed) / 1000,
+    )
+}
+
+/// Submit-time initialization of `OWED_INIT` subresources for every texture written by `lists`
+/// in this submission (`rev#4204` §2–§5).
+///
+/// Strictly executes on `OWN_UPLOADS` (`upload_queue`), never on an unrelated title queue, and
+/// bypasses `gpu_written` suppression ONLY for the owed subresources.
+/// Returns `NoMemory` on the first failure when `allow_no_memory` is true so the submit can retry
+/// after reclaiming memory; if it still fails, logs, counts, keeps debt, and returns `Ready` so
+/// the title is never stopped.
+pub(in crate::hle::d3d12x) unsafe fn flush_owed_inits_for_submission(
+    queue: *mut c_void,
+    texture_writes: &[GpuWrite],
+    allow_no_memory: bool,
+) -> super::super::sparse::PreparationOutcome {
+    if texture_writes.is_empty() && !super::super::vram::any_owed_init() {
+        return super::super::sparse::PreparationOutcome::Ready;
+    }
+    #[cfg(test)]
+    if SKIP_OWED_INIT_FOR_TEST.load(Ordering::Acquire) {
+        if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+            wait_for_own_uploads(q);
+        }
+        return super::super::sparse::PreparationOutcome::Ready;
+    }
+    let mut written_failed = false;
+    let mut written_mem_failed = false;
+    let mut residual_paid_any = false;
+    let mut residual_failed_or_skipped = false;
+    {
+        // Hold `OWED_INIT_FLUSH_LOCK` from reading `OWED_INIT` through clearing paid debt and
+        // recording the max fence value in `OWN_UPLOADS` (`rev#4207` #3).
+        let _flush_guard = OWED_INIT_FLUSH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if super::super::vram::any_owed_init() {
+            // Group owed subresources per `(res, generation)` in submission order, skipping any
+            // subresource whose FIRST write in this submission overwrites it completely.
+            let mut seen_res = std::collections::BTreeSet::new();
+            let mut written_res = std::collections::BTreeSet::new();
+            let mut first_whole: std::collections::BTreeMap<usize, (bool, std::collections::BTreeSet<u32>)> =
+                std::collections::BTreeMap::new();
+            let mut first_partial: std::collections::BTreeMap<usize, (bool, std::collections::BTreeSet<u32>)> =
+                std::collections::BTreeMap::new();
+            let mut ordered_res = Vec::new();
+            // Filter to writes whose generation matches current `by_res` or `shadowed` entry so
+            // stale writes neither suppress nor prematurely clear a newer resource's debt.
+            let mut gen_ok: std::collections::BTreeSet<(usize, u64)> = std::collections::BTreeSet::new();
+            if !texture_writes.is_empty() {
+                let t = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+                for w in texture_writes {
+                    let matches = t.by_res.get(&w.res).is_some_and(|e| e.generation == w.generation)
+                        || t.shadowed.get(&w.res).is_some_and(|e| e.generation == w.generation);
+                    if matches {
+                        gen_ok.insert((w.res, w.generation));
+                    }
+                }
+            }
+            for w in texture_writes {
+                if !gen_ok.contains(&(w.res, w.generation)) || !super::super::vram::has_owed_init(w.res) {
+                    continue;
+                }
+                written_res.insert(w.res);
+                if seen_res.insert(w.res) {
+                    ordered_res.push(w.res);
+                }
+                let pw = first_partial.entry(w.res).or_default();
+                let fw = first_whole.entry(w.res).or_default();
+                if w.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                    if w.overwrites_whole && !pw.0 && pw.1.is_empty() {
+                        fw.0 = true;
+                    } else if !w.overwrites_whole {
+                        pw.0 = true;
+                    }
+                } else if w.overwrites_whole && !pw.0 && !pw.1.contains(&w.subresource) {
+                    fw.1.insert(w.subresource);
+                } else if !w.overwrites_whole {
+                    pw.1.insert(w.subresource);
+                }
+            }
+            // Leftovers (b) & (c) with `rev#4232` backoff: also flush residual owed subresources
+            // not written by this submission unless backed off after a prior failure/skip.
+            let extra_residuals: Vec<usize> = super::super::vram::owed_init_keys()
+                .into_iter()
+                .filter(|r| !seen_res.contains(r))
+                .collect();
+            if !extra_residuals.is_empty() {
+                let now = std::time::Instant::now();
+                let backed_off = OWED_RESIDUAL_BACKOFF
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .next_try
+                    .is_some_and(|until| now < until);
+                if backed_off {
+                    super::super::vram::note_owed_residual_put_off();
+                } else {
+                    for res in extra_residuals {
+                        if seen_res.insert(res) {
+                            ordered_res.push(res);
+                        }
+                    }
+                }
+            }
+
+            struct OwedJob {
+                title_key: usize,
+                upload_res: ID3D12Resource,
+                _placeholder: Option<ID3D12Resource>,
+                device: usize,
+                src: usize,
+                tex: Arc<xg::Texture>,
+                states: Vec<D3D12_RESOURCE_STATES>,
+                paged: bool,
+                va: usize,
+                est_bytes: usize,
+                needed: Vec<u32>,
+                pin: super::super::vram::UploadPinGuard,
+                is_residual: bool,
+            }
+
+            let mut jobs: Vec<OwedJob> = Vec::new();
+            for res in ordered_res {
+                let is_residual = !written_res.contains(&res);
+                let owed = super::super::vram::owed_subresources(res);
+                if owed.is_empty() {
+                    continue;
+                }
+                let (all_w, subs_w) = first_whole.get(&res).map_or((false, None), |x| (x.0, Some(&x.1)));
+                let needed: Vec<u32> = if all_w {
+                    Vec::new()
+                } else {
+                    owed.into_iter()
+                        .filter(|s| !subs_w.is_some_and(|m| m.contains(s)))
+                        .collect()
+                };
+                if needed.is_empty() {
+                    continue;
+                }
+                let meta = {
+                    let t = TEXTURES.lock().unwrap();
+                    if let Some(e) = t.by_res.get(&res) {
+                        Some((
+                            e.cpu_backed,
+                            e.unmapped,
+                            false,
+                            e.device,
+                            e.src,
+                            Arc::clone(&e.tex),
+                            e.states.clone(),
+                            e.paged,
+                            e.va,
+                        ))
+                    } else if let Some(e) = t.shadowed.get(&res) {
+                        let end = e.va.saturating_add(e.tex.size() as usize);
+                        let shares = t.shares_tiles_with_active(res, e.va, end, e.placed);
+                        Some((
+                            e.cpu_backed,
+                            e.unmapped,
+                            shares,
+                            e.device,
+                            e.src,
+                            Arc::clone(&e.tex),
+                            e.states.clone(),
+                            e.paged,
+                            e.va,
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                let Some((cpu_backed, unmapped, shadowed_shared, device, src, tex, states, paged, va)) = meta else {
+                    super::super::vram::note_owed_skip_non_cpu_backed();
+                    super::super::vram::clear_owed_subresources(res, &needed);
+                    continue;
+                };
+                if !cpu_backed {
+                    super::super::vram::note_owed_skip_non_cpu_backed();
+                    super::super::vram::clear_owed_subresources(res, &needed);
+                    continue;
+                }
+                if unmapped {
+                    super::super::vram::note_owed_skip_unmapped();
+                    if is_residual {
+                        residual_failed_or_skipped = true;
+                    }
+                    continue;
+                }
+                if shadowed_shared {
+                    super::super::vram::note_owed_skip_shadowed_shared();
+                    if is_residual {
+                        residual_failed_or_skipped = true;
+                    }
+                    continue;
+                }
+                let p = res as *mut c_void;
+                let Some(title_res) = ID3D12Resource::from_raw_borrowed(&p).cloned() else {
+                    if is_residual {
+                        residual_failed_or_skipped = true;
+                    }
+                    continue;
+                };
+                let (upload_res, placeholder) = if super::super::vram::is_deferred(res) {
+                    match super::super::vram::materialized_resource(res) {
+                        Some(real) => (real, Some(title_res)),
+                        None => {
+                            if is_residual {
+                                residual_failed_or_skipped = true;
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    (title_res, None)
+                };
+                let real_key = upload_res.as_raw() as usize;
+                let Some(pin) = super::super::vram::pin_upload_if_mapped(real_key) else {
+                    super::super::vram::note_owed_skip_unmapped();
+                    if is_residual {
+                        residual_failed_or_skipped = true;
+                    }
+                    continue;
+                };
+                let est_bytes = tex.size() as usize;
+                jobs.push(OwedJob {
+                    title_key: res,
+                    upload_res,
+                    _placeholder: placeholder,
+                    device,
+                    src,
+                    tex,
+                    states,
+                    paged,
+                    va,
+                    est_bytes,
+                    needed,
+                    pin,
+                    is_residual,
+                });
+            }
+            if !jobs.is_empty() {
+                let t0 = std::time::Instant::now();
+                let batch_pressure = effective_batch_pressure(
+                    crate::util::under_wine(),
+                    super::super::vram::host_phys_low(),
+                    super::super::governor::level(),
+                );
+                let mut queue_jobs = std::collections::VecDeque::from(jobs);
+                let mut ran_any_batch = false;
+                while !queue_jobs.is_empty() {
+                    let mut batch: Vec<OwedJob> = Vec::new();
+                    let mut batch_bytes = 0usize;
+                    let mut batch_dev = 0usize;
+                    let mut batch_is_residual: Option<bool> = None;
+                    while queue_jobs.front().is_some_and(|j| {
+                        batch_is_residual.is_none_or(|r| r == j.is_residual)
+                            && batch_fits_at(batch.len(), batch_bytes, batch_dev, j.device, j.est_bytes, batch_pressure)
+                    }) {
+                        let Some(j) = queue_jobs.pop_front() else { break };
+                        batch_is_residual = Some(j.is_residual);
+                        batch_dev = j.device;
+                        batch_bytes = batch_bytes.saturating_add(j.est_bytes);
+                        batch.push(j);
+                    }
+                    if batch.is_empty() {
+                        break;
+                    }
+                    ran_any_batch = true;
+                    let p = batch_dev as *mut c_void;
+                    let Some(dev) = ID3D12Device::from_raw_borrowed(&p) else {
+                        for job in batch {
+                            if job.is_residual {
+                                super::super::vram::note_owed_residual_failed();
+                                residual_failed_or_skipped = true;
+                            } else {
+                                written_failed = true;
+                            }
+                            drop(job.pin);
+                        }
+                        continue;
+                    };
+                    let mut items = Vec::with_capacity(batch.len());
+                    for job in &batch {
+                        let pages = if job.paged {
+                            page_map(job.va, job.tex.size() as usize, true)
+                        } else {
+                            None
+                        };
+                        items.push(texture_upload::Item {
+                            res: job.upload_res.clone(),
+                            src: job.src,
+                            tex: Arc::clone(&job.tex),
+                            states: job.states.clone(),
+                            changed: None,
+                            known: None,
+                            pages,
+                            mapped_levels: None,
+                            subresource_filter: Some(job.needed.clone()),
+                        });
+                    }
+                    let submit_res: Result<_, String> = own_work(|| {
+                        #[cfg(test)]
+                        if FORCE_OWED_INIT_STAGING_FAIL.load(Ordering::Acquire) {
+                            return Err("forced owed-init staging failure".to_string());
+                        }
+                        let own_q = upload_queue(dev, batch_dev)?;
+                        let r = submit_on_owed(dev, &own_q, &items)?;
+                        if let Some(s) = &r.2 {
+                            record_own_uploads_fence(&s.fence, s.value);
+                        }
+                        #[cfg(test)]
+                        TEST_OWN_QUEUE_UPLOADS.fetch_add(items.len() as u64, Ordering::Relaxed);
+                        Ok(r)
+                    });
+                    match submit_res {
+                        Ok((failed, _bytes, to)) => {
+                            for (idx, job) in batch.into_iter().enumerate() {
+                                if let Some((_, err)) = failed.iter().find(|(k, _)| *k == idx) {
+                                    if job.is_residual {
+                                        super::super::vram::note_owed_residual_failed();
+                                        residual_failed_or_skipped = true;
+                                    } else {
+                                        written_failed = true;
+                                        if is_memory_upload_err(err) {
+                                            written_mem_failed = true;
+                                        }
+                                    }
+                                    drop(job.pin);
+                                    static LOG_FAIL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                                    if LOG_FAIL.fetch_add(1, Ordering::Relaxed) < 8 {
+                                        crate::xlog_warn!(
+                                            "D3D12.X: owed-init upload failed for {:#x} (residual={} subs={:?}): {err}",
+                                            job.title_key,
+                                            job.is_residual,
+                                            job.needed
+                                        );
+                                    }
+                                } else {
+                                    if let Some(ref receipt) = to {
+                                        job.pin.finish_with_fence(receipt.queue, &receipt.fence, receipt.value);
+                                    }
+                                    super::super::vram::clear_owed_subresources(job.title_key, &job.needed);
+                                    if !super::super::vram::has_owed_init(job.title_key) {
+                                        super::super::vram::deferred_uploaded_whole(job.title_key);
+                                    }
+                                    if job.is_residual {
+                                        super::super::vram::note_owed_residual_ok();
+                                        residual_paid_any = true;
+                                    } else {
+                                        super::super::vram::note_owed_init_ok();
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let is_mem = is_memory_upload_err(&err);
+                            for job in batch {
+                                if job.is_residual {
+                                    super::super::vram::note_owed_residual_failed();
+                                    residual_failed_or_skipped = true;
+                                } else {
+                                    written_failed = true;
+                                    if is_mem {
+                                        written_mem_failed = true;
+                                    }
+                                }
+                                drop(job.pin);
+                            }
+                            static LOG_ERR: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                            if LOG_ERR.fetch_add(1, Ordering::Relaxed) < 8 {
+                                crate::xlog_warn!("D3D12.X: owed-init batch failed: {err}");
+                            }
+                        }
+                    }
+                }
+                if ran_any_batch {
+                    OWED_INIT_BATCHES.fetch_add(1, Ordering::Relaxed);
+                    OWED_INIT_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
+                }
+            }
+            if residual_paid_any || residual_failed_or_skipped {
+                let now = std::time::Instant::now();
+                let mut bo = OWED_RESIDUAL_BACKOFF.lock().unwrap_or_else(|e| e.into_inner());
+                if residual_paid_any {
+                    bo.step_ms = RESIDUAL_BACKOFF_MIN_MS;
+                    bo.next_try = residual_failed_or_skipped
+                        .then(|| now + std::time::Duration::from_millis(RESIDUAL_BACKOFF_MIN_MS));
+                } else {
+                    let delay = bo.step_ms.clamp(RESIDUAL_BACKOFF_MIN_MS, RESIDUAL_BACKOFF_MAX_MS);
+                    bo.next_try = Some(now + std::time::Duration::from_millis(delay));
+                    bo.step_ms = delay.saturating_mul(2).min(RESIDUAL_BACKOFF_MAX_MS);
+                }
+            }
+            // Leftover (a) (`rev#4215`): clear subresources this submission will overwrite while
+            // still holding `OWED_INIT_FLUSH_LOCK` so a concurrent queue cannot initialize stale
+            // CPU bytes over the GPU result between flush and `publish_submission_effects`.
+            // Also clear failed partial-write target subresources (counting unpaid once) while
+            // leaving any other unwritten subresources of `w.res` owed for retry.
+            let proceeding_to_submit = !(allow_no_memory && written_mem_failed);
+            if proceeding_to_submit && !texture_writes.is_empty() && super::super::vram::any_owed_init() {
+                for (res, (all_w, subs_w)) in &first_whole {
+                    if *all_w {
+                        super::super::vram::clear_owed_all_for_submitted_write(*res, true);
+                    } else if !subs_w.is_empty() {
+                        let subs_vec: Vec<u32> = subs_w.iter().copied().collect();
+                        super::super::vram::clear_owed_subresources_for_submitted_write(*res, &subs_vec, true);
+                    }
+                }
+                for w in texture_writes {
+                    if w.overwrites_whole || !gen_ok.contains(&(w.res, w.generation)) {
+                        continue;
+                    }
+                    if w.subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES {
+                        super::super::vram::clear_owed_all_for_submitted_write(w.res, false);
+                    } else {
+                        super::super::vram::clear_owed_subresources_for_submitted_write(w.res, &[w.subresource], false);
+                    }
+                }
+            }
+        }
+    }
+    // Always wait on `OWN_UPLOADS` when this submission writes textures — even on early returns
+    // where another thread just finished uploading and clearing the debt (`rev#4207` #3).
+    if let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&queue) {
+        wait_for_own_uploads(q);
+    }
+    if written_failed {
+        if allow_no_memory && written_mem_failed {
+            return super::super::sparse::PreparationOutcome::NoMemory;
+        }
+        super::super::vram::note_owed_init_failed();
+    }
+    super::super::sparse::PreparationOutcome::Ready
+}
+
 /// The uploads on UCL's own queue (its fence, the last value): each of the title's queues waits for
 /// them before its next lists (on the GPU; that queue waits for nothing of the title's).
 pub(super) static OWN_UPLOADS: Mutex<Option<(ID3D12Fence, u64)>> = Mutex::new(None);
@@ -43,6 +577,11 @@ pub(super) unsafe fn written_pages(src: usize, size: usize) -> Vec<usize> {
     }
     LOOKING.store(was, Ordering::Release);
     out
+}
+
+/// The pages of `[at, at + len)` in the write watch; they stay in it. None: it cannot be read.
+pub(crate) unsafe fn written_still(at: usize, len: usize) -> Option<Vec<usize>> {
+    written_pages_checked(at, len).map(|w| w.0)
 }
 
 /// Like [`written_pages`], returning `Some((pages, page_size))` iff every `GetWriteWatch(0)`
@@ -518,15 +1057,39 @@ fn settle_global_refused_unclamps(
 /// owns its own state and is left alone. Returns the textures made pending.
 pub(super) fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> Vec<usize> {
     let mut added = Vec::new();
+    let mut revived_added = false;
     for &(resource, generation) in keys {
-        let Some(entry) = table.by_res.get_mut(&resource) else { continue };
-        if entry.generation == generation && entry.cpu_backed && !entry.gpu_written && !entry.pending {
-            entry.pending = true;
-            added.push(resource);
+        if let Some(entry) = table.by_res.get_mut(&resource) {
+            if entry.generation == generation && entry.cpu_backed && !entry.gpu_written && !entry.pending {
+                entry.pending = true;
+                added.push(resource);
+            }
+        } else if let Some((va, end, placed, eligible)) = table.shadowed.get(&resource).map(|e| {
+            (
+                e.va,
+                e.va.saturating_add(e.tex.size() as usize),
+                e.placed,
+                e.generation == generation
+                    && e.cpu_backed
+                    && !e.gpu_written
+                    && !e.unmapped
+                    && e.revived_while_shadowed,
+            )
+        }) {
+            if eligible && !table.shares_tiles_with_active(resource, va, end, placed) {
+                if let Some(entry) = table.shadowed.get_mut(&resource) {
+                    entry.pending = true;
+                }
+                table.revived_shadowed_res.insert(resource);
+                revived_added = true;
+            }
         }
     }
     for &resource in &added {
         table.pending_res.insert(resource);
+    }
+    if revived_added {
+        SHADOWED_REVIVED.store(table.revived_shadowed_res.len(), Ordering::Release);
     }
     added
 }
@@ -536,6 +1099,46 @@ pub(super) fn requeue_generations(table: &mut Table, keys: &[(usize, u64)]) -> V
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, title: Option<&ID3D12CommandQueue>) {
     upload_all_with_scanned(todo, dirty, page, title, false, &[]);
+}
+
+/// Re-check deferred `unmap_levels` entries whose upload pins and fences have cleared: unmap only
+/// levels that are still all-zero in live title memory.
+unsafe fn drain_pending_level_unmaps() {
+    let ready = super::super::vram::take_ready_pending_level_unmaps();
+    if ready.is_empty() {
+        return;
+    }
+    for item in ready {
+        let info = {
+            let t = TEXTURES.lock().unwrap();
+            t.by_res
+                .get(&item.title_key)
+                .filter(|e| e.cpu_backed && !e.gpu_written && !e.unmapped)
+                .map(|e| (e.va, e.src, e.paged, Arc::clone(&e.tex)))
+        };
+        let Some((va, src, paged, tex)) = info else {
+            continue;
+        };
+        let size = tex.size() as usize;
+        let pages = if paged { page_map(va, size, false) } else { None };
+        let still_zero: Vec<u32> = (0..64u32)
+            .filter(|&l| (item.zero_mask & (1u64 << l)) != 0)
+            .filter(|&l| {
+                let (from, to) = level_part(&tex, l);
+                if from >= to || to > size {
+                    return false;
+                }
+                texture_upload::range_all_zero(
+                    pages.as_deref(),
+                    src.saturating_add(from),
+                    to - from,
+                )
+            })
+            .collect();
+        if !still_zero.is_empty() {
+            super::super::vram::unmap_levels_for(item.title_key, &item.res, &still_zero, 0);
+        }
+    }
 }
 
 /// Same as `upload_all`, given whether the current submit executed a write-watch `look` and the
@@ -549,6 +1152,7 @@ pub(super) unsafe fn upload_all_with_scanned(
     scanned_runs: &[(usize, usize)],
 ) {
     static N: AtomicU64 = AtomicU64::new(0);
+    drain_pending_level_unmaps();
     if todo.is_empty() {
         return;
     }
@@ -774,6 +1378,7 @@ pub(super) unsafe fn upload_all_with_scanned(
         let mut planned: Vec<PlannedUploadItem> = Vec::new();
         let mut title_keys: Vec<usize> = Vec::new();
         let mut generations: Vec<u64> = Vec::new();
+        let mut batch_pins: Vec<super::super::vram::UploadPinGuard> = Vec::new();
         // (item index, raw res, generation, uploaded bytes, source had any non-zero byte)
         let mut fallback_meta: Vec<(usize, usize, u64, u64, bool)> = Vec::new();
         // (item index, title placeholder key) whose `whole_upload_due` flag clears only after `submit_on` succeeds
@@ -781,13 +1386,22 @@ pub(super) unsafe fn upload_all_with_scanned(
         // (item index, placement key) whose `refused_min_mip` SRV unclamp queues only after `submit_on` succeeds
         let mut refused_unclamp_keys: Vec<(usize, usize)> = Vec::new();
         let (mut bytes, mut device) = (0usize, 0usize);
-        while todo.front().is_some_and(|g| batch_fits_at(items.len(), bytes, device, g.d.device, g.bytes, batch_pressure)) {
+        let mut batch_force_own: Option<bool> = None;
+        while todo.front().is_some_and(|g| {
+            let f_own = super::super::vram::deferred_needs_own_queue_upload(g.d.res.as_raw() as usize);
+            batch_force_own.is_none_or(|b| b == f_own)
+                && batch_fits_at(items.len(), bytes, device, g.d.device, g.bytes, batch_pressure)
+        }) {
             if seen == 0 {
                 seen = look_ahead(&mut todo);
             }
             let Some(mut g) = todo.pop_front() else { break };
             seen -= 1;
             let title_key = g.d.res.as_raw() as usize;
+            let f_own = super::super::vram::deferred_needs_own_queue_upload(title_key);
+            if batch_force_own.is_none() {
+                batch_force_own = Some(f_own);
+            }
             if is_entry_gpu_written(title_key) {
                 if let Some(key) = take_pending_refused_unclamp(title_key, g.d.generation) {
                     super::super::vram::enqueue_pending_deferred_rewrite(key);
@@ -839,6 +1453,13 @@ pub(super) unsafe fn upload_all_with_scanned(
                 }
             }
             let real_key = upload_res.as_raw() as usize;
+            // Atomically check `target.mapped` AND pin `real_key` under `PAGES` (lock order
+            // `PAGES -> PINS`). If unmapped, mark `known` unknown and skip without pushing to
+            // `RETRY` — `vram::remap_if_unmapped_inner` re-queues a whole upload on remap.
+            let Some(item_pin) = super::super::vram::pin_upload_if_mapped(real_key) else {
+                texture_upload::unknown(&d.known);
+                continue;
+            };
             #[cfg(test)]
             if let Some(hook) = TEST_AFTER_DEFERRED_RESOLVE.with(|c| c.borrow_mut().take()) {
                 hook(title_key, real_key);
@@ -858,7 +1479,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                     } else {
                         0
                     };
-                    let mapped = map_levels_found_checked(&upload_res, f);
+                    let mapped = map_levels_found_checked(title_key, &upload_res, f);
                     if retry && mapped.refused_budget {
                         note_level_map_refused_with_priority(
                             title_key,
@@ -945,6 +1566,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 && n >= 4 * PAGE;
             title_keys.push(title_key);
             generations.push(d.generation);
+            batch_pins.push(item_pin);
             planned.push(PlannedUploadItem {
                 title_key,
                 real_key,
@@ -953,7 +1575,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 suppressed_gpu_written: false,
             });
             hashes_fresh.push(item_hashes_fresh);
-            items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels });
+            items.push(texture_upload::Item { res: upload_res, src: d.src, tex: d.tex, states: d.states, changed, known: Some(Arc::clone(&d.known)), pages: d.pages, mapped_levels, subresource_filter: None });
             known.push(d.known);
         }
         if items.is_empty() {
@@ -964,33 +1586,55 @@ pub(super) unsafe fn upload_all_with_scanned(
         let t_submit = std::time::Instant::now();
         let _send = super::super::texture_cost::part(super::super::texture_cost::Part::Send);
         // (`submit_on` waits for the tile mappings made before it: the level pages mapped above too)
-        let resolved_title_q = match &cached_title_q {
-            Some((d, q)) if *d == device => q.as_ref(),
-            _ => cached_title_q.insert((device, title_queue_for(dev, title))).1.as_ref(),
+        let force_own_batch = batch_force_own == Some(true);
+        let resolved_title_q = if force_own_batch {
+            None
+        } else {
+            match &cached_title_q {
+                Some((d, q)) if *d == device => q.as_ref(),
+                _ => cached_title_q.insert((device, title_queue_for(dev, title))).1.as_ref(),
+            }
         };
+        let t_q = std::time::Instant::now();
         let done = own_work(|| match resolved_title_q {
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
                 let title_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendTitle);
                 wait_for_own_uploads(q);
                 drop(title_time);
-                submit_on_planned(dev, q, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)
+                let r = submit_on_planned(dev, q, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen);
+                if r.is_ok() {
+                    TITLE_QUEUE_BATCHES.fetch_add(1, Ordering::Relaxed);
+                    TITLE_QUEUE_US.fetch_add(t_q.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    #[cfg(test)]
+                    TEST_TITLE_QUEUE_UPLOADS.fetch_add(items.len() as u64, Ordering::Relaxed);
+                }
+                r
             }
-            // not from a compute or copy queue: on UCL's own, which the title's queues wait for
+            // not from a compute or copy queue, or already-materialized owed/whole init: on UCL's own,
+            // which the title's queues wait for
             None => {
                 let own_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendOwn);
                 let queue = upload_queue(dev, device)?;
                 drop(own_time);
                 let r = submit_on_planned(dev, &queue, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen)?;
                 if let Some(s) = &r.2 {
-                    *OWN_UPLOADS.lock().unwrap() = Some((s.fence.clone(), s.value));
+                    record_own_uploads_fence(&s.fence, s.value);
                 }
+                OWN_QUEUE_BATCHES.fetch_add(1, Ordering::Relaxed);
+                OWN_QUEUE_US.fetch_add(t_q.elapsed().as_micros() as u64, Ordering::Relaxed);
+                #[cfg(test)]
+                TEST_OWN_QUEUE_UPLOADS.fetch_add(items.len() as u64, Ordering::Relaxed);
                 Ok(r)
             }
         });
         // (what did not go up is not what the PC texture holds: as a whole at its next write)
         match done {
             Ok((failed, bytes, to)) => {
+                #[cfg(test)]
+                if bytes > 0 {
+                    TEST_UPLOADED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
+                }
                 // Post-fill ABA guard: for any `hashes_fresh` item whose copied pages (dirty and
                 // clean 64 KiB block neighbors alike) skipped re-hashing inside `fill`, run one
                 // non-reset `GetWriteWatch(0)` over the exact bounding span `[watch_base,
@@ -1085,7 +1729,28 @@ pub(super) unsafe fn upload_all_with_scanned(
                         && !failed.iter().any(|f| f.0 == idx)
                         && items[idx].mapped_levels != Some(0)
                     {
-                        super::super::vram::deferred_uploaded_whole(key);
+                        // `rev#4207` #8: clear only subresources covered by `mapped_levels`, so
+                        // levels mapped after the plan keep their OWED_INIT debt.
+                        let mips = (items[idx].tex.mips as u32).max(1);
+                        let subs = subresource_count(&items[idx].tex) as u32;
+                        match items[idx].mapped_levels {
+                            None => {
+                                super::super::vram::clear_owed_all(key);
+                                super::super::vram::deferred_uploaded_whole(key);
+                            }
+                            Some(mask) => {
+                                let sent: Vec<u32> = (0..subs)
+                                    .filter(|s| {
+                                        let m = s % mips;
+                                        m < 64 && (mask & (1u64 << m)) != 0
+                                    })
+                                    .collect();
+                                super::super::vram::clear_owed_subresources(key, &sent);
+                                if !super::super::vram::has_owed_init(key) {
+                                    super::super::vram::deferred_uploaded_whole(key);
+                                }
+                            }
+                        }
                     }
                 }
                 if !refused_unclamp_keys.is_empty() {
@@ -1109,23 +1774,40 @@ pub(super) unsafe fn upload_all_with_scanned(
                             w
                         }
                     };
-                    for (k, it) in items
+                    for (k, (it, pin)) in items
                         .iter()
+                        .zip(batch_pins.into_iter())
                         .enumerate()
-                        .filter(|(k, _)| !planned[*k].suppressed_gpu_written && !failed.iter().any(|f| f.0 == *k))
                     {
+                        if planned[k].suppressed_gpu_written || failed.iter().any(|f| f.0 == k) {
+                            drop(pin);
+                            continue;
+                        }
+                        pin.finish_with_fence(to.queue, &to.fence, to.value);
                         // (UCL's own queue waits for none of the title's)
                         if texture_upload::sent(&known[k], it.changed.as_deref(), &to, if to.queue == waited { 0 } else { waited }) {
                             AGAIN.lock().unwrap().insert(title_keys[k]);
                         }
+                        if maybe_revived_fast(title_keys[k]) {
+                            note_revived_refresh_upload(title_keys[k]);
+                        }
                     }
                     // Batches returning `to == None` submitted no GPU copies (`pieces.is_empty()`),
-                    // so only submissions with a real fence receipt update fallback upload counters.
-                    if !fallback_meta.is_empty() {
+                    // so only submissions with a real fence receipt update fallback upload counters
+                    // or small_tex coverer-written diagnostics.
+                    let track_coverers = HAS_TRACKED_COVERERS.load(Ordering::Relaxed);
+                    if !fallback_meta.is_empty() || track_coverers {
                         let mut t = TEXTURES.lock().unwrap();
                         for (idx, res_raw, generation, sent_bytes, nonzero) in fallback_meta {
                             if !planned[idx].suppressed_gpu_written && !failed.iter().any(|f| f.0 == idx) {
                                 t.record_fallback_upload(res_raw, generation, sent_bytes, nonzero);
+                            }
+                        }
+                        if track_coverers {
+                            for (k, (&res_raw, &gen)) in title_keys.iter().zip(&generations).enumerate() {
+                                if !planned[k].suppressed_gpu_written && !failed.iter().any(|f| f.0 == k) {
+                                    t.note_entry_written(res_raw, gen);
+                                }
                             }
                         }
                     }
@@ -1166,6 +1848,7 @@ pub(super) unsafe fn upload_all_with_scanned(
                 );
             }
         }
+        drain_pending_level_unmaps();
     }
 }
 
@@ -1182,9 +1865,26 @@ thread_local! {
     pub(super) static TEST_AFTER_DEFERRED_RESOLVE: std::cell::RefCell<Option<Box<dyn FnOnce(usize, usize)>>> = const { std::cell::RefCell::new(None) };
 }
 
+/// Snapshot of resource keys currently waiting in `RETRY` (for read-only SRV census).
+pub(super) fn retry_res_set() -> std::collections::HashSet<usize> {
+    RETRY.lock().unwrap().iter().map(|&(_, res, _)| res).collect()
+}
+
 /// textures of batches that could not be uploaded, with their registration generation, and when
 /// they are tried again
 static RETRY: Mutex<Vec<(std::time::Instant, usize, u64)>> = Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_UPLOADED_BYTES: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+pub(super) fn retry_len_for_test() -> usize {
+    RETRY.lock().unwrap().len()
+}
+
+#[cfg(test)]
+pub(super) fn uploaded_bytes_for_test() -> u64 {
+    TEST_UPLOADED_BYTES.load(Ordering::Relaxed)
+}
 const RETRY_AFTER: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Those whose time has come are to be uploaded as a whole, like new ones: each still at the
@@ -1257,7 +1957,8 @@ pub unsafe fn upload_and_wait(dev: &ID3D12Device, queue: &ID3D12CommandQueue, re
     if mem.len() < tex.size() as usize {
         return Err(format!("{} bytes of {}", mem.len(), tex.size()));
     }
-    let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None, mapped_levels: None };
+    let _pin = super::super::vram::pin_upload(res.as_raw() as usize);
+    let item = texture_upload::Item { res: res.clone(), src: mem.as_ptr() as usize, tex, states, changed, known: None, pages: None, mapped_levels: None, subresource_filter: None };
     let (failed, job, _) = own_work(|| texture_upload::submit(dev, queue, &[item]))?;
     texture::wait(dev, queue)?;
     job.into_iter().for_each(texture_upload::give_back);

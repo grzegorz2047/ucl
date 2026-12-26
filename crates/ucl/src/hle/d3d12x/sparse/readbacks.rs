@@ -4,7 +4,8 @@ use super::*;
 
 /// A copy back on `State::rbq`: its list, its readback buffer, the `rb_fence` value it waits
 /// for, the `rbq` fence value that marks it done, and the copies into the title's memory
-/// (window address, offset in `buf`, bytes, `TileEntry::gen` of the address's tile then:
+/// (window address, offset in `buf`, bytes, `TileEntry::gen` of the address's tile then,
+/// whether the bytes are from tracked GPU writes so changed CPU chunks may be overwritten:
 /// `State::copy_back`).
 pub(super) struct RbJob {
     pub(super) alloc: ID3D12CommandAllocator,
@@ -14,7 +15,7 @@ pub(super) struct RbJob {
     pub(super) cap: usize,
     pub(super) rb_v: u64,
     pub(super) done_v: u64,
-    pub(super) copies: Vec<(usize, usize, usize, u32)>,
+    pub(super) copies: Vec<(usize, usize, usize, u32, bool)>,
     /// the type of queue `list` is for (a copy back runs on the title's own queue)
     pub(super) ty: D3D12_COMMAND_LIST_TYPE,
     /// the title queue's fences for it (`State::rb_queue_fences`): the first reaches `rb_v` when
@@ -179,7 +180,7 @@ impl ReadbackQueue {
         }
         self.rb_jobs.iter().any(|job| {
             job.ran_link_epoch < cur_epoch
-                && job.copies.iter().any(|&(va, _, _, _)| (va & !(TILE - 1)) == w)
+                && job.copies.iter().any(|&(va, _, _, _, _)| (va & !(TILE - 1)) == w)
         })
     }
 
@@ -394,6 +395,86 @@ pub(super) struct RbChunk {
     pub(super) va: usize,
     pub(super) len: usize,
     pub(super) gen: u32,
+    pub(super) gpu_written: bool,
+}
+
+pub(super) fn parse_land_shader_copies_enabled(raw: Option<&str>) -> bool {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LAND_SHADER_COPIES_OVERRIDE: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Opt-in flag (`UCL_LAND_SHADER_COPIES=1`, default OFF): after a submit, read back pool-copy
+/// tiles (`mapped`, `e.src != 0`) asked in `MIRROR_WRITE_ASKS` with `gpu_written = false` so
+/// shader-written copies land in the title's CPU page without clobbering changed 64 B CPU chunks.
+pub(super) fn land_shader_copies_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(ov) = TEST_LAND_SHADER_COPIES_OVERRIDE.with(|c| c.get()) {
+        return ov;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let raw = std::env::var("UCL_LAND_SHADER_COPIES").ok();
+        let on = parse_land_shader_copies_enabled(raw.as_deref());
+        if on {
+            crate::xlog_info!(
+                "sparse: UCL_LAND_SHADER_COPIES=1 (shader-written pool copies read back with gpu_written=false)"
+            );
+        }
+        on
+    })
+}
+
+/// True when `UCL_LAND_SHADER_COPIES=1` and this thread's submit preparation recorded shader
+/// write asks (`MIRROR_WRITE_ASKS`).
+pub fn has_shader_copy_readbacks() -> bool {
+    land_shader_copies_enabled() && has_shader_writes_asked()
+}
+
+/// Subtract sorted non-overlapping `cover` ranges from sorted non-overlapping `src` ranges.
+pub(super) fn subtract_sorted_ranges(
+    src: &[(usize, usize)],
+    cover: &[(usize, usize)],
+) -> Vec<(usize, usize)> {
+    if src.is_empty() || cover.is_empty() {
+        return src.to_vec();
+    }
+    let mut out = Vec::with_capacity(src.len());
+    let mut ci = 0usize;
+    for &(sa, sn) in src {
+        if sn == 0 {
+            continue;
+        }
+        let mut cur = sa;
+        let send = sa.saturating_add(sn);
+        while ci < cover.len() && cover[ci].0.saturating_add(cover[ci].1) <= cur {
+            ci += 1;
+        }
+        let mut j = ci;
+        while j < cover.len() && cur < send {
+            let ca = cover[j].0;
+            let cend = ca.saturating_add(cover[j].1);
+            if ca >= send {
+                break;
+            }
+            if ca > cur {
+                out.push((cur, ca - cur));
+            }
+            cur = cur.max(cend);
+            j += 1;
+        }
+        if cur < send {
+            out.push((cur, send - cur));
+        }
+    }
+    out
 }
 
 pub(super) struct AsyncReadbackPlan {
@@ -571,6 +652,7 @@ impl State {
                             );
                             if landed.wrote_page {
                                 tile_sent_changed = true;
+                                crate::hle::kernelx::page_log::gpu_landed(pg, here + (pg - t));
                                 if deep_stats && self.own_pages.len() < OWN_PAGES_MAX {
                                     self.own_pages.push(here + (pg - t));
                                 }
@@ -654,6 +736,7 @@ impl State {
         // (a chunk the title's CPU wrote since it was last sent keeps its state: it goes up with the
         // next look, with this value in it)
         let clean = sync_sent && self.chunk_clean(va);
+        crate::hle::kernelx::page_log::small_write("immediate", va, cpu, value, bytes & 0x7f);
         match bytes & 0x7f {
             4 => (*(cpu as *const std::sync::atomic::AtomicU32)).store(value as u32, Ordering::Release),
             8 if bytes & IMM_KEEP_MAX != 0 => {
@@ -808,9 +891,10 @@ impl State {
                 }
                 ReadyJob::Rb(mut job) => {
                     let copies = std::mem::take(&mut job.copies);
-                    for &(dst, off, len, gen) in &copies {
-                        // (the lists' own GPU writes, `readback_after_execute`)
-                        self.copy_back(job.ptr, dst, off, len, gen, true);
+                    for &(dst, off, len, gen, gpu_written) in &copies {
+                        // (tracked GPU writes land with `gpu_written=true`; shader-written pool
+                        // copies land with `gpu_written=false` so changed 64 B CPU chunks stay)
+                        self.copy_back(job.ptr, dst, off, len, gen, gpu_written);
                     }
                     TILE_WORK[3].fetch_add(copies.iter().map(|c| c.2 as u64).sum(), Ordering::Relaxed);
                     RB_PENDING.fetch_sub(1, Ordering::Release);
@@ -1239,12 +1323,12 @@ pub(super) unsafe fn submit_async_readback_inner(
                 let first = batch[ci];
                 let first_off = off;
                 let mut run_len = first.len;
-                job.copies.push((first.va, off, first.len, first.gen));
+                job.copies.push((first.va, off, first.len, first.gen, first.gpu_written));
                 off += first.len;
                 let mut cj = ci + 1;
                 while cj < batch.len() && batch[cj].win == first.win && batch[cj].va == first.va + run_len {
                     let c = batch[cj];
-                    job.copies.push((c.va, off, c.len, c.gen));
+                    job.copies.push((c.va, off, c.len, c.gen, c.gpu_written));
                     run_len += c.len;
                     off += c.len;
                     cj += 1;
@@ -1271,7 +1355,7 @@ pub(super) unsafe fn submit_async_readback_inner(
                 // Do not publish copies whose command list never executed; stale staging bytes
                 // would otherwise land in CPU memory once the fence passes. Keep their tiles
                 // tracked on `ImmJob` until the title fence retires.
-                for &(va, _, _, _) in &job.copies {
+                for &(va, _, _, _, _) in &job.copies {
                     extra_write_tiles.push(va & !(TILE - 1));
                 }
                 extra_dirty = true;
@@ -1327,10 +1411,15 @@ pub(super) unsafe fn submit_async_readback_inner(
 }
 
 pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State>>, queue: &ID3D12CommandQueue, ranges: &[(usize, usize)], imms: &[(usize, u64, u8)]) {
-    if ranges.is_empty() && imms.is_empty() {
+    let is_global = std::ptr::eq(state_lock, &STATE);
+    let shader_ranges = if is_global && land_shader_copies_enabled() {
+        shader_writes_asked()
+    } else {
+        Vec::new()
+    };
+    if ranges.is_empty() && imms.is_empty() && shader_ranges.is_empty() {
         return;
     }
-    let is_global = std::ptr::eq(state_lock, &STATE);
     // Read `RAN_BEHIND` before locking `STATE` (leaf lock). Callers hold `queue`'s submit lease
     // across `ExecuteCommandLists` and `readback_after_execute`, so no concurrent wait on `queue`
     // can advance `RAN_BEHIND` in between.
@@ -1356,7 +1445,7 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
             let (ran_behind, ran_link_epoch) = ran_behind_entry
                 .filter(|&(gen, _, _)| gen == s.generation)
                 .map_or((0, 0), |(_, v, epoch)| (v, epoch));
-            s.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch)
+            s.prepare_after_execute_with_shader_copies(queue, ranges, imms, &shader_ranges, ran_behind, ran_link_epoch)
         }
     };
     if need_sync_gate {
@@ -1373,7 +1462,7 @@ pub(super) unsafe fn readback_after_execute_with(state_lock: &Mutex<Option<State
                 let (ran_behind, ran_link_epoch) = ran_behind_entry
                     .filter(|&(gen, _, _)| gen == s.generation)
                     .map_or((0, 0), |(_, v, epoch)| (v, epoch));
-                s.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch)
+                s.prepare_after_execute_with_shader_copies(queue, ranges, imms, &shader_ranges, ran_behind, ran_link_epoch)
             } else {
                 (None, Vec::new())
             }
@@ -1558,6 +1647,18 @@ impl State {
         ran_behind: u64,
         ran_link_epoch: u64,
     ) -> (Option<AsyncReadbackPlan>, Vec<RbJob>) {
+        self.prepare_after_execute_with_shader_copies(queue, ranges, imms, &[], ran_behind, ran_link_epoch)
+    }
+
+    pub(super) unsafe fn prepare_after_execute_with_shader_copies(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        ranges: &[(usize, usize)],
+        imms: &[(usize, u64, u8)],
+        shader_ranges: &[(usize, usize)],
+        ran_behind: u64,
+        ran_link_epoch: u64,
+    ) -> (Option<AsyncReadbackPlan>, Vec<RbJob>) {
         let s = self;
         let mut last_wi: Option<usize> = None;
         let mut filtered: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
@@ -1612,7 +1713,19 @@ impl State {
             merged.extend(imm_ranges);
             merged = merge_ranges(&mut merged);
         }
-        if merged.is_empty() && pending_imm.is_empty() {
+        let shader_only: Vec<(usize, usize)> = if shader_ranges.is_empty() {
+            Vec::new()
+        } else {
+            let mut shader_filtered: Vec<(usize, usize)> = Vec::with_capacity(shader_ranges.len());
+            for &(a, n) in shader_ranges {
+                if n > 0 && s.window_index_cached(a, &mut last_wi).is_some() {
+                    shader_filtered.push((a, n));
+                }
+            }
+            let shader_merged = merge_ranges(&mut shader_filtered);
+            subtract_sorted_ranges(&shader_merged, &merged)
+        };
+        if merged.is_empty() && pending_imm.is_empty() && shader_only.is_empty() {
             return (None, Vec::new());
         }
         // Collect page-view write notices BEFORE deciding pool-tile copies (independently of
@@ -1671,10 +1784,54 @@ impl State {
                     let win_len = s.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
                     let to_win_end = (s.windows[wi].0 + win_len) - cur;
                     let chunk = (n - at).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
-                    batches.last_mut().expect("batch").push(RbChunk { win: lwi, va: cur, len: chunk, gen });
+                    batches.last_mut().expect("batch").push(RbChunk { win: lwi, va: cur, len: chunk, gen, gpu_written: true });
                     if has_overlap_imm {
                         copied_tiles.insert(tile);
                     }
+                    used += chunk;
+                    at += chunk;
+                }
+            }
+            // Opt-in `UCL_LAND_SHADER_COPIES=1`: read back shader-written pool copies (`mapped`,
+            // `e.src != 0`) with `gpu_written = false` so changed 64 B CPU chunks stay intact and
+            // page-view tiles are never read back.
+            for &(a, n) in &shader_only {
+                let mut at = 0usize;
+                while at < n {
+                    let cur = a + at;
+                    let tile = cur & !(TILE - 1);
+                    let Some(wi) = s.window_index_cached(cur, &mut last_wi) else { break };
+                    let to_tile_end = (tile + TILE) - cur;
+                    let Some((gen, not_before)) = s
+                        .mapped
+                        .get(&tile)
+                        .filter(|e| e.pool != LAZY && e.src != 0)
+                        .map(|e| (e.gen, e.not_before))
+                    else {
+                        at += (n - at).min(to_tile_end);
+                        continue;
+                    };
+                    if ran_behind < not_before {
+                        s.counts.early_copy_view += 1;
+                        at += (n - at).min(to_tile_end);
+                        continue;
+                    }
+                    if batches.is_empty() || used == READBACK_STAGING {
+                        batches.push(Vec::new());
+                        used = 0;
+                    }
+                    let lwi = if win_slot[wi] != usize::MAX {
+                        win_slot[wi]
+                    } else {
+                        let idx = windows.len();
+                        windows.push((s.windows[wi].0, s.windows[wi].1.clone()));
+                        win_slot[wi] = idx;
+                        idx
+                    };
+                    let win_len = s.window_sizes.get(wi).copied().unwrap_or(crate::gpu::uma::WINDOW);
+                    let to_win_end = (s.windows[wi].0 + win_len) - cur;
+                    let chunk = (n - at).min(READBACK_STAGING - used).min(to_tile_end).min(to_win_end);
+                    batches.last_mut().expect("batch").push(RbChunk { win: lwi, va: cur, len: chunk, gen, gpu_written: false });
                     used += chunk;
                     at += chunk;
                 }
@@ -1752,14 +1909,36 @@ impl State {
                 Vec::new(),
             );
         }
-        s.rb_value += 1;
-        let v = s.rb_value;
-        if super::super::real::native_queue_signal(queue, &s.rb_fence, v).is_ok() {
-            let _ = super::super::real::native_queue_wait(&s.queue, &s.rb_fence, v);
-            super::super::list_x::note_internal_wait(s.queue.as_raw() as usize, "sparse readback behind a title queue", &s.rb_fence, v);
+        let mut shader_copy_sync: Vec<(usize, usize)> = Vec::new();
+        for &(a, n) in &shader_only {
+            let mut at = 0usize;
+            while at < n {
+                let cur = a + at;
+                let tile = cur & !(TILE - 1);
+                let to_tile_end = (tile + TILE) - cur;
+                let chunk = (n - at).min(to_tile_end);
+                if s.mapped.get(&tile).is_some_and(|e| e.pool != LAZY && e.src != 0 && ran_behind >= e.not_before) {
+                    shader_copy_sync.push((cur, chunk));
+                }
+                at += chunk;
+            }
         }
-        // (the ranges are the lists' own GPU writes)
-        let excess = s.readback_ranges_with(&merged, true, Some(ran_behind));
+        let mut excess = Vec::new();
+        if !merged.is_empty() || !shader_copy_sync.is_empty() {
+            s.rb_value += 1;
+            let v = s.rb_value;
+            if super::super::real::native_queue_signal(queue, &s.rb_fence, v).is_ok() {
+                let _ = super::super::real::native_queue_wait(&s.queue, &s.rb_fence, v);
+                super::super::list_x::note_internal_wait(s.queue.as_raw() as usize, "sparse readback behind a title queue", &s.rb_fence, v);
+            }
+            if !merged.is_empty() {
+                // (the ranges are the lists' own GPU writes)
+                excess.extend(s.readback_ranges_with(&merged, true, Some(ran_behind)));
+            }
+            if !shader_copy_sync.is_empty() {
+                excess.extend(s.readback_ranges_with(&shader_copy_sync, false, Some(ran_behind)));
+            }
+        }
         for &(_, c_va, len) in &notes {
             super::super::title_textures::gpu_wrote(c_va, len);
         }
@@ -1769,10 +1948,22 @@ impl State {
     /// `readback_after_execute` on a standalone `State` (tests only).
     #[cfg(test)]
     pub(super) unsafe fn after_execute(&mut self, queue: &ID3D12CommandQueue, ranges: &[(usize, usize)], imms: &[(usize, u64, u8)]) {
+        self.after_execute_with_shader_copies(queue, ranges, imms, &[]);
+    }
+
+    /// `readback_after_execute` with explicit shader-write asks on a standalone `State` (tests only).
+    #[cfg(test)]
+    pub(super) unsafe fn after_execute_with_shader_copies(
+        &mut self,
+        queue: &ID3D12CommandQueue,
+        ranges: &[(usize, usize)],
+        imms: &[(usize, u64, u8)],
+        shader_ranges: &[(usize, usize)],
+    ) {
         let q = queue.as_raw() as usize;
         let ran_behind = self.waited.get(&q).copied().unwrap_or(0);
         let ran_link_epoch = self.waited_link_epoch.get(&q).copied().unwrap_or(0);
-        let (plan, excess) = self.prepare_after_execute(queue, ranges, imms, ran_behind, ran_link_epoch);
+        let (plan, excess) = self.prepare_after_execute_with_shader_copies(queue, ranges, imms, shader_ranges, ran_behind, ran_link_epoch);
         drop(excess);
         if let Some(plan) = plan {
             submit_async_readback(queue, plan);

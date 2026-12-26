@@ -58,6 +58,34 @@ fn process_memory_breakdown_formats_owners_ws_and_page_fault_rate() {
 }
 
 #[test]
+fn peek_log_reads_checked_and_logs_only_on_change() {
+    assert!(!PeekLog::from_env_str("").is_enabled());
+    assert!(!PeekLog::from_env_str("  ").is_enabled());
+
+    let mut buf = [0x11u64, 0x22, 0x33];
+    let base = buf.as_ptr() as usize;
+    let mut pl = PeekLog::from_env_str("0x0:2,0x10:1");
+    assert!(pl.is_enabled());
+    assert_eq!(
+        pl.poll_lines(base),
+        vec!["peek (2 s) image+0x0: 11 22", "peek (2 s) image+0x10: 33"]
+    );
+    assert!(pl.poll_lines(base).is_empty(), "unchanged words must not re-log");
+
+    buf[1] = 0xDEAD_BEEF;
+    let base = buf.as_ptr() as usize;
+    assert_eq!(pl.poll_lines(base), vec!["peek (2 s) image+0x0: 11 deadbeef"]);
+    assert!(pl.poll_lines(base).is_empty());
+
+    // Unreadable / overflowing addresses report `?` without crashing.
+    let mut bad = PeekLog::from_env_str("0x0:1");
+    assert_eq!(bad.poll_lines(0), vec!["peek (2 s) image+0x0: ?"]);
+    assert!(bad.poll_lines(0).is_empty());
+    let mut ovf = PeekLog::from_env_str("0x10:1");
+    assert_eq!(ovf.poll_lines(usize::MAX - 4), vec!["peek (2 s) image+0x10: ?"]);
+}
+
+#[test]
 fn parse_zero_scan_mode_defaults_off_and_recognizes_window_and_full() {
     for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("bogus")] {
         assert_eq!(parse_zero_scan_mode(off), ZeroScanMode::Off, "expected Off for {off:?}");

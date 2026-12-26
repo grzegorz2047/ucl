@@ -5,9 +5,9 @@ use super::*;
 /// memory get their video memory pages if they have none, and those with pages and no texels now
 /// give them back, a texture placed with lazy levels. Returns the newly mapped levels and whether
 /// any requested non-trimmed level group was refused by `UCL_LOCAL_BUDGET`.
-pub(super) unsafe fn map_levels_found_checked(r: &ID3D12Resource, found: &texture_upload::Levels) -> super::super::vram::MapLevelsOutcome {
+pub(super) unsafe fn map_levels_found_checked(title_key: usize, r: &ID3D12Resource, found: &texture_upload::Levels) -> super::super::vram::MapLevelsOutcome {
     if !(found.array && !found.present.is_empty()) {
-        super::super::vram::unmap_levels(r, &found.zero);
+        super::super::vram::unmap_levels_for(title_key, r, &found.zero, 1);
     }
     super::super::vram::map_levels_checked(r, Some(&found.present))
 }
@@ -266,6 +266,9 @@ pub unsafe fn probe_gpu_content(res: usize) {
                     list.ResourceBarrier(&[barrier(i as u32, srv, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
                     let dst = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(&rb), Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *fp } };
                     let src = D3D12_TEXTURE_COPY_LOCATION { pResource: std::mem::transmute_copy(r), Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 } };
+                    if super::super::vram::check_deferred_placeholder_enabled() {
+                        super::super::vram::check_pc_resource_not_placeholder("content_probes", 0, "src", r.as_raw() as usize);
+                    }
                     list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
                     list.ResourceBarrier(&[barrier(i as u32, D3D12_RESOURCE_STATE_COPY_SOURCE, srv)]);
                 }
@@ -341,7 +344,7 @@ pub(in crate::hle::d3d12x) fn upload_queues() -> Vec<ID3D12CommandQueue> {
 }
 
 /// UCL's queue for uploads on `dev`.
-pub(super) unsafe fn upload_queue(dev: &ID3D12Device, device: usize) -> Result<ID3D12CommandQueue, String> {
+pub(in crate::hle::d3d12x) unsafe fn upload_queue(dev: &ID3D12Device, device: usize) -> Result<ID3D12CommandQueue, String> {
     let mut q = QUEUES.lock().unwrap();
     if let Some(q) = q.get(&device) {
         return Ok(q.clone());

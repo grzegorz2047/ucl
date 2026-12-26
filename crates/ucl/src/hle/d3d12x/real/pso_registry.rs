@@ -274,6 +274,7 @@ impl Drop for DeferredPsoDrops {
 pub(super) fn forget_pso_deferred(pso: usize) -> DeferredPsoDrops {
     forget_live_pso(pso);
     super::super::dred::forget_pso(pso);
+    super::super::bvh_dispatch_log::forget_pso(pso);
     let chain = dispatch_chain::take_for_forget(pso);
     TRANSLATED_COMPUTE.remove(pso);
     if let Some(s) = CONSOLE_COMPUTE.lock().unwrap().as_mut() {

@@ -112,7 +112,7 @@ fn write() -> LazyWriteGuard {
     LazyWriteGuard(LAZY.write().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn install() {
+pub(super) fn install() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
         super::page_log::reserve();
@@ -500,10 +500,94 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
         }
         return EXCEPTION_CONTINUE_EXECUTION;
     }
+    if r.ExceptionInformation[0] == 1 && super::window_use::idle::stored(r.ExceptionInformation[1]) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if allows(r.ExceptionInformation[0], r.ExceptionInformation[1]) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // A page the title maps at several addresses, used at one its copy left. Only for the title's
+    // own code: UCL's may fault with a lock held that the mapping needs.
+    let closed = r.ExceptionInformation[0] == 1 && allows(0, r.ExceptionInformation[1]);
+    let title = r.ExceptionInformation[0] <= 1 && of_title(r.ExceptionAddress as usize, (*info).ContextRecord);
+    if title
+        // (or another thread just did)
+        && (super::bring_back(r.ExceptionInformation[1], 1) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]))
+    {
+        if closed {
+            note_store_kept(r.ExceptionInformation[1]);
+        }
+        EXCEPTION_CONTINUE_EXECUTION
+    } else if closed && !title && super::page_map::reopen(r.ExceptionInformation[1])
+        // (or another thread just did)
+        || !title
+            && (super::coming_back::open_for_own(r.ExceptionInformation[1]) || allows(r.ExceptionInformation[0], r.ExceptionInformation[1]))
+    {
         EXCEPTION_CONTINUE_EXECUTION
     } else {
         EXCEPTION_CONTINUE_SEARCH
+    }
+}
+
+/// Whether the title's code runs at `ip`, or a system library it called (its `memcpy`): the first
+/// return address on the stack that is the title's or UCL's says for whom.
+unsafe fn of_title(ip: usize, context: *const windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
+    let guest = |a: usize| crate::modules::image_base_for_addr(a).is_some();
+    let own = own_image();
+    if guest(ip) {
+        return true;
+    }
+    if own.contains(&ip) || context.is_null() {
+        return false;
+    }
+    const WORDS: usize = 256;
+    let sp = (*context).Rsp as usize & !7;
+    // (the thread's stack ends somewhere above)
+    let mut m: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+    if VirtualQuery(sp as *const c_void, &mut m, std::mem::size_of_val(&m)) == 0 || m.State != MEM_COMMIT {
+        return false;
+    }
+    let end = (m.BaseAddress as usize + m.RegionSize).min(sp + WORDS * 8);
+    caller((sp..end).step_by(8).map(|p| *(p as *const usize)), &guest, &|a| own.contains(&a)) == Some(true)
+}
+
+/// The first of the words that is an address of the title's (true) or UCL's (false).
+fn caller(words: impl IntoIterator<Item = usize>, title: &dyn Fn(usize) -> bool, own: &dyn Fn(usize) -> bool) -> Option<bool> {
+    words.into_iter().find_map(|w| if own(w) { Some(false) } else { title(w).then_some(true) })
+}
+
+/// The addresses of UCL's own program.
+fn own_image() -> std::ops::Range<usize> {
+    static IMAGE: OnceLock<std::ops::Range<usize>> = OnceLock::new();
+    IMAGE
+        .get_or_init(|| unsafe {
+            let base = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()) as usize;
+            // SizeOfImage of the PE32+ header
+            let header = base + *((base + 0x3C) as *const u32) as usize;
+            base..base + *((header + 0x50) as *const u32) as usize
+        })
+        .clone()
+}
+
+#[test]
+fn a_fault_in_a_library_is_of_whoever_called_it() {
+    let (title, own) = (|a: usize| (100..200).contains(&a), |a: usize| (300..400).contains(&a));
+    assert_eq!(caller([1, 2, 150, 350], &title, &own), Some(true));
+    assert_eq!(caller([1, 350, 150], &title, &own), Some(false));
+    assert_eq!(caller([1, 2], &title, &own), None);
+    let here = own_image();
+    assert!(here.contains(&(own_image as fn() -> _ as usize)) && !here.contains(&(unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(windows_sys::w!("ntdll.dll")) } as usize)));
+    assert!(unsafe { !of_title(own_image as fn() -> _ as usize, std::ptr::null()) });
+}
+
+/// A store of the title's to a page that was leaving this address (`page_map::close_old`): it
+/// waited for the move, and was lost before.
+fn note_store_kept(at: usize) {
+    static KEPT: AtomicU64 = AtomicU64::new(0);
+    let n = KEPT.fetch_add(1, Ordering::Relaxed) + 1;
+    super::page_log::note_from_handler("store while its page was leaving this address (kept)", at, 0, 0);
+    if n.is_power_of_two() {
+        crate::xlog_info!("kernelx: a store came while its page was leaving that address ({at:#x}), and was kept; {n} so far");
     }
 }
 
@@ -988,7 +1072,12 @@ pub(super) unsafe fn try_commit_raw_ex(addr: *const c_void, len: usize, alloc_ty
 }
 
 pub(super) unsafe fn try_commit_raw(start: usize, len: usize) -> bool {
-    !try_commit_raw_ex(start as *const c_void, len, MEM_COMMIT, PAGE_READWRITE).is_null()
+    let protection = super::coming_back::commit_protection(start, len);
+    let ok = !try_commit_raw_ex(start as *const c_void, len, MEM_COMMIT, protection).is_null();
+    if !ok {
+        super::coming_back::commit_failed(protection);
+    }
+    ok
 }
 
 /// Reclaim retired GPU page views during CPU-commit recovery (delegates to
@@ -1107,12 +1196,14 @@ fn note_large_commit(len: usize, phys_too: bool, pages: u64, sparse: u64, runs: 
 #[track_caller]
 pub fn ensure(p: usize, len: usize) {
     crate::hle::d3d11x::tex_watch::before_syscall_write(p, len);
+    super::window_use::needed(p, len);
     ensure_in(p, len, true);
 }
 
 /// Commits lazy pages for a read-only kernel caller (e.g. `WriteFile`) without unwatching.
 #[track_caller]
 pub fn ensure_read(p: usize, len: usize) {
+    super::window_use::needed(p, len);
     ensure_in(p, len, true);
 }
 
@@ -1121,6 +1212,7 @@ pub fn ensure_read(p: usize, len: usize) {
 /// always were there).
 #[track_caller]
 pub(crate) fn ensure_sparse(p: usize, len: usize) {
+    super::window_use::needed(p, len);
     if SPARSE_USED.load(Ordering::Acquire) {
         ensure_in(p, len, false);
     }

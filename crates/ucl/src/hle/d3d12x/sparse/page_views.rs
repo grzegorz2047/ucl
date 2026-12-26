@@ -8,8 +8,11 @@ use super::*;
 pub(super) struct View {
     /// GPU virtual address of the window resource tile (`res.GetGPUVirtualAddress() + (w - base)`).
     pub(super) at: u64,
-    /// Wine direct-memory offset returned by `ViewMaker::map` (`>= 0`).
-    pub(super) offset: i64,
+    /// The view returned by `ViewMaker::map`: its Wine direct-memory offset, and the id its one
+    /// drop takes.
+    pub(super) shown: super::super::page_view::ViewRef,
+    /// How often Wine refused to drop it.
+    pub(super) refusals: u32,
     /// CPU page address `c` that this view shows.
     #[allow(dead_code)] // Read by GPU-write notices and the periodic page check.
     pub(super) c: usize,
@@ -17,6 +20,35 @@ pub(super) struct View {
     /// page (same epoch) from a remap onto another page (higher epoch).
     pub(super) epoch: u64,
 }
+
+/// What the memory report's line about page views says, read under `STATE`.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct PageViewSample {
+    pub(super) live: usize,
+    leaving: usize,
+    gone: usize,
+    dropped: u64,
+    refused: u64,
+    given_up: u64,
+    stopped: bool,
+}
+
+impl PageViewSample {
+    /// `wine`: Wine's own counters, asked for without `STATE`.
+    pub(super) fn line(&self, wine: Result<super::super::page_view::ViewInfo, i32>) -> String {
+        let wine = match wine {
+            Ok(i) => format!("held_KiB={} orphaned_KiB={} lost={}", i.held_bytes / 1024, i.orphaned_bytes / 1024, i.lost),
+            Err(status) => format!("QUERY failed {status:#x}"),
+        };
+        format!(
+            "sparse page views: live={} leaving={} gone={} dropped={} drops_refused={} given_up={} stopped={} wine({wine})",
+            self.live, self.leaving, self.gone, self.dropped, self.refused, self.given_up, self.stopped,
+        )
+    }
+}
+
+/// Refusals after which a view is not asked to be dropped any more (after about 2.3 s).
+pub(super) const MAX_DROP_REFUSALS: u32 = 9;
 
 /// One unmapped batch of retired page views awaiting completion of `unmapped` on the sparse queue
 /// and `behind` across every active/retiring title queue before `ViewMaker::drop_views`.
@@ -35,6 +67,8 @@ pub(super) struct ViewBatch {
     pub(super) behind: Behind,
     #[allow(dead_code)] // Read by telemetry counters (`oldest`).
     pub(super) since: std::time::Instant,
+    /// When to ask Wine again, after it refused to drop these views.
+    pub(super) retry_at: Option<std::time::Instant>,
 }
 
 impl ViewBatch {
@@ -53,6 +87,7 @@ impl ViewBatch {
             reshown,
             behind,
             since,
+            retry_at: None,
         };
         batch.recompute_bounds();
         batch
@@ -85,6 +120,8 @@ impl ViewBatch {
 pub(super) struct PageViewCounts {
     pub(super) dropped: u64,
     pub(super) refused_drops: u64,
+    /// Views whose drop was refused `MAX_DROP_REFUSALS` times: their memory is kept for good.
+    pub(super) leaked_drops: u64,
     pub(super) guard: u64,
     pub(super) registry_pending: u64,
     pub(super) registry_failed: u64,
@@ -185,6 +222,10 @@ pub(super) enum MirrorTileChoice {
     Fresh { tile: (u32, u32), reused: bool },
 }
 
+/// How long the calls for page views of one submit may take together with windows mapped in parts:
+/// what Wine waits for the driver in one call (`PS5_VIEWS_PATIENCE`).
+const MAP_PATIENCE: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// Per-`State` page-view lifecycle sets, Wine/fake backend, and pre-allocated MAP/DROP scratch buffers.
 pub(super) struct PageViews {
     pub(super) maker: Box<dyn super::super::page_view::ViewMaker>,
@@ -192,6 +233,9 @@ pub(super) struct PageViews {
     pub(super) live: FxHashMap<usize, View>,
     /// Window tile `w` -> retired page view still mapped in the GPU window until `unmap_views`.
     pub(super) leaving: FxHashMap<usize, View>,
+    /// Show no page at a tile while an older view there of another page may still be in use
+    /// (`UCL_VIEW_WAIT_OLDER=1`).
+    pub(super) wait_older: bool,
     /// Linked window tiles whose view moved/changed and must be shown anew at the next submit.
     pub(super) again: FxHashSet<usize>,
     /// Subset of `again` unmapped outside a submit (stage-2 reclaim) or left late for re-showing.
@@ -205,6 +249,12 @@ pub(super) struct PageViews {
     /// Window tile `w` -> CPU page `c` refused by `maker.map`, kept until `w` unlinks/moves or
     /// `c` is wholly decommitted so writes under pool pressure do not re-ask the maker every submit.
     pub(super) maker_refused: FxHashMap<usize, usize>,
+    /// The driver was too busy for a view in this submit. Wine waits for it a little at each call,
+    /// so it is not asked again before the next one (`new_submit`).
+    pub(super) busy: bool,
+    /// With windows mapped in parts: how long this submit's calls to Wine took together. Each may
+    /// have waited for the driver, also when it got its views in the end.
+    pub(super) map_spent: std::time::Duration,
     /// Permanent stop flag once a queue retirement fails (`QueueCompletionTry::Failed`) or DROP
     /// repeatedly fails as a whole.
     pub(super) stopped: bool,
@@ -218,7 +268,7 @@ pub(super) struct PageViews {
     pub(super) drop_retry_at: Option<std::time::Instant>,
     /// Pre-allocated scratch buffers so `map` and `drop_views` avoid heap allocations on hot/reclaim paths.
     map_reqs: Vec<super::super::page_view::MapReq>,
-    map_offsets: Vec<i64>,
+    map_views: Vec<super::super::page_view::ViewRef>,
     drop_reqs: Vec<super::super::page_view::DropReq>,
     drop_refused: Vec<bool>,
     pub(super) drop_entries: Vec<(usize, View)>,
@@ -226,6 +276,12 @@ pub(super) struct PageViews {
 }
 
 impl PageViews {
+    /// A submit begins: Wine may be asked for views again.
+    pub(super) fn new_submit(&mut self) {
+        self.busy = false;
+        self.map_spent = Default::default();
+    }
+
     pub(super) fn new(maker: Box<dyn super::super::page_view::ViewMaker>) -> Self {
         Self {
             maker,
@@ -237,18 +293,65 @@ impl PageViews {
             gone: VecDeque::new(),
             called: FxHashMap::default(),
             maker_refused: FxHashMap::default(),
+            wait_older: std::env::var("UCL_VIEW_WAIT_OLDER").is_ok_and(|v| v.trim() == "1"),
+            busy: false,
+            map_spent: Default::default(),
             stopped: false,
             drop_err_streak: 0,
             drop_err_total: 0,
             map_err_total: 0,
             drop_retry_at: None,
             map_reqs: Vec::with_capacity(super::super::page_view::MAX_BATCH),
-            map_offsets: Vec::with_capacity(super::super::page_view::MAX_BATCH),
+            map_views: Vec::with_capacity(super::super::page_view::MAX_BATCH),
             drop_reqs: Vec::with_capacity(super::super::page_view::MAX_BATCH),
             drop_refused: Vec::with_capacity(super::super::page_view::MAX_BATCH),
             drop_entries: Vec::with_capacity(super::super::page_view::MAX_BATCH),
             counts: PageViewCounts::default(),
         }
+    }
+
+    /// Put the refused ones of `drop_entries` back into `gone`, to be asked again after a pause
+    /// that grows; given up and forgotten after `MAX_DROP_REFUSALS`. An id stays valid until its
+    /// drop is done.
+    fn keep_refused_drops(&mut self, sparse_fence: &ID3D12Fence) {
+        let now = std::time::Instant::now();
+        let mut by_refusals: std::collections::BTreeMap<u32, Vec<(usize, View)>> = std::collections::BTreeMap::new();
+        for ((w, mut view), refused) in self.drop_entries.drain(..).zip(self.drop_refused.iter()) {
+            if *refused {
+                view.refusals += 1;
+                by_refusals.entry(view.refusals).or_default().push((w, view));
+            }
+        }
+        for (refusals, views) in by_refusals {
+            let given_up = refusals >= MAX_DROP_REFUSALS;
+            if refusals == 1 || given_up {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                    let (n, then) = (views.len(), if given_up { "their memory is kept" } else { "asking again" });
+                    crate::xlog_warn!("sparse: page view DROP refused {refusals} time(s) for {n} view(s) - {then}");
+                }
+            }
+            if given_up {
+                self.counts.leaked_drops += views.len() as u64;
+                continue;
+            }
+            let mut behind = Behind::new((sparse_fence.clone(), 0), None);
+            behind.asked = true;
+            let mut batch = ViewBatch::new(views, 0, 0, behind, now);
+            batch.retry_at = Some(now + std::time::Duration::from_millis((10u64 << (refusals - 1).min(7)).min(1000)));
+            self.gone.push_back(batch);
+        }
+    }
+
+    /// The older view at `w` of another page that the title's queues may still be at work with:
+    /// what they write there late lands in the page shown there next.
+    pub(super) fn older_view_in_use(&self, w: usize, epoch: u64) -> Option<&View> {
+        self.gone
+            .iter()
+            .filter(|b| b.overlaps(w, w.saturating_add(TILE)))
+            .flat_map(|b| &b.views)
+            .find(|(gw, v)| *gw == w && v.epoch != epoch)
+            .map(|(_, v)| v)
     }
 
     pub(super) fn is_settled(&self, w: usize, sparse_done: u64) -> bool {
@@ -279,7 +382,7 @@ impl PageViews {
     pub(super) fn timing_summary(&self) -> String {
         let c = &self.counts;
         format!(
-            "; page views: live {}, leaving {}, again {}, emptied {}, gone {}, shown {}, reshown {}, dropped {}, late {}, wait_us {}, long_waits {}, owed_tiles {} ({} us), max_empty_us {}, shown_over_older_gone {}, late_pool_readback {} (dropped_epoch {}), refused (holes {}, imm {}, state {}, coherent {}, pool_tile {}, tracked_write {}, zero_heap {}, maker {}, stopped {})",
+            "; page views: live {}, leaving {}, again {}, emptied {}, gone {}, shown {}, reshown {}, dropped {}, late {}, wait_us {}, long_waits {}, owed_tiles {} ({} us), max_empty_us {}, shown_over_older_gone {}, late_pool_readback {} (dropped_epoch {}), refused (holes {}, imm {}, state {}, coherent {}, pool_tile {}, tracked_write {}, zero_heap {}, maker {}, stopped {}), drops refused {} (given up {})",
             self.live.len(),
             self.leaving.len(),
             self.again.len(),
@@ -306,7 +409,21 @@ impl PageViews {
             c.refused_zero_heap,
             c.refused_maker,
             c.refused_stopped,
+            c.refused_drops,
+            c.leaked_drops,
         )
+    }
+
+    pub(super) fn sample(&self) -> PageViewSample {
+        PageViewSample {
+            live: self.live.len(),
+            leaving: self.leaving.len(),
+            gone: self.gone.iter().map(|b| b.views.len()).sum(),
+            dropped: self.counts.dropped,
+            refused: self.counts.refused_drops,
+            given_up: self.counts.leaked_drops,
+            stopped: self.stopped,
+        }
     }
 
     pub(super) fn prune_called(&mut self, sparse_done: u64) {
@@ -1161,7 +1278,39 @@ pub(super) fn mirror_cap() -> usize {
     })
 }
 
+/// What the GPU has at a tile of a view window (`tiles_seen`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::hle::d3d12x) enum TileSeen {
+    #[default]
+    Unknown,
+    /// no memory: reads give zeros, writes are lost
+    Nothing,
+    /// the title's own page
+    Page,
+    /// a page of the title, but not the one asked about
+    OtherPage,
+    /// video memory of UCL's, filled from the title's page
+    Copy,
+}
+
+/// What the GPU has at each window tile `w`, asked about the CPU page `c` (`(w, c)`).
+pub(in crate::hle::d3d12x) fn tiles_seen(tiles: &[(usize, usize)]) -> Vec<TileSeen> {
+    let g = lock_state();
+    let Some(s) = g.as_ref() else { return vec![TileSeen::Unknown; tiles.len()] };
+    tiles.iter().map(|&(w, c)| s.tile_seen(w, c)).collect()
+}
+
 impl State {
+    pub(super) fn tile_seen(&self, w: usize, c: usize) -> TileSeen {
+        let view = self.page_views.as_ref().and_then(|pv| pv.live.get(&w).or_else(|| pv.leaving.get(&w)));
+        match view {
+            Some(v) if v.c == c => TileSeen::Page,
+            Some(_) => TileSeen::OtherPage,
+            None if self.mapped.contains_key(&w) => TileSeen::Copy,
+            None => TileSeen::Nothing,
+        }
+    }
+
     #[inline]
     pub(super) fn is_view_live_or_leaving(&self, w: usize) -> bool {
         self.page_views
@@ -1249,6 +1398,7 @@ impl State {
         let Some(pv) = self.page_views.as_mut() else { return };
         let was_quiet = pv.leaving.is_empty() && !pv.has_active_gone();
         if let Some(view) = pv.live.remove(&w) {
+            crate::hle::kernelx::page_log::page_view(view.c, w, crate::hle::kernelx::page_log::ViewStep::Leaving);
             pv.leaving.insert(w, view);
             if was_quiet {
                 wake_view_worker_if_global();
@@ -1338,6 +1488,7 @@ impl State {
             let pv = self.page_views.as_mut().unwrap();
             for &w in ws {
                 if let Some(view) = pv.live.remove(&w) {
+                    crate::hle::kernelx::page_log::page_view(view.c, w, crate::hle::kernelx::page_log::ViewStep::Leaving);
                     pv.leaving.insert(w, view);
                 }
                 pv.again.remove(&w);
@@ -1389,7 +1540,7 @@ impl State {
                 continue;
             }
             let holes = self.holes_now(&[c])[0];
-            if !self.new_mirror(w, c, holes, batch_mirror_force(budget_active, allow_new_heap)) {
+            if !self.imm_tile(w, c, holes, batch_mirror_force(budget_active, allow_new_heap)) {
                 allow_new_heap = false;
                 self.no_views_at(&[w]);
                 self.refused.insert(w);
@@ -1730,6 +1881,10 @@ impl State {
                 outcomes[idx] = ShowOutcome::Refused(ViewRefuseReason::TrackedWritePending);
                 continue;
             }
+            if !self.tile_open(w) {
+                outcomes[idx] = ShowOutcome::Refused(ViewRefuseReason::NoWindow);
+                continue;
+            }
             let (win_base, ref res) = self.windows[wi];
             let at = res.GetGPUVirtualAddress() + (w - win_base) as u64;
             eligible.push((idx, w, c, at));
@@ -1784,6 +1939,26 @@ impl State {
         {
             let pv = self.page_views.as_mut().unwrap();
             for item in eligible {
+                let epoch = self.mirror_link_epoch.get(&item.1).copied().unwrap_or(0);
+                if let Some(old) = pv.older_view_in_use(item.1, epoch) {
+                    static SEEN: AtomicU64 = AtomicU64::new(0);
+                    let n = SEEN.fetch_add(1, Ordering::Relaxed) + 1;
+                    let wait = pv.wait_older;
+                    if n <= 200 || n.is_power_of_two() {
+                        crate::xlog_info!(
+                            "sparse: GPU view tile {:#x} goes from page {:#x} to {:#x} while the title's queues may still use the old view (#{n}, {})",
+                            item.1,
+                            old.c,
+                            item.2,
+                            if wait { "waits" } else { "goes on" }
+                        );
+                    }
+                    if wait {
+                        pv.counts.late += 1;
+                        outcomes[item.0] = ShowOutcome::Late;
+                        continue;
+                    }
+                }
                 if pv.is_settled(item.1, sparse_done) {
                     to_map.push(item);
                 } else {
@@ -1800,24 +1975,46 @@ impl State {
 
         for chunk in to_map.chunks(super::super::page_view::MAX_BATCH) {
             let pv = self.page_views.as_mut().unwrap();
+            if pv.busy {
+                pv.counts.late += chunk.len() as u64;
+                for &(idx, ..) in chunk {
+                    outcomes[idx] = ShowOutcome::Late;
+                }
+                continue;
+            }
             let mut reqs = std::mem::take(&mut pv.map_reqs);
-            let mut offs = std::mem::take(&mut pv.map_offsets);
+            let mut made = std::mem::take(&mut pv.map_views);
             reqs.clear();
-            offs.clear();
+            made.clear();
             for &(_, _, c, at) in chunk {
                 reqs.push(super::super::page_view::MapReq { cpu: c, at, bytes: TILE });
             }
-            let res = pv.maker.map(&reqs, &mut offs);
+            let since = self.parts.is_some().then(std::time::Instant::now);
+            // (the first call of a submit may wait for the driver, `MAP_PATIENCE` at most: the
+            // others do not wait at all)
+            let res = if since.is_some() && !pv.map_spent.is_zero() {
+                pv.maker.map_at_once(&reqs, &mut made)
+            } else {
+                pv.maker.map(&reqs, &mut made)
+            };
+            if let (Some(since), Some(parts)) = (since, &self.parts) {
+                let took = since.elapsed();
+                parts.note_time(super::super::view_parts::Took::Views, took);
+                pv.map_spent += took.max(std::time::Duration::from_nanos(1));
+                // (the rest of this submit's views come with the next one)
+                pv.busy |= pv.map_spent >= MAP_PATIENCE;
+            }
             match res {
                 Ok(()) => {
-                    for (&(idx, w, c, at), &off) in chunk.iter().zip(offs.iter()) {
-                        if off >= 0 {
+                    for (&(idx, w, c, at), &shown) in chunk.iter().zip(made.iter()) {
+                        if shown.made() {
                             let cur_epoch = self.mirror_link_epoch.get(&w).copied().unwrap_or(0);
                             let w_end = w.saturating_add(TILE);
                             if pv.gone.iter().any(|b| b.overlaps(w, w_end) && b.views.iter().any(|(gw, v)| *gw == w && v.epoch != cur_epoch)) {
                                 pv.counts.shown_over_older_gone += 1;
                             }
-                            pv.live.insert(w, View { at, offset: off, c, epoch: cur_epoch });
+                            pv.live.insert(w, View { at, shown, refusals: 0, c, epoch: cur_epoch });
+                            crate::hle::kernelx::page_log::page_view(c, w, crate::hle::kernelx::page_log::ViewStep::Made);
                             pv.again.remove(&w);
                             pv.emptied.remove(&w);
                             pv.maker_refused.remove(&w);
@@ -1828,14 +2025,19 @@ impl State {
                             self.refused.remove(&w);
                             pv.counts.shown += 1;
                             outcomes[idx] = ShowOutcome::Shown;
+                        } else if shown == super::super::page_view::ViewRef::BUSY {
+                            // (nothing is wrong with the page: it is asked for again, not remembered)
+                            pv.counts.late += 1;
+                            pv.busy = true;
+                            outcomes[idx] = ShowOutcome::Late;
                         } else {
                             pv.maker_refused.insert(w, c);
                             pv.counts.refused_maker += 1;
                             outcomes[idx] = ShowOutcome::Refused(ViewRefuseReason::Maker);
                         }
                     }
-                    if offs.len() < chunk.len() {
-                        for &(idx, w, c, _) in &chunk[offs.len()..] {
+                    if made.len() < chunk.len() {
+                        for &(idx, w, c, _) in &chunk[made.len()..] {
                             pv.maker_refused.insert(w, c);
                             pv.counts.refused_maker += 1;
                             outcomes[idx] = ShowOutcome::Refused(ViewRefuseReason::Maker);
@@ -1860,9 +2062,9 @@ impl State {
                 }
             }
             reqs.clear();
-            offs.clear();
+            made.clear();
             pv.map_reqs = reqs;
-            pv.map_offsets = offs;
+            pv.map_views = made;
         }
 
         if was_empty && !self.page_views.as_ref().unwrap().live.is_empty() {
@@ -2263,9 +2465,11 @@ impl State {
         };
 
         let cap = super::super::page_view::MAX_BATCH;
+        let now = std::time::Instant::now();
         let mut ready_batches: Vec<usize> = Vec::new();
         for (idx, b) in pv.gone.iter().enumerate() {
             if b.behind.ready_to_check()
+                && b.retry_at.is_none_or(|t| t <= now)
                 && b.behind.marks.iter().all(|(f, v)| fence_reached(completed(f), *v))
             {
                 ready_batches.push(idx);
@@ -2278,11 +2482,16 @@ impl State {
             if pv.drop_entries.len() >= cap {
                 break;
             }
-            let room = cap - pv.drop_entries.len();
-            let b = &mut pv.gone[idx];
-            let take = b.views.len().min(room);
-            let split_at = b.views.len() - take;
-            pv.drop_entries.extend(b.views.drain(split_at..));
+            // A tile with a mapping call still queued stays here with the batch's marks: what is
+            // mapped at its address may change yet. It does not hold up the settled ones.
+            let (called, entries, b) = (&pv.called, &mut pv.drop_entries, &mut pv.gone[idx]);
+            let mut i = b.views.len();
+            while i > 0 && entries.len() < cap {
+                i -= 1;
+                if called.get(&b.views[i].0).is_none_or(|&v| fence_reached(sparse_done, v)) {
+                    entries.push(b.views.swap_remove(i));
+                }
+            }
             if !b.views.is_empty() {
                 b.recompute_bounds();
             }
@@ -2292,15 +2501,12 @@ impl State {
         if pv.drop_entries.is_empty() {
             return (0, sparse_done);
         }
-        let tile_i64 = TILE as i64;
-        for (w, view) in &pv.drop_entries {
-            let overlaps = |cur: &View| cur.offset < view.offset + tile_i64 && view.offset < cur.offset + tile_i64;
-            let has_overlap = pv.live.get(w).is_some_and(overlaps) || pv.leaving.get(w).is_some_and(overlaps);
-            let settled = pv.is_settled(*w, sparse_done);
-            let guard_at = if has_overlap || !settled { 0 } else { view.at };
+        // Wine looks at the address itself: a view of the same page made there since then covers
+        // this one, anything else of its memory that is still mapped refuses the drop.
+        for (_, view) in &pv.drop_entries {
             pv.drop_reqs.push(super::super::page_view::DropReq {
-                guard_at,
-                offset: view.offset,
+                guard_at: view.at,
+                view: view.shown,
                 bytes: TILE,
             });
         }
@@ -2313,12 +2519,11 @@ impl State {
                 pv.counts.dropped += dropped as u64;
                 if refused_count > 0 {
                     pv.counts.refused_drops += refused_count as u64;
-                    static ONCE: std::sync::Once = std::sync::Once::new();
-                    ONCE.call_once(|| {
-                        crate::xlog_error!(
-                            "sparse: page view DROP refused ({refused_count} of {total} in batch) – leaking refused view(s)"
-                        );
-                    });
+                    pv.keep_refused_drops(&self.fence);
+                }
+                // (with the few that were refused: this is only what a crash report says)
+                for (w, view) in &pv.drop_entries {
+                    crate::hle::kernelx::page_log::page_view(view.c, *w, crate::hle::kernelx::page_log::ViewStep::Dropped);
                 }
                 pv.drop_entries.clear();
                 dropped
@@ -2410,7 +2615,8 @@ impl State {
                         continue;
                     }
                     if b.behind.ready_to_check() {
-                        if pv.drop_retry_at.is_none_or(|t| t < deadline) {
+                        // Not for a batch that Wine refused and that is asked again too late.
+                        if [pv.drop_retry_at, b.retry_at].iter().flatten().all(|&t| t < deadline) {
                             worth = true;
                         }
                     } else if !b.behind.asked {

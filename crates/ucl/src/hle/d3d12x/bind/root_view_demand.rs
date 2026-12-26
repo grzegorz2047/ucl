@@ -3,45 +3,54 @@ use super::*;
 
 /// Bytes asked for at a root view's address in a GPU view (`gpu_view_demand`). A root view names an
 /// address and no size, and no lookup by address says which of the title's buffers it lies in.
-pub(super) const ROOT_VIEW_BYTES: u64 = 64 << 10;
+pub(in crate::hle::d3d12x) const ROOT_VIEW_BYTES: u64 = 64 << 10;
 
 /// Safety cap (16 MiB) on any resolved root-UAV extent so a huge virtual reservation cannot blow VRAM.
-pub(super) const ROOT_UAV_MAX_EXTENT_BYTES: u64 = 16 << 20;
+pub(in crate::hle::d3d12x) const ROOT_UAV_MAX_EXTENT_BYTES: u64 = 16 << 20;
 
 const ROOT_VIEW_TILE_SHIFT: u32 = 16;
 const WANT_CACHE_SLOTS: usize = 64;
 
-fn parse_env_default_off(raw: Option<&str>) -> bool {
-    match raw.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(v) => v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on"),
-        None => false,
+/// How much of a root UAV in a view window is asked for before the dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum RootUavExtent {
+    /// 64 KiB from its address
+    Tile,
+    /// 64 KiB, but a packed acceleration structure whole: the passes that expand it in place write
+    /// up to its end, and what they write where the GPU has no memory is lost
+    Bvh,
+    /// also every other root UAV up to the end of the buffer it lies in (at most 16 MiB)
+    Whole,
+}
+
+/// `UCL_ROOT_UAV_FULL_EXTENT`: `0` tile, `1` whole, anything else (or nothing) structures only.
+fn parse_extent(raw: Option<&str>) -> RootUavExtent {
+    match raw.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "false" | "off") => RootUavExtent::Tile,
+        Some("1" | "true" | "on") => RootUavExtent::Whole,
+        _ => RootUavExtent::Bvh,
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    static TEST_ROOT_UAV_FULL_EXTENT_OVERRIDE: std::cell::Cell<Option<bool>> =
+    static TEST_ROOT_UAV_EXTENT_OVERRIDE: std::cell::Cell<Option<RootUavExtent>> =
         const { std::cell::Cell::new(None) };
 }
 
-/// Opt-in flag (`UCL_ROOT_UAV_FULL_EXTENT=1`, default OFF): when enabled, root UAVs in view
-/// windows request their full checked extent (up to 16 MiB) before dispatch instead of 64 KiB.
-pub(in crate::hle::d3d12x) fn root_uav_full_extent_enabled() -> bool {
+/// The extent in force (`parse_extent`).
+pub(in crate::hle::d3d12x) fn root_uav_extent() -> RootUavExtent {
     #[cfg(test)]
-    if let Some(ov) = TEST_ROOT_UAV_FULL_EXTENT_OVERRIDE.with(|c| c.get()) {
+    if let Some(ov) = TEST_ROOT_UAV_EXTENT_OVERRIDE.with(|c| c.get()) {
         return ov;
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        let raw = std::env::var("UCL_ROOT_UAV_FULL_EXTENT").ok();
-        let on = parse_env_default_off(raw.as_deref());
-        if on {
-            crate::xlog_info!(
-                "D3D12.X: UCL_ROOT_UAV_FULL_EXTENT=1 (root UAVs request checked extents up to {} MiB)",
-                ROOT_UAV_MAX_EXTENT_BYTES >> 20
-            );
+    static MODE: std::sync::OnceLock<RootUavExtent> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = parse_extent(std::env::var("UCL_ROOT_UAV_FULL_EXTENT").ok().as_deref());
+        if mode != RootUavExtent::Bvh {
+            crate::xlog_info!("D3D12.X: UCL_ROOT_UAV_FULL_EXTENT: root UAVs in view windows are asked for by {mode:?}");
         }
-        on
+        mode
     })
 }
 
@@ -102,7 +111,7 @@ impl<const N: usize> SmallRootViews<N> {
 
 /// Source that determined a root UAV's resolved extent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RootUavExtentSource {
+pub(in crate::hle::d3d12x) enum RootUavExtentSource {
     Default64K,
     CompressedBvh,
     OtherResource,
@@ -110,9 +119,9 @@ pub(super) enum RootUavExtentSource {
 
 /// Checked extent resolved for a root UAV outside `BindEntry::state`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct ResolvedRootUavExtent {
-    pub(super) bytes: u64,
-    pub(super) source: RootUavExtentSource,
+pub(in crate::hle::d3d12x) struct ResolvedRootUavExtent {
+    pub(in crate::hle::d3d12x) bytes: u64,
+    pub(in crate::hle::d3d12x) source: RootUavExtentSource,
 }
 
 static ROOT_UAV_DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -260,15 +269,15 @@ fn read_hdr64_from_cpu(cpu: u64) -> Option<[u8; 64]> {
     unsafe { crate::hle::dstorage::read_own(at, hdr.as_mut_ptr(), hdr.len()) }.then_some(hdr)
 }
 
-/// Generic root-UAV extent resolver (strictly outside `BindEntry::state`, invoked only when
-/// `UCL_ROOT_UAV_FULL_EXTENT=1`):
+/// Generic root-UAV extent resolver (strictly outside `BindEntry::state`, not invoked with
+/// `RootUavExtent::Tile`; step 2 only with `RootUavExtent::Whole`):
 /// 1. On 256-byte-aligned GPU-view addresses with a mapped CPU mirror, reads 64 bytes via
 ///    SEH-safe `dstorage::read_own` and checks `bvh::compressed_blas_bytes(&hdr)`;
 /// 2. Otherwise checks guest-owned live console buffers (`real::console_buffer_room_at_va`) or
 ///    a bounded dedicated view reservation (`Uma::view_reservation`, `<= 16 MiB`) — never
 ///    `real::live_pc_buffer_room`, which tracks unrelated non-UMA PC addresses;
 /// 3. Falls back to `ROOT_VIEW_BYTES` (64 KiB).
-pub(super) fn resolve_root_uav_extent(va: u64) -> ResolvedRootUavExtent {
+pub(in crate::hle::d3d12x) fn resolve_root_uav_extent(va: u64, mode: RootUavExtent) -> ResolvedRootUavExtent {
     resolve_root_uav_extent_with(
         va,
         |addr| {
@@ -279,6 +288,9 @@ pub(super) fn resolve_root_uav_extent(va: u64) -> ResolvedRootUavExtent {
             read_hdr64_from_cpu(cpu)
         },
         |addr, _cap| {
+            if mode != RootUavExtent::Whole {
+                return None;
+            }
             if let Some(room) = super::super::real::console_buffer_room_at_va(addr) {
                 return Some(room);
             }
@@ -364,11 +376,10 @@ pub(super) fn want_root_uav_bindings_with(
     }
 }
 
-/// Resolve and request root-UAV bindings strictly OUTSIDE `BindEntry::state`. When
-/// `UCL_ROOT_UAV_FULL_EXTENT=0` (default OFF), stays zero-cost by skipping guest-header /
-/// range resolution completely and demanding `ROOT_VIEW_BYTES` (64 KiB); when
-/// `UCL_ROOT_UAV_FULL_EXTENT=1`, resolves checked extent up to 16 MiB via SEH-safe `read_own`
-/// and guest-owned ranges. Always notifies `sparse::will_write` and updates lightweight
+/// Resolve and request root-UAV bindings strictly OUTSIDE `BindEntry::state`. With
+/// `RootUavExtent::Tile` it stays zero-cost by skipping guest-header / range resolution
+/// completely and demanding `ROOT_VIEW_BYTES` (64 KiB); otherwise it resolves the checked extent
+/// up to 16 MiB via SEH-safe `read_own` (and guest-owned ranges with `RootUavExtent::Whole`). Always notifies `sparse::will_write` and updates lightweight
 /// invalidation / remap telemetry.
 pub(super) fn want_root_uav_bindings(
     bindings: &[RootViewBinding],
@@ -378,18 +389,18 @@ pub(super) fn want_root_uav_bindings(
     if bindings.is_empty() {
         return;
     }
-    let full_extent = root_uav_full_extent_enabled();
+    let mode = root_uav_extent();
     ROOT_UAV_WANT_CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
         want_root_uav_bindings_with(
             bindings,
             path,
             vw_gen,
-            full_extent,
+            mode != RootUavExtent::Tile,
             &mut cache,
-            resolve_root_uav_extent,
+            |va| resolve_root_uav_extent(va, mode),
             |va, len| {
-                super::super::sparse::will_write(va as usize, len as usize);
+                super::super::sparse::shader_will_write(va as usize, len as usize);
             },
             |p, va, len, g| {
                 let _ = super::super::gpu_view_demand::want_with_gen(p, va, len, g);
@@ -573,6 +584,7 @@ mod root_uav_extent_tests {
             heaps: [false; 2],
             inline_ms: 16,
             remap_tables: None,
+            uav_tables: None,
         });
         let kinds = Arc::new(vec![RootViewKind::Srv, RootViewKind::Uav]);
         let mut s = State {
@@ -713,7 +725,7 @@ mod root_uav_extent_tests {
     }
 
     #[test]
-    fn root_uav_extent_resolution_caps_at_16mib_and_respects_default_off_flag() {
+    fn root_uav_extent_resolution_caps_at_16mib_and_reads_nothing_by_tile() {
         let va = 0x8_0020_0000u64;
         // 1. Compressed BLAS header (256 KiB) takes priority on 256-byte aligned VA.
         let hdr_256k = make_compressed_blas_hdr(256 << 10);
@@ -737,15 +749,16 @@ mod root_uav_extent_tests {
             ResolvedRootUavExtent { bytes: ROOT_UAV_MAX_EXTENT_BYTES, source: RootUavExtentSource::OtherResource }
         );
 
-        // 4. Default-OFF flag is strictly zero-cost: NEVER invokes the extent resolver and requests only 64 KiB.
-        assert!(!parse_env_default_off(None));
-        assert!(!parse_env_default_off(Some("0")));
-        assert!(parse_env_default_off(Some("1")));
-        let prev = TEST_ROOT_UAV_FULL_EXTENT_OVERRIDE.with(|c| c.replace(Some(false)));
-        assert!(!root_uav_full_extent_enabled());
-        TEST_ROOT_UAV_FULL_EXTENT_OVERRIDE.with(|c| c.set(Some(true)));
-        assert!(root_uav_full_extent_enabled());
-        TEST_ROOT_UAV_FULL_EXTENT_OVERRIDE.with(|c| c.set(prev));
+        // 4. `Tile` is strictly zero-cost: NEVER invokes the extent resolver and requests only 64 KiB.
+        assert_eq!([None, Some(""), Some("0"), Some("1")].map(parse_extent), [
+            RootUavExtent::Bvh,
+            RootUavExtent::Bvh,
+            RootUavExtent::Tile,
+            RootUavExtent::Whole,
+        ]);
+        let prev = TEST_ROOT_UAV_EXTENT_OVERRIDE.with(|c| c.replace(Some(RootUavExtent::Tile)));
+        assert_eq!(root_uav_extent(), RootUavExtent::Tile);
+        TEST_ROOT_UAV_EXTENT_OVERRIDE.with(|c| c.set(prev));
         let before = root_uav_telemetry_snapshot();
         let mut cache = RootViewWantCache::new();
         let mut got_off = Vec::new();
@@ -763,7 +776,7 @@ mod root_uav_extent_tests {
             |_, _| {},
             |_, addr, len, _| got_off.push((addr, len)),
         );
-        assert_eq!(resolve_calls_off, 0, "default-OFF path must never read guest headers or resolve extents");
+        assert_eq!(resolve_calls_off, 0, "`Tile` must never read guest headers or resolve extents");
         assert_eq!(got_off, vec![(va, ROOT_VIEW_BYTES)]);
         let mid = root_uav_telemetry_snapshot();
         assert!(mid.dispatches >= before.dispatches + 1);

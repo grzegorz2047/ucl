@@ -813,3 +813,642 @@ fn deferred_lazy_srv_stays_tracked_after_materialization_under_local_budget() {
         assert!(!super::super::super::vram::is_srv_tracked_for_test(&sc), "release must clear slot c");
     }
 }
+
+fn run_dead_texture_test_child(child_env: &str, test_name: &str) -> bool {
+    if std::env::var_os(child_env).is_some() {
+        return true;
+    }
+    let full = format!("hle::d3d12x::real::descriptor_heaps::tests::{test_name}");
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &full, "--nocapture"])
+        .env(child_env, "1")
+        .env("UCL_TEXTURE_LEVEL_PAGES", "1")
+        .env("UCL_VRAM_DEFERRED_LAZY", "1")
+        .env("UCL_RELEASE_DEAD_TEXTURES", "1")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    false
+}
+
+unsafe fn dead_test_setup_env() -> Option<(ID3D12Device, ID3D12DescriptorHeap, u64, u32)> {
+    let dev = warp_device()?;
+    if crate::gpu::uma::get().is_none() {
+        return None;
+    }
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    if dev.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &mut opts as *mut _ as *mut c_void, std::mem::size_of_val(&opts) as u32).is_err()
+        || opts.ResourceHeapTier.0 < 2
+        || opts.TiledResourcesTier.0 < D3D12_TILED_RESOURCES_TIER_2.0
+    {
+        return None;
+    }
+    let heap_iid = &ID3D12DescriptorHeap::IID as *const windows::core::GUID as *const GUID;
+    let d = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, 8, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32, 0];
+    let mut p = std::ptr::null_mut();
+    let hr = dev_create_descriptor_heap_x(dev.as_raw(), &d, heap_iid, &mut p);
+    assert!(hr >= 0 && !p.is_null(), "{hr:#x}");
+    let visible = ID3D12DescriptorHeap::from_raw(p);
+    assert!(super::super::super::console_heap::in_global(visible.as_raw() as usize));
+    let base = super::super::super::console_heap::start(visible.as_raw() as usize).unwrap();
+    let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    Some((dev, visible, base, inc))
+}
+
+fn dead_test_tex_desc() -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 512,
+        Height: 512,
+        DepthOrArraySize: 1,
+        MipLevels: 10,
+        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..Default::default()
+    }
+}
+
+fn dead_test_srv_desc(desc: &D3D12_RESOURCE_DESC) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: desc.Format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 2, MipLevels: 5, ..Default::default() },
+        },
+    }
+}
+
+unsafe fn dead_test_place_deferred(dev: &ID3D12Device, va: usize, desc: &D3D12_RESOURCE_DESC) -> (ID3D12Resource, usize) {
+    let res_iid = &ID3D12Resource::IID as *const windows::core::GUID as *const GUID;
+    let mut raw = std::ptr::null_mut();
+    let hr = super::super::super::vram::place_pages_with_reason(
+        dev.as_raw(),
+        va,
+        desc,
+        D3D12_RESOURCE_STATE_COMMON.0 as u32,
+        std::ptr::null(),
+        Some(2 << 20),
+        res_iid,
+        &mut raw,
+    )
+    .expect("deferred placement");
+    assert!(hr >= 0 && !raw.is_null(), "{hr:#x}");
+    let placeholder = ID3D12Resource::from_raw(raw);
+    let key = placeholder.as_raw() as usize;
+    assert!(super::super::super::vram::is_deferred(key));
+    (placeholder, key)
+}
+
+unsafe fn dead_test_committed(dev: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> ID3D12Resource {
+    let small = D3D12_RESOURCE_DESC { Width: 64, Height: 64, MipLevels: 1, ..*desc };
+    let mut res: Option<ID3D12Resource> = None;
+    dev.CreateCommittedResource(
+        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+        D3D12_HEAP_FLAG_NONE,
+        &small,
+        D3D12_RESOURCE_STATE_COMMON,
+        None,
+        &mut res,
+    )
+    .unwrap();
+    res.unwrap()
+}
+
+#[test]
+fn dead_texture_comeback_restores_unchanged_views() {
+    if !run_dead_texture_test_child("UCL_TEST_DEAD_RESTORE_UNCHANGED", "dead_texture_comeback_restores_unchanged_views") {
+        return;
+    }
+    use super::super::super::console_heap::{names_of, slot, GONE, SLOT};
+    use super::super::super::vram::{dead_textures, flush_deferred_srv_rewrites, materialize_deferred, MaterializeWhy};
+    unsafe {
+        let Some((dev, _visible, base, inc)) = dead_test_setup_env() else {
+            return crate::gpu::recomp::runner::skip_test("no WARP tiled tier >= 2 / UMA");
+        };
+        let bytes = |at: u64| std::slice::from_raw_parts(at as *const u8, inc as usize).to_vec();
+        let (a, b, c, ref_slot) = (base, base + SLOT as u64, base + 2 * SLOT as u64, base + 3 * SLOT as u64);
+        let (sa, sb, sc, sref) = (slot(a).unwrap(), slot(b).unwrap(), slot(c).unwrap(), slot(ref_slot).unwrap());
+        let desc = dead_test_tex_desc();
+        let view = dead_test_srv_desc(&desc);
+        let (placeholder, key) = dead_test_place_deferred(&dev, 0x5100_0000, &desc);
+
+        // Slot a: pre-materialization SRV.
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, a);
+        let real_1 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 1");
+        flush_deferred_srv_rewrites();
+        // Slot b: post-materialization SRV; slot c: post-materialization copy.
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, b);
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, c, b, XBOX_EXTRA_CBV_SRV_UAV);
+        assert!(super::super::super::vram::is_srv_tracked_for_test(&sa));
+        assert!(super::super::super::vram::is_srv_tracked_for_test(&sb));
+        assert!(super::super::super::vram::is_srv_tracked_for_test(&sc));
+        drop(real_1);
+
+        let before = dead_textures::stats_for_test();
+        let (ended_real, nulled) = dead_textures::end_for_test(key, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end dead texture");
+        assert_eq!(nulled, 3);
+        let null_view_a = bytes(sa.shared_srv);
+        let null_view_b = bytes(sb.shared_srv);
+        let null_view_c = bytes(sc.shared_srv);
+        assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0), (GONE, GONE, GONE));
+
+        // Comeback: keep `ended_real` alive so the new resource is guaranteed distinct.
+        let real_2 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 2");
+        assert_ne!(real_2.as_raw(), ended_real.as_raw());
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, ref_slot);
+        let expected = bytes(sref.shared_srv);
+        assert_ne!(expected, null_view_a);
+        assert_ne!(expected, null_view_b);
+        assert_ne!(expected, null_view_c);
+        assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0), (key, key, key));
+        assert_eq!(bytes(sa.shared_srv), expected);
+        assert_eq!(bytes(sb.shared_srv), expected);
+        assert_eq!(bytes(sc.shared_srv), expected);
+        let after = dead_textures::stats_for_test();
+        assert_eq!(after[2] - before[2], 1, "came back count");
+        assert_eq!(after[4] - before[4], 3, "views restored count");
+        drop(ended_real);
+        drop(real_2);
+        drop(placeholder);
+    }
+}
+
+#[test]
+fn dead_texture_comeback_leaves_rewritten_slots_as_title_left_them() {
+    if !run_dead_texture_test_child("UCL_TEST_DEAD_RESTORE_REWRITE", "dead_texture_comeback_leaves_rewritten_slots_as_title_left_them") {
+        return;
+    }
+    use super::super::super::console_heap::{names_of, slot, GONE, SLOT};
+    use super::super::super::vram::{dead_textures, flush_deferred_srv_rewrites, materialize_deferred, MaterializeWhy};
+    unsafe {
+        let Some((dev, _visible, base, inc)) = dead_test_setup_env() else {
+            return crate::gpu::recomp::runner::skip_test("no WARP tiled tier >= 2 / UMA");
+        };
+        let bytes = |at: u64| std::slice::from_raw_parts(at as *const u8, inc as usize).to_vec();
+        let (a, b, c, ref_slot) = (base, base + SLOT as u64, base + 2 * SLOT as u64, base + 3 * SLOT as u64);
+        let (sa, sb, sc, sref) = (slot(a).unwrap(), slot(b).unwrap(), slot(c).unwrap(), slot(ref_slot).unwrap());
+        let desc = dead_test_tex_desc();
+        let view = dead_test_srv_desc(&desc);
+        let (placeholder, key) = dead_test_place_deferred(&dev, 0x5200_0000, &desc);
+        let other = dead_test_committed(&dev, &desc);
+        let other_key = other.as_raw() as usize;
+
+        let real_1 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 1");
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, a);
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, b);
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, c);
+        drop(real_1);
+
+        let before = dead_textures::stats_for_test();
+        let (ended_real, nulled) = dead_textures::end_for_test(key, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end dead texture");
+        assert_eq!(nulled, 3);
+        assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0), (GONE, GONE, GONE));
+
+        // While ended, rewrite b to `other` and c to a null SRV.
+        let other_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        dev_create_srv_x(dev.as_raw(), other.as_raw(), &other_view, b);
+        let expected_b = bytes(sb.shared_srv);
+        dev_create_srv_x(dev.as_raw(), std::ptr::null_mut(), &view, c);
+        let expected_c = bytes(sc.shared_srv);
+        assert_eq!(names_of(&sb).0, other_key);
+        assert_eq!(names_of(&sc).0, 0);
+
+        let real_2 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 2");
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, ref_slot);
+        let expected_a = bytes(sref.shared_srv);
+
+        assert_eq!(names_of(&sa).0, key);
+        assert_eq!(bytes(sa.shared_srv), expected_a);
+        assert_eq!(names_of(&sb).0, other_key);
+        assert_eq!(bytes(sb.shared_srv), expected_b);
+        assert_eq!(names_of(&sc).0, 0);
+        assert_eq!(bytes(sc.shared_srv), expected_c);
+        let after = dead_textures::stats_for_test();
+        assert_eq!(after[2] - before[2], 1);
+        assert_eq!(after[4] - before[4], 1, "only untouched slot a restored");
+        drop(ended_real);
+        drop(real_2);
+        drop(placeholder);
+        drop(other);
+    }
+}
+
+#[test]
+fn dead_texture_comeback_leaves_copied_over_slots_as_title_left_them() {
+    if !run_dead_texture_test_child("UCL_TEST_DEAD_RESTORE_COPY", "dead_texture_comeback_leaves_copied_over_slots_as_title_left_them") {
+        return;
+    }
+    use super::super::super::console_heap::{names_of, slot, GONE, SLOT};
+    use super::super::super::vram::{dead_textures, flush_deferred_srv_rewrites, materialize_deferred, MaterializeWhy};
+    unsafe {
+        let Some((dev, _visible, base, inc)) = dead_test_setup_env() else {
+            return crate::gpu::recomp::runner::skip_test("no WARP tiled tier >= 2 / UMA");
+        };
+        let bytes = |at: u64| std::slice::from_raw_parts(at as *const u8, inc as usize).to_vec();
+        let (a, b, c, f, g, src_other, src_null, ref_slot) = (
+            base,
+            base + SLOT as u64,
+            base + 2 * SLOT as u64,
+            base + 3 * SLOT as u64,
+            base + 4 * SLOT as u64,
+            base + 5 * SLOT as u64,
+            base + 6 * SLOT as u64,
+            base + 7 * SLOT as u64,
+        );
+        let (sa, sb, sc, sf, sg, sref) = (
+            slot(a).unwrap(),
+            slot(b).unwrap(),
+            slot(c).unwrap(),
+            slot(f).unwrap(),
+            slot(g).unwrap(),
+            slot(ref_slot).unwrap(),
+        );
+        let desc = dead_test_tex_desc();
+        let view = dead_test_srv_desc(&desc);
+        let (tex_a, key_a) = dead_test_place_deferred(&dev, 0x5300_0000, &desc);
+        let (tex_b, key_b) = dead_test_place_deferred(&dev, 0x5400_0000, &desc);
+        let other = dead_test_committed(&dev, &desc);
+        let other_key = other.as_raw() as usize;
+        let other_view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        dev_create_srv_x(dev.as_raw(), other.as_raw(), &other_view, src_other);
+        dev_create_srv_x(dev.as_raw(), std::ptr::null_mut(), &view, src_null);
+
+        let real_a1 = materialize_deferred(key_a, false, MaterializeWhy::Upload).expect("materialize A1");
+        let real_b1 = materialize_deferred(key_b, false, MaterializeWhy::Upload).expect("materialize B1");
+        dev_create_srv_x(dev.as_raw(), tex_a.as_raw(), &view, a);
+        dev_create_srv_x(dev.as_raw(), tex_a.as_raw(), &view, b);
+        dev_create_srv_x(dev.as_raw(), tex_a.as_raw(), &view, c);
+        dev_create_srv_x(dev.as_raw(), tex_a.as_raw(), &view, f);
+        dev_create_srv_x(dev.as_raw(), tex_b.as_raw(), &view, g);
+        drop(real_a1);
+        drop(real_b1);
+
+        let before = dead_textures::stats_for_test();
+        let (ended_a, nulled_a) = dead_textures::end_for_test(key_a, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end A");
+        let (ended_b, nulled_b) = dead_textures::end_for_test(key_b, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end B");
+        assert_eq!((nulled_a, nulled_b), (4, 1));
+        assert_eq!((names_of(&sa).0, names_of(&sb).0, names_of(&sc).0, names_of(&sf).0, names_of(&sg).0), (GONE, GONE, GONE, GONE, GONE));
+
+        // Copy live `other` into b, null into c, and B's GONE slot g into f.
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, b, src_other, XBOX_EXTRA_CBV_SRV_UAV);
+        let expected_b = bytes(sb.shared_srv);
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, c, src_null, XBOX_EXTRA_CBV_SRV_UAV);
+        let expected_c = bytes(sc.shared_srv);
+        dev_copy_descriptors_simple_x(dev.as_raw(), 1, f, g, XBOX_EXTRA_CBV_SRV_UAV);
+        let null_f = bytes(sf.shared_srv);
+        assert_eq!((names_of(&sb).0, names_of(&sc).0, names_of(&sf).0), (other_key, 0, GONE));
+
+        // Bringing A back restores only a; b, c, and f stay as the title left them.
+        let real_a2 = materialize_deferred(key_a, false, MaterializeWhy::Upload).expect("materialize A2");
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), tex_a.as_raw(), &view, ref_slot);
+        let expected_a = bytes(sref.shared_srv);
+        assert_eq!(names_of(&sa).0, key_a);
+        assert_eq!(bytes(sa.shared_srv), expected_a);
+        assert_eq!(names_of(&sb).0, other_key);
+        assert_eq!(bytes(sb.shared_srv), expected_b);
+        assert_eq!(names_of(&sc).0, 0);
+        assert_eq!(bytes(sc.shared_srv), expected_c);
+        assert_eq!(names_of(&sf).0, GONE);
+        assert_eq!(bytes(sf.shared_srv), null_f);
+        let mid = dead_textures::stats_for_test();
+        assert_eq!(mid[2] - before[2], 1);
+        assert_eq!(mid[4] - before[4], 1, "only slot a restored on A comeback");
+
+        // Bringing B back now restores both g and the copied slot f to B's new resource.
+        let real_b2 = materialize_deferred(key_b, false, MaterializeWhy::Upload).expect("materialize B2");
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), tex_b.as_raw(), &view, ref_slot);
+        let expected_b2 = bytes(sref.shared_srv);
+        assert_eq!((names_of(&sg).0, names_of(&sf).0), (key_b, key_b));
+        assert_eq!(bytes(sg.shared_srv), expected_b2);
+        assert_eq!(bytes(sf.shared_srv), expected_b2);
+        let after = dead_textures::stats_for_test();
+        assert_eq!(after[2] - mid[2], 1);
+        assert_eq!(after[4] - mid[4], 2, "slots g and f restored on B comeback");
+        drop(ended_a);
+        drop(ended_b);
+        drop(real_a2);
+        drop(real_b2);
+        drop(tex_a);
+        drop(tex_b);
+        drop(other);
+    }
+}
+
+#[test]
+fn dead_texture_ended_twice_restores_cleanly_without_growth() {
+    if !run_dead_texture_test_child("UCL_TEST_DEAD_RESTORE_TWICE", "dead_texture_ended_twice_restores_cleanly_without_growth") {
+        return;
+    }
+    use super::super::super::console_heap::{names_of, slot, GONE, SLOT};
+    use super::super::super::vram::{dead_textures, flush_deferred_srv_rewrites, materialize_deferred, tracked_srv_count_for_test, MaterializeWhy};
+    unsafe {
+        let Some((dev, _visible, base, inc)) = dead_test_setup_env() else {
+            return crate::gpu::recomp::runner::skip_test("no WARP tiled tier >= 2 / UMA");
+        };
+        let bytes = |at: u64| std::slice::from_raw_parts(at as *const u8, inc as usize).to_vec();
+        let (a, ref_slot) = (base, base + SLOT as u64);
+        let (sa, sref) = (slot(a).unwrap(), slot(ref_slot).unwrap());
+        let desc = dead_test_tex_desc();
+        let view = dead_test_srv_desc(&desc);
+        let (placeholder, key) = dead_test_place_deferred(&dev, 0x5500_0000, &desc);
+
+        let real_1 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 1");
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, a);
+        assert_eq!(tracked_srv_count_for_test(key), 1);
+        drop(real_1);
+
+        let s0 = dead_textures::stats_for_test();
+        let (ended_1, nulled_1) = dead_textures::end_for_test(key, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end 1");
+        assert_eq!(nulled_1, 1);
+        assert_eq!(names_of(&sa).0, GONE);
+        let null_1 = bytes(sa.shared_srv);
+
+        let real_2 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 2");
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, ref_slot);
+        let expected_2 = bytes(sref.shared_srv);
+        assert_ne!(expected_2, null_1);
+        assert_eq!(names_of(&sa).0, key);
+        assert_eq!(bytes(sa.shared_srv), expected_2);
+        let s1 = dead_textures::stats_for_test();
+        assert_eq!((s1[2] - s0[2], s1[4] - s0[4]), (1, 1));
+        assert_eq!(tracked_srv_count_for_test(key), 2, "slot a + reference slot");
+        drop(real_2);
+
+        // End a second time, then come back again (overwrite ref_slot with null first so only slot a remains).
+        dev_create_srv_x(dev.as_raw(), std::ptr::null_mut(), &view, ref_slot);
+        assert_eq!(tracked_srv_count_for_test(key), 1);
+        let (ended_2, nulled_2) = dead_textures::end_for_test(key, D3D12_RESOURCE_STATE_COMMON.0 as u32).expect("end 2");
+        assert_eq!(nulled_2, 1);
+        assert_eq!(names_of(&sa).0, GONE);
+        let null_2 = bytes(sa.shared_srv);
+
+        let real_3 = materialize_deferred(key, false, MaterializeWhy::Upload).expect("materialize 3");
+        flush_deferred_srv_rewrites();
+        dev_create_srv_x(dev.as_raw(), placeholder.as_raw(), &view, ref_slot);
+        let expected_3 = bytes(sref.shared_srv);
+        assert_ne!(expected_3, null_2);
+        assert_eq!(names_of(&sa).0, key);
+        assert_eq!(bytes(sa.shared_srv), expected_3);
+        let s2 = dead_textures::stats_for_test();
+        assert_eq!((s2[2] - s1[2], s2[4] - s1[4]), (1, 1));
+        // Remove scratch ref_slot and verify tracked count for `key` is still exactly 1.
+        dev_create_srv_x(dev.as_raw(), std::ptr::null_mut(), &view, ref_slot);
+        assert_eq!(tracked_srv_count_for_test(key), 1, "ended twice must not grow tracked SRVs");
+        drop(ended_1);
+        drop(ended_2);
+        drop(real_3);
+        drop(placeholder);
+    }
+}
+
+/// `#4153` A2: with `UCL_RELEASE_DEAD_SMALL_TEXTURES=1`, a dead `prefer_committed` deferred texture
+/// unmaterializes (dropping `deferred_small_committed_bytes_for` to 0 and returning its driver
+/// resource through `late_release`), nulls its shared-heap SRV, and on comeback *without* any new
+/// CPU WriteWatch write re-uploads the full texture so GPU texels still match `0xA7`.
+#[test]
+fn dead_small_committed_comeback_reuploads_texels_and_drops_bytes() {
+    const CHILD: &str = "UCL_TEST_DEAD_SMALL_COMEBACK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hle::d3d12x::real::descriptor_heaps::tests::dead_small_committed_comeback_reuploads_texels_and_drops_bytes",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("UCL_TEXTURE_LEVEL_PAGES", "1")
+            .env("UCL_VRAM_DEFERRED_LAZY", "1")
+            .env("UCL_VRAM_SAMPLED_PAGES_MIN_KB", "512")
+            .env("UCL_VRAM_DEFERRED_SMALL_MIN_KB", "64")
+            .env("UCL_RELEASE_DEAD_TEXTURES", "1")
+            .env("UCL_RELEASE_DEAD_SMALL_TEXTURES", "1")
+            .env("UCL_LATE_RELEASE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    use super::super::super::console_heap::{names_of, slot, GONE, SLOT};
+    use super::super::super::title_textures;
+    use super::super::super::vram::{self, dead_textures};
+    use crate::gpu::texture;
+    use crate::hle::xg;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    let _vram_guard = vram::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        let Some((dev, _visible, srv_base, inc)) = dead_test_setup_env() else {
+            return crate::gpu::recomp::runner::skip_test("no WARP tiled tier >= 2 / UMA");
+        };
+        let queue: ID3D12CommandQueue = dev.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).unwrap();
+        let Some(uma) = crate::gpu::uma::get() else {
+            return crate::gpu::recomp::runner::skip_test("no UMA");
+        };
+        let Some(base) = uma.alloc(4usize << 20, 0x1_0000).map(|p| p as usize) else {
+            return crate::gpu::recomp::runner::skip_test("UMA alloc failed");
+        };
+        let dev_key = dev.as_raw() as usize;
+        let riid = &ID3D12Resource::IID as *const windows::core::GUID as *const GUID;
+        let console_desc = |w: u64, h: u32| {
+            let mut d = [0u8; 0x38];
+            d[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+            d[0x10..0x18].copy_from_slice(&w.to_le_bytes());
+            d[0x18..0x1c].copy_from_slice(&h.to_le_bytes());
+            d[0x1c..0x1e].copy_from_slice(&1u16.to_le_bytes());
+            d[0x1e..0x20].copy_from_slice(&1u16.to_le_bytes());
+            d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes()); // R8G8B8A8_UNORM
+            d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+            d[0x2c..0x30].copy_from_slice(&0x109u32.to_le_bytes());
+            d
+        };
+        let write_tiled = |va: usize, desc: &[u8; 0x38], seed: u8| {
+            let tex = xg::Texture::new(desc).unwrap();
+            let s = tex.texels().unwrap();
+            let bytes = std::slice::from_raw_parts_mut(va as *mut u8, tex.size() as usize);
+            bytes.fill(0);
+            for (m, l) in s.chain.levels.iter().enumerate() {
+                let pat: Vec<u8> = (0..l.width * l.height * s.bpe as usize)
+                    .map(|k| seed.wrapping_add((k * 13) as u8))
+                    .collect();
+                s.chain.tile_level(bytes, m, 0, &pat);
+            }
+        };
+        let read_sub = |r: &ID3D12Resource| -> Vec<u8> {
+            let rd = r.GetDesc();
+            let mut fp = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+            let (mut rows, mut row_bytes, mut total) = (0u32, 0u64, 0u64);
+            dev.GetCopyableFootprints(&rd, 0, 1, 0, Some(&mut fp), Some(&mut rows), Some(&mut row_bytes), Some(&mut total));
+            let mut rb: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: total,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    ..Default::default()
+                },
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                None,
+                &mut rb,
+            )
+            .unwrap();
+            let rb = rb.unwrap();
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&rb),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(r),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.Close().unwrap();
+            title_textures::own_work(|| {
+                vram::before_execute(&queue);
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                texture::wait(&dev, &queue).unwrap();
+            });
+            let mut p = std::ptr::null_mut();
+            rb.Map(0, None, Some(&mut p)).unwrap();
+            let mut out = Vec::with_capacity(rows as usize * row_bytes as usize);
+            for y in 0..rows as usize {
+                out.extend_from_slice(std::slice::from_raw_parts(
+                    (p as *const u8).add(y * fp.Footprint.RowPitch as usize),
+                    row_bytes as usize,
+                ));
+            }
+            rb.Unmap(0, None);
+            out
+        };
+
+        // `P`: 256x128 RGBA8 (128 KiB -> prefer_committed deferred texture).
+        let p_desc = console_desc(256, 128);
+        let mut p_raw = std::ptr::null_mut();
+        let hr = super::super::super::device_x::create_placed_resource_x(
+            dev.as_raw(),
+            base as u64,
+            p_desc.as_ptr(),
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            std::ptr::null(),
+            riid,
+            &mut p_raw,
+        );
+        assert!(hr >= 0 && !p_raw.is_null(), "CreatePlacedResourceX(P) failed: {hr:#x}");
+        let p_res = ID3D12Resource::from_raw(p_raw);
+        let p_key = p_res.as_raw() as usize;
+        assert!(vram::is_small_deferred(p_key), "expected prefer_committed small deferred texture");
+
+        let p_srv_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let (srv_a, srv_ref) = (srv_base, srv_base + SLOT as u64);
+        let (sa, sref) = (slot(srv_a).unwrap(), slot(srv_ref).unwrap());
+        let bytes_at = |at: u64| std::slice::from_raw_parts(at as *const u8, inc as usize).to_vec();
+        dev_create_srv_x(dev.as_raw(), p_res.as_raw(), &p_srv_desc, srv_a);
+
+        // First upload materializes `P` as committed and fills exact `0xA7` texels.
+        write_tiled(base, &p_desc, 0xA7);
+        let want_a7 = title_textures::subresources(base, &xg::Texture::new(&p_desc).unwrap()).swap_remove(0).data;
+        title_textures::refresh(queue.as_raw());
+        vram::flush_deferred_srv_rewrites();
+        assert_eq!(vram::materialized_is_reserved(p_key), Some(false), "must be committed");
+        assert!(vram::deferred_small_committed_bytes_for(dev_key) >= 128 * 1024);
+        let real_1 = vram::materialized_resource(p_key).expect("materialized 1");
+        assert_eq!(read_sub(&real_1), want_a7, "initial upload texels must match");
+        drop(real_1);
+
+        // Different-range placement `Q` (256x256, 256 KiB) supersedes `P`.
+        let q_desc = console_desc(256, 256);
+        let mut q_raw = std::ptr::null_mut();
+        let hr = super::super::super::device_x::create_placed_resource_x(
+            dev.as_raw(),
+            base as u64,
+            q_desc.as_ptr(),
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            std::ptr::null(),
+            riid,
+            &mut q_raw,
+        );
+        assert!(hr >= 0 && !q_raw.is_null(), "CreatePlacedResourceX(Q) failed: {hr:#x}");
+        let q_res = ID3D12Resource::from_raw(q_raw);
+        let q_key = q_res.as_raw() as usize;
+
+        assert!(
+            title_textures::covered_for_dead_textures(Some(p_key), false).is_empty(),
+            "sub-switch off must not select non-placed prefer_committed entry"
+        );
+        assert_eq!(
+            title_textures::covered_for_dead_textures(Some(p_key), true).len(),
+            1,
+            "sub-switch on must select shadowed prefer_committed entry"
+        );
+
+        // End `P`: committed bytes MUST drop to 0 and SRV slot becomes GONE.
+        let (ended_real, nulled) = dead_textures::end_for_test(p_key, D3D12_RESOURCE_STATE_COMMON.0 as u32)
+            .expect("end dead small committed texture");
+        assert_eq!(nulled, 1);
+        assert_eq!(names_of(&sa).0, GONE);
+        assert_eq!(vram::deferred_small_committed_bytes_for(dev_key), 0, "committed bytes must fall to 0");
+        super::super::super::late_release::hold_owned_resource(ended_real);
+        super::super::super::late_release::drain_known(true);
+        assert_eq!(super::super::super::late_release::held_bytes_for(dev_key), 0);
+
+        // Comeback WITHOUT modifying CPU memory (base still holds 0xA7, no new WriteWatch dirty).
+        title_textures::forget(q_key);
+        drop(q_res);
+        title_textures::refresh(queue.as_raw());
+        vram::flush_deferred_srv_rewrites();
+
+        let real_2 = vram::materialized_resource(p_key).expect("P must come back on refresh");
+        assert_eq!(vram::materialized_is_reserved(p_key), Some(false));
+        assert!(vram::deferred_small_committed_bytes_for(dev_key) >= 128 * 1024);
+        dev_create_srv_x(dev.as_raw(), p_res.as_raw(), &p_srv_desc, srv_ref);
+        assert_eq!(names_of(&sa).0, p_key);
+        assert_eq!(bytes_at(sa.shared_srv), bytes_at(sref.shared_srv), "SRV must be restored on comeback");
+        assert_eq!(
+            read_sub(&real_2),
+            want_a7,
+            "comeback must re-upload whole texture even without new CPU WriteWatch writes"
+        );
+
+        drop(real_2);
+        title_textures::forget(p_key);
+        drop(p_res);
+    }
+}

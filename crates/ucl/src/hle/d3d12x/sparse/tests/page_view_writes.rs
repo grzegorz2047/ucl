@@ -798,3 +798,113 @@ fn collect_view_write_notes_batch_bounds_adaptive_walk_and_sorted_window_tiles()
         assert_eq!(v.s.window_tiles_for_sorted(&sorted_ranges), v.s.window_tiles_for(&sorted_ranges));
     }
 }
+
+#[test]
+fn land_shader_copies_env_and_range_subtraction() {
+    assert!(!parse_land_shader_copies_enabled(None));
+    assert!(!parse_land_shader_copies_enabled(Some("")));
+    assert!(!parse_land_shader_copies_enabled(Some("0")));
+    assert!(!parse_land_shader_copies_enabled(Some("false")));
+    assert!(parse_land_shader_copies_enabled(Some("1")));
+    assert!(parse_land_shader_copies_enabled(Some("true")));
+    assert!(parse_land_shader_copies_enabled(Some("ON")));
+
+    assert_eq!(
+        subtract_sorted_ranges(&[(0x100, 0x300)], &[]),
+        vec![(0x100, 0x300)]
+    );
+    assert_eq!(
+        subtract_sorted_ranges(&[(0x100, 0x400)], &[(0x200, 0x100)]),
+        vec![(0x100, 0x100), (0x300, 0x200)]
+    );
+    assert_eq!(
+        subtract_sorted_ranges(&[(0x100, 0x200), (0x500, 0x200)], &[(0x000, 0x180), (0x280, 0x300)]),
+        vec![(0x180, 0x100), (0x580, 0x180)]
+    );
+
+    let prev = TEST_LAND_SHADER_COPIES_OVERRIDE.with(|c| c.replace(Some(false)));
+    {
+        let due = super::super::owed_uses::wait_for_memory([]);
+        assert!(due.is_some());
+        keep_shader_writes(&[(TILE, 64, true)]);
+        assert!(!has_shader_copy_readbacks(), "override=false must disable shader copy readbacks");
+        TEST_LAND_SHADER_COPIES_OVERRIDE.with(|c| c.set(Some(true)));
+        assert!(has_shader_copy_readbacks(), "override=true with shader writes must enable readbacks");
+    }
+    assert!(!has_shader_copy_readbacks(), "dropping Due clears shader write asks");
+    TEST_LAND_SHADER_COPIES_OVERRIDE.with(|c| c.set(prev));
+}
+
+#[test]
+fn shader_written_copy_lands_preserving_cpu_chunks_and_skipping_page_views() {
+    unsafe {
+        let Some(mut v) = Views::new(4) else {
+            return crate::gpu::recomp::runner::skip_test("no reserved buffers");
+        };
+        if v.s.rbq.is_none() {
+            return crate::gpu::recomp::runner::skip_test("no async readback queue");
+        }
+        let _ctrl = v.attach_fake_gpu();
+        v.commit(0, 2);
+        let (w0, c0) = (v.w, v.c);
+        let (w1, c1) = (v.w + TILE, v.c + TILE);
+
+        // Tile w0: pool copy with 0x11 in chunk 0 [0..64) and 0x22 in chunk 1 [64..128).
+        std::ptr::write_bytes(c0 as *mut u8, 0, TILE);
+        std::ptr::write_bytes(c0 as *mut u8, 0x11, CHUNK);
+        std::ptr::write_bytes((c0 + CHUNK) as *mut u8, 0x22, CHUNK);
+        v.s.link_mirror(w0, c0);
+        assert!(v.s.new_mirror(w0, c0, 0, MirrorForce::Asked), "new_mirror w0");
+
+        // Tile w1: live page view with 0x33 in chunk 0.
+        std::ptr::write_bytes(c1 as *mut u8, 0, TILE);
+        std::ptr::write_bytes(c1 as *mut u8, 0x33, CHUNK);
+        let _ = v.insert_live_view(w1, c1);
+
+        let q = v.title.clone();
+        let _ = v.s.before_execute_on(&q, &[], PAGE);
+        let _ = v.s.wait_for(v.s.value);
+
+        // Simulate a shader writing 0xAA to chunk 0 and 0xBB to chunk 1 of the pool copy w0.
+        let mut gpu_bytes = vec![0u8; 2 * CHUNK];
+        gpu_bytes[..CHUNK].fill(0xAA);
+        gpu_bytes[CHUNK..].fill(0xBB);
+        v.gpu_fill(&q, 0, &gpu_bytes);
+
+        // Simulate a concurrent CPU write of 0xCC to chunk 1 after upload.
+        std::ptr::write_bytes((c0 + CHUNK) as *mut u8, 0xCC, CHUNK);
+
+        // Submit readback covering both pool copy w0 and live page view w1.
+        v.s.after_execute_with_shader_copies(&q, &[], &[], &[(w0, 256), (w1, 256)]);
+        {
+            let rq = v.s.readbacks.lock().unwrap();
+            assert_eq!(rq.rb_jobs.len(), 1, "expected exactly one async readback job");
+            assert!(rq.imm_jobs.is_empty(), "shader-only copy must not enqueue ImmJob");
+            let copies = &rq.rb_jobs[0].copies;
+            assert!(!copies.is_empty(), "pool copy w0 must be scheduled");
+            assert!(
+                copies.iter().all(|&(va, _, len, _, gpu_written)| va >= w0 && va + len <= w0 + TILE && !gpu_written),
+                "only pool copy w0 with gpu_written=false may be read back, got {copies:x?}"
+            );
+        }
+
+        let _ = v.s.drain_readbacks(Drain::TitleDone);
+        let c0_chunk0 = std::slice::from_raw_parts(c0 as *const u8, CHUNK);
+        let c0_chunk1 = std::slice::from_raw_parts((c0 + CHUNK) as *const u8, CHUNK);
+        let c1_chunk0 = std::slice::from_raw_parts(c1 as *const u8, CHUNK);
+        assert_eq!(c0_chunk0, &[0xAA; CHUNK], "shader-written chunk 0 must land in CPU page");
+        assert_eq!(c0_chunk1, &[0xCC; CHUNK], "CPU-modified chunk 1 must stay the CPU's");
+        assert_eq!(c1_chunk0, &[0x33; CHUNK], "page-view tile must remain untouched");
+        let expected_h0 = chunk_hash(&[0xAA; CHUNK]);
+        let landed_h0 = v.s.mapped[&w0].sent[0].as_deref().map(|h| h[0]);
+        assert_eq!(landed_h0, Some(expected_h0), "sent hash of landed chunk 0 must update");
+
+        // Page-view tile w1 alone must produce zero readback jobs and zero imm jobs.
+        v.s.after_execute_with_shader_copies(&q, &[], &[], &[(w1, 256)]);
+        {
+            let rq = v.s.readbacks.lock().unwrap();
+            assert!(rq.rb_jobs.is_empty(), "page view tile w1 must not be read back");
+            assert!(rq.imm_jobs.is_empty(), "page view tile w1 must not enqueue ImmJob");
+        }
+    }
+}

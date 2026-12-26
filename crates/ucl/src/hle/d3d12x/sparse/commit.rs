@@ -839,6 +839,12 @@ impl State {
     pub(super) unsafe fn decommit_range_with_flush(&mut self, a: usize, n: usize, flush: bool) {
         let mut pools: Vec<(usize, (u32, u32))> = Vec::new();
         let end = a.saturating_add(n);
+        if super::super::readback_check::enabled() {
+            let rq = self.readbacks.lock().unwrap();
+            let own = |va: usize| self.mapped.get(&(va & !(TILE - 1))).is_some_and(|e| e.src == 0);
+            let copies = rq.rb_jobs.iter().flat_map(|job| &job.copies).map(|&(va, _, len, _, _)| (va, len));
+            super::super::readback_check::decommitted(a, end, copies.filter(|&(va, _)| own(va)));
+        }
         // tiles over a CPU view go as a whole (their holes are the CPU view's pages, not these)
         if !self.mirror_src.is_empty() {
             let mut t = a & !(TILE - 1);
@@ -970,6 +976,7 @@ impl State {
             || self.mapped.contains_key(&at)
             || self.mirror_src.contains_key(&at)
             || self.has_view_or_again(at)
+            || !self.tile_open(at)
         {
             return false;
         }

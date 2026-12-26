@@ -1741,6 +1741,7 @@ unsafe fn copy_any_tex_sample(
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: view.subresource },
     };
+    super::vram::check_pc_resource_not_placeholder("tiny_uav_probe::srv", list.GetType().0, "src", tex.as_raw() as usize);
     list.CopyTextureRegion(&dst, 0, 0, 0, &src, src_box.as_ref().map(|b| b as *const D3D12_BOX));
     let mut dst = dst;
     let mut src = src;
@@ -1904,6 +1905,7 @@ unsafe fn copy_tiny_tex(
         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: ti.subresource },
     };
+    super::vram::check_pc_resource_not_placeholder("tiny_uav_probe::uav", list.GetType().0, "src", tex.as_raw() as usize);
     list.CopyTextureRegion(&dst, 0, 0, 0, &src, src_box.as_ref().map(|b| b as *const D3D12_BOX));
     let mut dst = dst;
     let mut src = src;

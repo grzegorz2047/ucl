@@ -1124,6 +1124,45 @@ fn away_call_reclaim_budget_caps_scatter_and_spends_ballast_in_home_again() {
     }
 }
 
+/// Before a page's bytes are copied away from an address, the address is named as given up and
+/// `times_given_up` has changed: a write that lands behind the copy is seen by who made it.
+#[test]
+fn a_move_is_counted_before_its_copy() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            BEFORE_MOVE_COPY.with(|h| *h.borrow_mut() = None);
+        }
+    }
+    unsafe {
+        let mut page = [0usize];
+        let mut n = 1;
+        assert_ne!(AllocateTitlePhysicalPages(usize::MAX as *mut c_void, 0x2000_0000, &mut n, page.as_mut_ptr()), 0);
+        let va = mem::VirtualAlloc(std::ptr::null(), 2 * PHYS_PAGE, mem::MEM_RESERVE, mem::PAGE_READWRITE) as usize;
+        assert_ne!(va, 0);
+        let (a, b) = (va, va + PHYS_PAGE);
+        let map = |at: usize| MapTitlePhysicalPages(at as *mut c_void, 1, 0, mem::PAGE_READWRITE, [page[0]].as_mut_ptr()) as usize;
+        assert_eq!(map(a), a);
+        std::ptr::write_volatile(a as *mut u32, 0x1234_5678);
+        let before = times_given_up(a + 0x100, 0x200);
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let _reset = Reset;
+        let to = seen.clone();
+        BEFORE_MOVE_COPY.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move |from, _| {
+                if from == a {
+                    to.set(Some((times_given_up(a + 0x100, 0x200) != before, title_pages::given_up_in(a, a + 1).len())));
+                }
+            }))
+        });
+        assert_eq!(map(b), b);
+        assert_eq!(seen.get(), Some((true, 1)), "counted and named before the copy");
+        assert_eq!(std::ptr::read_volatile(b as *const u32), 0x1234_5678);
+        assert_ne!(FreeTitlePhysicalPages(std::ptr::null_mut(), 1, page.as_mut_ptr()), 0);
+        let _ = mem::VirtualFree(va as *mut c_void, 0, mem::MEM_RELEASE);
+    }
+}
+
 /// Moving-page copies (`map_pages`, `move_away`, `unmap_away`) must copy the 64 KiB bytes BEFORE
 /// publishing `at` via `mirrors::page_at`, must hold `STATE` during `copy_nonoverlapping` when
 /// `SOURCES` shows `from`, must finish WITHOUT waiting for `STATE` when `SOURCES` does not show

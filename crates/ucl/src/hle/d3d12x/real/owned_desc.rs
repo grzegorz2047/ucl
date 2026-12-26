@@ -62,7 +62,7 @@ pub(crate) fn shader_set_key<'a>(blobs: impl IntoIterator<Item = &'a [u8]>) -> u
 mod shaders_key_tests;
 
 impl OwnedDesc {
-    fn shader_blobs(&self) -> &[Arc<[u8]>] {
+    pub(super) fn shader_blobs(&self) -> &[Arc<[u8]>] {
         match self {
             OwnedDesc::Compute(_, b, _) => b,
             OwnedDesc::Graphics(_, b, ..) => b,
@@ -118,6 +118,89 @@ impl OwnedDesc {
             OwnedDesc::Stream(d, ..) => d.as_ptr() as *const c_void,
         }
     }
+
+    /// This description without its shaders, for `with_shaders` to complete again: their lengths
+    /// stay, their pointers are cleared, or in a stream give the shader's place in `shader_blobs`.
+    /// Given back as it was when a shader pointer is not one of its blobs.
+    pub(super) fn without_shaders(mut self) -> Result<Self, Self> {
+        match &mut self {
+            OwnedDesc::Compute(d, blobs, _) => {
+                d.CS.pShaderBytecode = std::ptr::null();
+                *blobs = Box::default();
+            }
+            OwnedDesc::Graphics(d, blobs, ..) => {
+                for b in [&mut d.VS, &mut d.PS, &mut d.DS, &mut d.HS, &mut d.GS] {
+                    b.pShaderBytecode = std::ptr::null();
+                }
+                *blobs = Box::default();
+            }
+            OwnedDesc::Stream(_, buf, blobs, ..) => {
+                let Some(at) = stream_shader_offsets(buf) else { return Err(self) };
+                let places: Option<Vec<usize>> = at
+                    .iter()
+                    .map(|&at| {
+                        let p = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap());
+                        blobs.iter().position(|b| b.as_ptr() as u64 == p)
+                    })
+                    .collect();
+                let Some(places) = places else { return Err(self) };
+                for (&at, place) in at.iter().zip(places) {
+                    buf[at..at + 8].copy_from_slice(&(place as u64).to_le_bytes());
+                }
+                *blobs = Box::default();
+            }
+        }
+        Ok(self)
+    }
+
+    /// A copy of a description from `without_shaders`, with `blobs` for its shaders.
+    pub(super) fn with_shaders(&self, blobs: Box<[Arc<[u8]>]>) -> Option<Self> {
+        Some(match self {
+            OwnedDesc::Compute(d, _, recipe) => {
+                let mut d = d.clone();
+                d.CS = bytecode(blobs.first()?);
+                OwnedDesc::Compute(d, blobs, recipe.clone())
+            }
+            OwnedDesc::Graphics(d, _, elems, recipe) => {
+                let (mut d, elems) = (d.clone(), elems.clone());
+                let mut next = blobs.iter();
+                // (the order `own_graphics` took them in)
+                for b in [&mut d.VS, &mut d.PS, &mut d.DS, &mut d.HS, &mut d.GS] {
+                    if b.BytecodeLength != 0 {
+                        *b = bytecode(next.next()?);
+                    }
+                }
+                if !elems.is_empty() {
+                    d.InputLayout.pInputElementDescs = elems.as_ptr();
+                }
+                OwnedDesc::Graphics(d, blobs, elems, recipe.clone())
+            }
+            OwnedDesc::Stream(_, buf, _, layouts, views, recipe) => {
+                let mut buf = buf.clone();
+                for at in stream_shader_offsets(&buf)? {
+                    let place = u64::from_le_bytes(buf[at..at + 8].try_into().unwrap()) as usize;
+                    buf[at..at + 8].copy_from_slice(&(blobs.get(place)?.as_ptr() as u64).to_le_bytes());
+                }
+                let d = [buf.len(), buf.as_ptr() as usize];
+                OwnedDesc::Stream(d, buf, blobs, layouts.clone(), views.clone(), recipe.clone())
+            }
+        })
+    }
+}
+
+/// Where the shader pointers of an owned pipeline state stream are, those with a shader.
+fn stream_shader_offsets(buf: &[u8]) -> Option<Vec<usize>> {
+    let (mut found, mut off) = (Vec::with_capacity(2), 0usize);
+    while off < buf.len() {
+        let ty = u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?);
+        let (size, align) = super::super::null::subobject_payload(ty)?;
+        let at = off + if align == 8 { 8 } else { 4 };
+        if matches!(ty, 1..=6 | 24 | 25) && u64::from_le_bytes(buf.get(at + 8..at + 16)?.try_into().ok()?) != 0 {
+            found.push(at);
+        }
+        off = (at + size + 7) & !7;
+    }
+    Some(found)
 }
 
 const SHADER_BLOB_SHARDS: usize = 32;

@@ -837,6 +837,7 @@ fn clone_upload_item(it: &texture_upload::Item) -> texture_upload::Item {
         known: it.known.clone(),
         pages: it.pages.clone(),
         mapped_levels: it.mapped_levels,
+        subresource_filter: it.subresource_filter.clone(),
     }
 }
 
@@ -1335,9 +1336,14 @@ pub(super) unsafe fn submit_on_planned(
     )
 }
 
-/// Test-only direct wrapper for unit tests that submit static `Item` slices without batch tracking.
-#[cfg(test)]
-pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+/// Submit owed-init items on `queue` (UCL's own upload queue) without `gpu_written` suppression
+/// so newly mapped or freshly materialized owed subresources initialize from title CPU memory even
+/// after another subresource of the same texture has been GPU-written (`rev#4204`).
+pub(super) unsafe fn submit_on_owed(
+    dev: &ID3D12Device,
+    queue: &ID3D12CommandQueue,
+    items: &[texture_upload::Item],
+) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| texture_upload::prepare(dev, items)))
         .map_err(|_| "texture upload: planning the upload buffer panicked".to_string())?;
     if !super::super::vram::before_execute_for_upload(queue) {
@@ -1349,6 +1355,12 @@ pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, i
         SubmitStep::Fatal(e) => Err(e),
         SubmitStep::RebindAdvanced | SubmitStep::NewlyGpuWritten => unreachable!(),
     }
+}
+
+/// Test-only direct wrapper for unit tests that submit static `Item` slices without batch tracking.
+#[cfg(test)]
+pub(super) unsafe fn submit_on(dev: &ID3D12Device, queue: &ID3D12CommandQueue, items: &[texture_upload::Item]) -> Result<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>), String> {
+    submit_on_owed(dev, queue, items)
 }
 
 #[test]

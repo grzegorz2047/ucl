@@ -22,7 +22,7 @@ pub(in crate::hle::d3d12x) struct ComputeBuildKey {
     device: usize,
     node_mask: u32,
     flags: i32,
-    shader: Arc<[u8]>,
+    shader: KeyShader,
     shader_digest: u64,
     shader_len: usize,
     windows: u32,
@@ -30,6 +30,14 @@ pub(in crate::hle::d3d12x) struct ComputeBuildKey {
     policy: ComputePolicyKey,
     abi_schema: u32,
     static_sampler_base: u32,
+}
+
+/// The shader a key names: its bytes, or its one place on the shader shelf. The two never compare
+/// equal; at worst the same program is then built twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum KeyShader {
+    Bytes(Arc<[u8]>),
+    Shelved(super::shader_shelf::ShelfRef),
 }
 
 impl PartialEq for ComputeBuildKey {
@@ -66,6 +74,12 @@ impl Hash for ComputeBuildKey {
 }
 
 impl ComputeBuildKey {
+    /// This key without the shader's bytes, which are on the shader shelf at `shader`.
+    pub(super) fn with_shelved_shader(mut self, shader: super::shader_shelf::ShelfRef) -> Self {
+        self.shader = KeyShader::Shelved(shader);
+        self
+    }
+
     pub(in crate::hle::d3d12x) fn capture(
         device: usize,
         desc: &D3D12_COMPUTE_PIPELINE_STATE_DESC,
@@ -128,7 +142,7 @@ impl ComputeBuildKey {
             device,
             node_mask: super::canonical_node_mask(node_mask),
             flags,
-            shader,
+            shader: KeyShader::Bytes(shader),
             shader_digest,
             shader_len,
             windows,

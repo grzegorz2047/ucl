@@ -376,6 +376,33 @@ fn worker_idle_secs_parsing_and_band_retirement_respawns_on_demand() {
     q.shutdown();
 }
 
+/// A thread can be created and never run (Wine without sockets for its pipes): such a worker must
+/// not keep its place, or a wanted build waits for good.
+#[test]
+fn a_worker_that_never_reports_gives_its_place_to_another() {
+    use std::time::Duration;
+    let band: &'static WorkerBand = Box::leak(Box::new(WorkerBand::new(Priority::BoundSoon, Priority::Blocking, "ucl-pso-lost-test-", None, false)));
+    let q = BuildQueue::new();
+    let idle = Some(Duration::from_secs(60));
+    let lost = band.pretend_starting();
+    let job = q.submit(Priority::Blocking, Box::new(|| ())).unwrap();
+    // It may still come: nobody is started in its place yet.
+    assert_eq!(band.give_up_lost(Duration::from_secs(60)), 0);
+    assert_eq!(band.ensure_with_stack(&q, 1, 1, idle, None), 1);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(job.try_status(), Some(super::super::super::build_queue::JobStatus::Queued));
+    // Given up, its place goes to a worker that builds.
+    assert_eq!(band.give_up_lost(Duration::from_millis(1)), 1);
+    assert_eq!(band.live_count(), 0);
+    assert_eq!(band.ensure_with_stack(&q, 1, 1, idle, None), 1);
+    assert_eq!(job.wait(), super::super::super::build_queue::JobStatus::Complete);
+    assert_eq!(band.give_up_lost(Duration::ZERO), 0, "the one that runs has reported");
+    // Late after all: it counts again.
+    band.pretend_started(lost);
+    assert_eq!(band.live_count(), 2);
+    q.shutdown();
+}
+
 #[test]
 fn pso_worker_target_caps_defaults_and_honors_explicit_override() {
     assert_eq!(default_pso_threads(2), 2);
@@ -1308,4 +1335,18 @@ fn speculative_direct_mesh_deferral_returns_build_to_lazy_and_handles_concurrent
         !b6.failed_recorded.load(Ordering::Acquire),
         "orphan RetryNow cancel must not record build failure"
     );
+}
+
+/// A worker that could not start is tried again once by whoever waits, and again if that fails too.
+#[test]
+fn a_worker_that_did_not_start_is_tried_again() {
+    use std::sync::atomic::AtomicBool;
+    let missing = AtomicBool::new(false);
+    retry_missing(&missing, || panic!("none is missing"));
+    missing.store(true, Ordering::SeqCst);
+    let mut tries = 0;
+    retry_missing(&missing, || { tries += 1; missing.store(true, Ordering::SeqCst); });
+    retry_missing(&missing, || tries += 1);
+    retry_missing(&missing, || panic!("it started"));
+    assert_eq!(tries, 2);
 }

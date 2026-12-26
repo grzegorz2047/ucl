@@ -646,6 +646,8 @@ pub(super) fn retire() -> bool {
 /// superseded placements the title holds (`Registry::superseded_count`): excludes pending budget
 /// remaps so per-draw descriptor table scans (`any_superseded`) stay off while over budget
 static SUPERSEDED: AtomicUsize = AtomicUsize::new(0);
+/// live placements in `Registry::live`: avoids locking `REGISTRY` when empty
+static LIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// live placements whose remap was refused by `UCL_LOCAL_BUDGET` (`Registry::pending_by_epoch.len()`): with none, `retry_pending_remaps` takes no lock
 static PENDING_REMAPS: AtomicUsize = AtomicUsize::new(0);
 /// One publication for the entire early-out predicate. During a pending ->
@@ -782,6 +784,9 @@ fn publish_counts(r: &Registry, force_fence: bool) {
     }
     if SUPERSEDED.load(Ordering::Relaxed) != r.superseded_count {
         SUPERSEDED.store(r.superseded_count, Ordering::Release);
+    }
+    if LIVE_COUNT.load(Ordering::Relaxed) != r.live.len() {
+        LIVE_COUNT.store(r.live.len(), Ordering::Release);
     }
     if force_fence || PENDING_REMAPS.load(Ordering::Relaxed) != pending {
         PENDING_REMAPS.store(pending, Ordering::SeqCst);
@@ -1111,8 +1116,59 @@ pub(super) fn is_live(res: usize) -> bool {
     REGISTRY.lock().unwrap().as_ref().is_some_and(|r| r.live.contains_key(&res))
 }
 
-/// Whether live placement `res` is superseded: for a test.
 #[cfg(test)]
+pub(super) fn register_for_test(res: usize, va: usize) -> bool {
+    let mut g = REGISTRY.lock().unwrap();
+    let r = g.get_or_insert_with(Registry::default);
+    let existed = r.live.contains_key(&res);
+    if !existed {
+        r.place(
+            res,
+            va,
+            (va, va + 0x10_0000),
+            Backing::Pages(0x5EED_0001),
+            Kind::Target,
+            Desc::default(),
+            Instant::now(),
+            false,
+            true,
+        );
+        publish_counts(r, false);
+    }
+    existed
+}
+
+#[cfg(test)]
+pub(super) fn unregister_for_test(res: usize, existed: bool) {
+    if existed {
+        return;
+    }
+    let mut g = REGISTRY.lock().unwrap();
+    if let Some(r) = g.as_mut() {
+        let _ = r.remove(res);
+        publish_counts(r, false);
+    }
+}
+
+/// Keep only resources currently tracked as live placements in `REGISTRY`.
+/// Fast-paths out lock-free when `LIVE_COUNT == 0`.
+pub(super) fn retain_live(resources: &mut Vec<usize>) {
+    if resources.is_empty() {
+        return;
+    }
+    if LIVE_COUNT.load(Ordering::Acquire) == 0 {
+        resources.clear();
+        return;
+    }
+    let g = REGISTRY.lock().unwrap();
+    if let Some(r) = g.as_ref() {
+        resources.retain(|res| r.live.contains_key(res));
+    } else {
+        resources.clear();
+    }
+}
+
+/// Whether live placement `res` is superseded.
 pub(super) fn is_superseded(res: usize) -> bool {
     REGISTRY.lock().unwrap().as_ref().is_some_and(|r| r.superseded(res))
 }
@@ -1165,6 +1221,17 @@ pub(super) fn note_use(res: usize) {
     }
 }
 
+/// `note_use`, and whether `res` was superseded until now.
+pub(super) fn note_use_again(res: usize) -> bool {
+    res != 0 && !surely_mapped(res) && note_use_registered(res, super::vram::local_budget_reclaim_open_epoch())
+}
+
+#[inline]
+fn surely_mapped(res: usize) -> bool {
+    let first = NOTE_USE_FROM_EPOCH.load(Ordering::Acquire);
+    super::vram::local_budget_reclaim_open_epoch() < first || overflow_definitely_absent(res) || unmapped_snap_definitely_absent(res)
+}
+
 #[inline]
 fn note_use_rejected(res: usize) -> bool {
     if res == 0 {
@@ -1179,20 +1246,20 @@ fn note_use_rejected(res: usize) -> bool {
     false
 }
 
-fn note_use_registered(res: usize, current_epoch: u64) {
+fn note_use_registered(res: usize, current_epoch: u64) -> bool {
     let t0 = Instant::now();
     static LOGGED: Mutex<Option<std::collections::HashSet<(u64, u64)>>> = Mutex::new(None);
-    let (held, to_drop) = {
+    let (again, held, to_drop) = {
         let mut g = REGISTRY.lock().unwrap();
         let Some(r) = g.as_mut() else {
             NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
             NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
-            return;
+            return false;
         };
         let Some(under) = r.use_again_checked(res, current_epoch) else {
             NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
             NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
-            return;
+            return false;
         };
         if !under.is_empty() {
             COUNTS[14].fetch_add(1, Ordering::Relaxed);
@@ -1210,7 +1277,8 @@ fn note_use_registered(res: usize, current_epoch: u64) {
                 }
             }
         }
-        unsafe { map_again(r, &[res]) }
+        let (held, to_drop) = unsafe { map_again(r, &[res]) };
+        (!under.is_empty(), held, to_drop)
     };
     NOTE_USE_LOCK_TAKES.fetch_add(1, Ordering::Relaxed);
     NOTE_USE_LOCK_NS.fetch_add(t0.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
@@ -1219,6 +1287,7 @@ fn note_use_registered(res: usize, current_epoch: u64) {
     }
     drop(to_drop);
     drop(held);
+    again
 }
 
 /// Non-blocking O(1) lookup of a live placement's canonical `(va, bytes)` range in `REGISTRY`.

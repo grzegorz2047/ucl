@@ -86,9 +86,16 @@ pub(super) fn worker_idle_timeout() -> Option<std::time::Duration> {
     *TIMEOUT.get_or_init(|| parse_worker_idle_secs(std::env::var("UCL_PSO_WORKER_IDLE_SECS").ok().as_deref()))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How long a started worker may take to report before it counts as lost (`BandState::starting`).
+const WORKER_START_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Debug)]
 struct BandState {
     live: usize,
+    /// Started, counted in `live`, not heard from yet. Creating a thread can succeed and the
+    /// thread still never run: Wine ends one that gets no pipes of its own without a word. If it
+    /// went on counting as live, nobody would serve the band again.
+    starting: Vec<(usize, std::time::Instant)>,
     busy: usize,
     next_id: usize,
     retired_total: u64,
@@ -173,7 +180,7 @@ impl WorkerBand {
             prefix,
             pool,
             preload,
-            state: Mutex::new(BandState { live: 0, busy: 0, next_id: 0, retired_total: 0 }),
+            state: Mutex::new(BandState { live: 0, starting: Vec::new(), busy: 0, next_id: 0, retired_total: 0 }),
         }
     }
 
@@ -186,11 +193,69 @@ impl WorkerBand {
         s.busy = s.busy.saturating_sub(1);
     }
 
-    fn retire_one(&self) -> (u64, usize) {
+    /// `None`: the band's last worker, which `keep_last` lets nobody retire.
+    fn retire_one(&self, keep_last: bool) -> Option<(u64, usize)> {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // (one still starting may never come)
+        if keep_last && s.live.saturating_sub(s.starting.len()) <= 1 {
+            return None;
+        }
         s.live = s.live.saturating_sub(1);
         s.retired_total += 1;
-        (s.retired_total, s.live)
+        Some((s.retired_total, s.live))
+    }
+
+    /// Worker `id` runs. One given up as lost meanwhile counts again.
+    fn note_started(&self, id: usize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match s.starting.iter().position(|&(i, _)| i == id) {
+            Some(k) => { s.starting.swap_remove(k); }
+            None => s.live += 1,
+        }
+    }
+
+    /// Worker `id` could not be created. (Given up as lost already, it no longer counts.)
+    fn note_not_created(&self, id: usize) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = s.starting.iter().position(|&(i, _)| i == id) {
+            s.starting.swap_remove(k);
+            s.live = s.live.saturating_sub(1);
+        }
+    }
+
+    /// Stop counting the workers that never reported; how many there were.
+    pub(super) fn give_up_lost(&self, grace: std::time::Duration) -> usize {
+        let lost = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let before = s.starting.len();
+            s.starting.retain(|(_, at)| at.elapsed() < grace);
+            let lost = before - s.starting.len();
+            s.live = s.live.saturating_sub(lost);
+            lost
+        };
+        if lost > 0 {
+            static TIMES: AtomicUsize = AtomicUsize::new(0);
+            let n = TIMES.fetch_add(lost, Ordering::Relaxed) + lost;
+            if n <= 8 || n.is_power_of_two() {
+                crate::xlog_warn!("D3D12.X: {lost} pipeline workers {}* were created but did not run within {} s ({n} so far); others are started for them", self.prefix, grace.as_secs());
+            }
+        }
+        lost
+    }
+
+    #[cfg(test)]
+    pub(super) fn pretend_starting(&self) -> usize {
+        let mut s = self.state.lock().unwrap();
+        let id = s.next_id;
+        s.next_id += 1;
+        s.live += 1;
+        s.starting.push((id, std::time::Instant::now()));
+        id
+    }
+
+    #[cfg(test)]
+    pub(super) fn pretend_started(&self, id: usize) {
+        self.note_started(id);
     }
 
     fn decrement_live(&self) {
@@ -209,6 +274,12 @@ impl WorkerBand {
     #[cfg(test)]
     pub(super) fn retired_total(&self) -> u64 {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).retired_total
+    }
+
+    /// Under Wine the band that serves every wanted build keeps one worker for good: a new thread
+    /// may not start there once the system's sockets are used up, late in a long run.
+    fn keep_last(&self) -> bool {
+        self.pool.is_some_and(|pool| std::ptr::eq(pool, &NORMAL)) && crate::util::under_wine()
     }
 
     pub(super) fn ensure(
@@ -232,6 +303,7 @@ impl WorkerBand {
         if target == 0 {
             return 0;
         }
+        self.give_up_lost(WORKER_START_GRACE);
         let (to_spawn, first_id) = {
             let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let want = if idle_timeout.is_none() {
@@ -246,6 +318,8 @@ impl WorkerBand {
             let first_id = s.next_id;
             s.next_id = s.next_id.wrapping_add(to_spawn);
             s.live += to_spawn;
+            let now = std::time::Instant::now();
+            s.starting.extend((0..to_spawn).map(|i| (first_id.wrapping_add(i), now)));
             (to_spawn, first_id)
         };
         for i in 0..to_spawn {
@@ -256,6 +330,7 @@ impl WorkerBand {
                 builder = builder.stack_size(stack);
             }
             let spawned = builder.spawn(move || {
+                self.note_started(id);
                 disable_ecoqos_for_worker_thread();
                 if self.preload {
                     unsafe {
@@ -292,9 +367,9 @@ impl WorkerBand {
                             || self.note_busy_start(),
                             || self.note_busy_end(),
                             || {
-                                let (total, remaining) = self.retire_one();
+                                let Some(info) = self.retire_one(self.keep_last()) else { return false };
                                 guard.retired = true;
-                                retired_info = Some((total, remaining));
+                                retired_info = Some(info);
                                 true
                             },
                         );
@@ -304,9 +379,9 @@ impl WorkerBand {
                             || self.note_busy_start(),
                             || self.note_busy_end(),
                             || {
-                                let (total, remaining) = self.retire_one();
+                                let Some(info) = self.retire_one(self.keep_last()) else { return false };
                                 guard.retired = true;
-                                retired_info = Some((total, remaining));
+                                retired_info = Some(info);
                                 true
                             },
                         );
@@ -332,8 +407,9 @@ impl WorkerBand {
                     }
                 }
             });
-            if spawned.is_err() {
-                self.decrement_live();
+            if let Err(e) = spawned {
+                self.note_not_created(id);
+                worker_missing(&format!("{}{id}", self.prefix), &e);
             }
         }
         self.live_count()
@@ -416,6 +492,33 @@ pub(super) fn dmem_throttled_normal_target(
     }
 }
 
+/// A worker could not be started since the last `start_missing_workers`: what it was to build may
+/// have nobody else, and nothing wakes the queue until the next submit.
+static MISSING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn worker_missing(name: &str, why: &std::io::Error) {
+    static TIMES: AtomicUsize = AtomicUsize::new(0);
+    MISSING.store(true, Ordering::SeqCst);
+    let n = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_warn!("D3D12.X: could not start pipeline worker {name}: {why} (#{n}); whoever waits for a pipeline tries again");
+    }
+}
+
+/// For a thread that waits for a pipeline: start the workers that could not be started before.
+pub(super) fn start_missing_workers() {
+    if NORMAL_BAND.give_up_lost(WORKER_START_GRACE) + RESERVED_BAND.give_up_lost(WORKER_START_GRACE) > 0 {
+        MISSING.store(true, Ordering::SeqCst);
+    }
+    retry_missing(&MISSING, || on_queue_wake(Priority::Blocking, queue().pending_counts()));
+}
+
+pub(super) fn retry_missing(missing: &std::sync::atomic::AtomicBool, wake: impl FnOnce()) {
+    if missing.swap(false, Ordering::SeqCst) {
+        wake();
+    }
+}
+
 /// Respawn retired worker threads on demand whenever work is submitted, promoted, or lowered.
 pub(super) fn on_queue_wake(priority: Priority, pending: [usize; Priority::COUNT]) {
     let q = queue();
@@ -453,7 +556,10 @@ pub(super) fn on_queue_wake(priority: Priority, pending: [usize; Priority::COUNT
 pub(super) fn start_normal_workers() -> bool {
     let q = queue();
     let timeout = worker_idle_timeout();
-    let live = NORMAL_BAND.ensure(q, 1, normal_target(), timeout);
+    let dmem = super::super::governor::level();
+    let has_blocking = q.pending_counts()[Priority::Blocking.index()] > 0;
+    let target = dmem_throttled_normal_target(normal_target(), dmem, has_blocking);
+    let live = NORMAL_BAND.ensure(q, 1, target, timeout);
     if live == 0 {
         return false;
     }
@@ -561,8 +667,9 @@ impl Pool {
                 self.counts().helpers -= 1;
             }
         });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
             self.counts().helpers -= 1;
+            worker_missing(&format!("ucl-pso-{}{k}", self.name), &e);
         }
     }
 

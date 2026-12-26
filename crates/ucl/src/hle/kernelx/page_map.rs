@@ -182,10 +182,51 @@ fn classify_moving(moving: &[(usize, usize, bool)], tile: bool) -> (usize, Vec<u
     (from, follow, relink)
 }
 
+/// `UCL_PAGE_MOVE_HASH=1` (default off): are a moved page's bytes the same where it went?
+fn page_move_hash_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_PAGE_MOVE_HASH").as_deref() == Ok("1"))
+}
+
+/// Fast 64-bit hash over one committed 64 KiB physical page (`UCL_PAGE_MOVE_HASH=1`, default off).
+unsafe fn hash_phys_page(addr: usize) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let p = addr as *const u64;
+    for i in 0..(PHYS_PAGE / 8) {
+        let w = std::ptr::read_unaligned(p.add(i));
+        h ^= w;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3u64);
+        h = h.rotate_left(13);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccdu64);
+    h ^= h >> 33;
+    h
+}
+
+/// Log only when a moving 64 KiB copy sees a source/destination hash mismatch.
+fn note_move_hash_mismatch(
+    kind: &str,
+    page: usize,
+    from: usize,
+    to: usize,
+    leave: u64,
+    arrive: u64,
+    src_after: u64,
+) {
+    static DIFFS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = DIFFS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 64 || n.is_power_of_two() {
+        crate::xlog_error!(
+            "kernelx: page-move hash mismatch ({kind}, page={page:#x}, {from:#x}->{to:#x}): leave={leave:#018x} arrive={arrive:#018x} src_after={src_after:#018x} (#{n})"
+        );
+    }
+}
+
 /// 64 KiB CPU copy for a moving physical page (`unmap_away`, `move_away`, `map_pages`), invoked
 /// inside `page_placed_with_copy`'s closure so tests can verify `STATE` ownership and pre-publish
 /// state at the exact point of the copy.
-unsafe fn copy_moving_page(from: usize, to: usize) {
+unsafe fn copy_moving_page_checked(from: usize, to: usize, check: Option<(&str, usize)>) -> Option<u64> {
     #[cfg(test)]
     tests::BEFORE_MOVE_COPY.with(|h| {
         if let Some(f) = h.borrow_mut().as_mut() {
@@ -196,7 +237,73 @@ unsafe fn copy_moving_page(from: usize, to: usize) {
     tests::LAST_MOVE_COPY_HELD_STATE.with(|c| {
         c.set(Some(crate::hle::d3d12x::sparse::state_held_by_current_thread()));
     });
-    std::ptr::copy_nonoverlapping(from as *const u8, to as *mut u8, PHYS_PAGE);
+    let hash_on = check.is_some() && page_move_hash_enabled();
+    let from_before = if hash_on { hash_phys_page(from) } else { 0 };
+    coming_back::copy(from, to);
+    if hash_on {
+        let to_after = hash_phys_page(to);
+        if to_after != from_before {
+            let from_after = hash_phys_page(from);
+            if let Some((kind, page)) = check {
+                note_move_hash_mismatch(kind, page, from, to, from_before, to_after, from_after);
+            }
+        }
+        return Some(to_after);
+    }
+    None
+}
+
+/// Optional post-placement check while `AWAY` is still held: detects writes landing on `from`
+/// between `copy_moving_page_checked` and the end of `page_placed_with_copy` (e.g. `reopen` or
+/// an unprotected source on `unmap_away` / `map_pages`).
+unsafe fn verify_after_place(kind: &str, page: usize, from: usize, to: usize, arrived: Option<u64>) {
+    let Some(to_hash) = arrived else { return };
+    if !page_move_hash_enabled() {
+        return;
+    }
+    let from_now = hash_phys_page(from);
+    if from_now != to_hash {
+        let to_now = hash_phys_page(to);
+        if from_now != to_now {
+            note_move_hash_mismatch(kind, page, from, to, from_now, to_now, from_now);
+        }
+    }
+}
+
+/// `old`, which a page is about to leave for another of its addresses, may only be read from now
+/// on. The title still has the page there, so a thread of its may store to it at any time; one
+/// after the copy went with `old` when that was decommitted, at the end of the call at the latest.
+/// Now it faults, waits for the call (`lazy`'s handler, `bring_back`) and is done where the page
+/// is. The next commit of `old` lets it be written again. Memory that stays committed is left.
+/// A store of UCL's own (GPU data that lands) cannot wait there, it may hold a lock the call needs:
+/// `reopen`. Where a tile shows the page the copy is made again (`page_placed_with_copy`); behind
+/// the last copy such a store is lost as before, which `reopen` counts.
+unsafe fn close_old(old: usize) {
+    if crate::gpu::uma::get().is_some_and(|u| u.is_committed(old)) {
+        return;
+    }
+    // (a store there needs the handler, which else comes with the first lazy page)
+    lazy::install();
+    let mut was = 0;
+    mem::VirtualProtect(old as *const c_void, PHYS_PAGE, mem::PAGE_READONLY, &mut was);
+}
+
+/// UCL's own store faulted at `at`: true if a page was leaving there, which may be written again
+/// now. Takes no lock but the map's own.
+pub(super) unsafe fn reopen(at: usize) -> bool {
+    let page = at & !(PHYS_PAGE - 1);
+    let mut was = 0;
+    if title_pages::given_up_in(page, page + 1).is_empty()
+        || mem::VirtualProtect(page as *const c_void, PHYS_PAGE, mem::PAGE_READWRITE, &mut was) == 0
+    {
+        return false;
+    }
+    static REOPENED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = REOPENED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_warn!("kernelx: a store of UCL's own came while a page was leaving that address ({at:#x}); {n} so far");
+    }
+    true
 }
 
 /// UCL keeps physical page `page`'s bytes at `at` now (0: nowhere; `home`: its home): the
@@ -1509,9 +1616,11 @@ unsafe fn unmap_away_with(
             if !was_gone && !committed.contains(&home) && !away.ready.remove(&home) {
                 home_again(away, home, at, deferred_sparse.as_deref_mut());
             }
+            let mut arrived_hash = None;
             page_placed_with_copy(page, home, true, true, || {
-                copy_moving_page(at, home);
+                arrived_hash = copy_moving_page_checked(at, home, Some(("unmap_away", page)));
             });
+            verify_after_place("unmap_away_post", page, at, home, arrived_hash);
             #[cfg(test)]
             tests::HOME_COPIES.with(|c| c.set(c.get() + 1));
         } else {
@@ -1582,6 +1691,7 @@ unsafe fn move_away_with(
         && old != at
         && move_old_blocked.is_none_or(|blocked| !blocked.contains(&old));
     if lazy::unmark(old) {
+        away.title.give_up(old, page);
         let home = page_home(page).unwrap_or(0);
         away.at.remove(&old);
         away.page.remove(&page);
@@ -1629,6 +1739,7 @@ unsafe fn move_away_with(
         }
         lazy::unmark_sparse(at, PHYS_PAGE);
     }
+    away.title.give_up(old, page);
     away.at.remove(&old);
     away.page.remove(&page);
     let home = page_home(page).unwrap_or(0);
@@ -1662,9 +1773,13 @@ unsafe fn move_away_with(
             away.add_own_home_tiles(at, at + PHYS_PAGE);
         }
     }
+    close_old(old);
+    let mut arrived_hash = None;
     page_placed_with_copy(page, at, false, true, || {
-        copy_moving_page(old, at);
+        arrived_hash = copy_moving_page_checked(old, at, Some(("move_away", page)));
     });
+    coming_back::arrived(at);
+    verify_after_place("move_away_post", page, old, at, arrived_hash);
     if can_defer_old {
         if !crate::gpu::uma::get().is_some_and(|u| u.is_committed(old)) {
             let d = defer.as_deref_mut().unwrap();
@@ -2369,9 +2484,12 @@ unsafe fn map_pages_with(
             away.title.insert(at, p);
             // (before the home can be given back)
             if home != at {
+                let mut arrived_hash = None;
                 page_placed_with_copy(p, at, false, true, || {
-                    copy_moving_page(home, at);
+                    arrived_hash = copy_moving_page_checked(home, at, Some(("map_pages", p)));
                 });
+                coming_back::arrived(at);
+                verify_after_place("map_pages_post", p, home, at, arrived_hash);
             } else {
                 page_placed(p, at, false, true);
             }
@@ -2508,6 +2626,34 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(va: *mut c_void, n: usize, ar
 /// a retail game unmaps that way while it streams its world and stops on its own `int3` when the
 /// call fails.
 pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut c_void, n: usize, pages: *mut u64) -> BOOL {
+    map_scatter(addresses, n, pages, None)
+}
+
+/// The title uses `[p, p + n)`, where it maps pages whose one copy moved on to another address of
+/// theirs: each comes back. On the console a page is at all its addresses at once; here the copy
+/// follows the use. True when at least one came. Takes `AWAY`: not for a caller that holds a
+/// kernelx or sparse lock.
+pub(crate) fn bring_back(p: usize, n: usize) -> bool {
+    let mut any = false;
+    for (at, page) in title_pages::given_up_in(p, p.saturating_add(n)) {
+        let (addr, mut one) = (at as *mut c_void, page as u64);
+        // (asked again with `AWAY` held: the title may have unmapped the address meanwhile)
+        if unsafe { map_scatter(&addr, 1, &mut one, Some((at, page))) } == 0 {
+            continue;
+        }
+        any = true;
+        static BACK: AtomicU64 = AtomicU64::new(0);
+        let total = BACK.fetch_add(1, Ordering::Relaxed) + 1;
+        page_log::note("page brought back to an address in use", at, 0, page);
+        if total.is_power_of_two() {
+            crate::xlog_info!("kernelx: a page mapped at several addresses brought back to the one in use ({at:#x}, page {page:#x}); {total} so far");
+        }
+    }
+    // (another thread is bringing it back: it is no longer named as given up)
+    any || coming_back::wait(p, n)
+}
+
+unsafe fn map_scatter(addresses: *const *mut c_void, n: usize, pages: *mut u64, back: Option<(usize, usize)>) -> BOOL {
     let _cost = super::super::api_cost::time(super::super::api_cost::Call::PhysicalPages);
     let _phys_span = crate::hle::d3d12x::barrier_stats::title_other_span(
         crate::hle::d3d12x::barrier_stats::TitleOtherPart::Phys,
@@ -2522,6 +2668,11 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
     }
     let tight = limit_moves(n);
     let mut g = lock_away_waiting_pending(|away| find_scatter_pending_conflict(away, addresses, n, pages));
+    if back.is_some_and(|(at, page)| title_pages::given_up_in(at, at + 1) != [(at, page)]) {
+        return 0;
+    }
+    // (dropped before `AWAY`)
+    let coming = back.map(|(at, _)| coming_back::ComingBack::to(at));
     let t0;
     let t1;
     let ok;
@@ -2670,6 +2821,8 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *const *mut
         // `resolve_title_page_homes*` readers never observe a newly published home key while
         // `sparse::State` still lacks the aliased/committed binding, and before deferred
         // decommits detach old VAs outside `AWAY`.
+        // (before the flush, which stores to the page)
+        drop(coming);
         sparse_ops.flush();
         t1 = std::time::Instant::now();
         drop(changing);

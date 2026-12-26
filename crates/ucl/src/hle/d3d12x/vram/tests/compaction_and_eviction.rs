@@ -269,6 +269,8 @@ fn untracked_srv_pinning_blocks_live_eviction_while_tracked_srvs_evict_in_two_ph
             index: 1,
             desc: Some(full_chain),
             words: words_ok,
+            created_ms: 0,
+            points_at_placeholder: false,
         }),
     );
     assert_eq!(tracked.slot_count_for_resource(0x1000), 1);
@@ -600,6 +602,7 @@ fn compaction_rejects_mixed_heap_group_without_aliasing_or_corrupting_sentinels(
             texels: None,
             recycle: None,
             touch_mask: 0,
+            upload_skipped_while_unmapped: false,
         },
     );
 
@@ -2496,4 +2499,14 @@ fn private_levels_alias_probe_still_matters_before_and_after_first_binding() {
     assert_eq!(after.1.len(), 2);
     assert!(after.1[0].0 == 0 && after.1[0].5);
     assert!(after.1[1].0 == 2 && !after.1[1].5);
+}
+
+/// The live mip eviction alone (no residency budget, as on the console) keeps lazy textures' SRVs
+/// tracked: a dropped slot makes the texture untracked for good, and it never gives levels back.
+#[test]
+fn live_mip_eviction_alone_keeps_lazy_srvs_tracked() {
+    assert!(lazy_srvs_stay_tracked_for(true, false, true));
+    assert!(lazy_srvs_stay_tracked_for(true, true, false));
+    assert!(!lazy_srvs_stay_tracked_for(true, false, false));
+    assert!(!lazy_srvs_stay_tracked_for(false, true, true));
 }

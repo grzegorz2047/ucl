@@ -13,7 +13,8 @@
 //!
 //! The lock is a leaf: nothing is called with it held.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use super::PHYS_PAGE;
@@ -22,6 +23,9 @@ use super::PHYS_PAGE;
 struct Map {
     /// address → physical page
     pages: HashMap<usize, usize>,
+    /// address → physical page: mapped by the title, but the page's one copy moved on to another
+    /// of its addresses. The console has the page at all of them (`bring_back`).
+    given_up: BTreeMap<usize, usize>,
     /// `[start, end)` of the addresses the call that holds `AWAY` changes
     changing: Vec<(usize, usize)>,
 }
@@ -50,7 +54,20 @@ impl TitlePages {
     }
 
     pub(super) fn insert(&mut self, at: usize, page: usize) {
-        write().get_or_insert_default().pages.insert(at, page);
+        let mut g = write();
+        let m = g.get_or_insert_default();
+        m.pages.insert(at, page);
+        m.given_up.remove(&at);
+    }
+
+    /// The memory of `page` leaves `at` for another address, where the title maps it too. Only an
+    /// address the title still has it at is kept.
+    pub(super) fn give_up(&mut self, at: usize, page: usize) {
+        if let Some(m) = write().as_mut().filter(|m| m.pages.get(&at) == Some(&page)) {
+            m.given_up.insert(at, page);
+        }
+        // after it is in `given_up`, before the page's bytes are copied: `times_given_up`
+        GIVEN_UP[slot(at)].fetch_add(1, Ordering::SeqCst);
     }
 
     /// Record a contiguous run of `pages` starting at `base` under a single write lock so large
@@ -61,16 +78,18 @@ impl TitlePages {
             return;
         }
         let mut g = write();
-        let map = &mut g.get_or_insert_default().pages;
-        map.reserve(pages.len());
+        let m = g.get_or_insert_default();
+        m.pages.reserve(pages.len());
         for (i, &p) in pages.iter().enumerate() {
-            map.insert(base + i * PHYS_PAGE, p);
+            m.pages.insert(base + i * PHYS_PAGE, p);
+            m.given_up.remove(&(base + i * PHYS_PAGE));
         }
     }
 
     pub(super) fn remove(&mut self, at: usize) {
         if let Some(m) = write().as_mut() {
             m.pages.remove(&at);
+            m.given_up.remove(&at);
         }
     }
 
@@ -93,7 +112,10 @@ impl TitlePages {
             return;
         }
         if let Some(m) = write().as_mut() {
-            at.iter().for_each(|at| _ = m.pages.remove(at));
+            at.iter().for_each(|at| {
+                m.pages.remove(at);
+                m.given_up.remove(at);
+            });
         }
     }
 
@@ -110,6 +132,7 @@ impl TitlePages {
                     true
                 }
             });
+            m.given_up.retain(|_, p| !pages.contains(p));
         }
         removed
     }
@@ -133,6 +156,33 @@ impl TitlePages {
         changing.extend(add);
         Changing(before)
     }
+}
+
+/// How often pages left the addresses of a slot. Several addresses share one: a change may be
+/// another address's, no change means that no page left any of them.
+static GIVEN_UP: [AtomicU64; 4096] = [const { AtomicU64::new(0) }; 4096];
+
+fn slot(at: usize) -> usize {
+    (at / PHYS_PAGE) % GIVEN_UP.len()
+}
+
+/// Changes when a page leaves an address in `[at, at + n)`: after `given_up_in` names it, before
+/// its bytes are copied. The address can still be written until it is decommitted, so whoever
+/// wrote there and finds this changed may have written behind the copy.
+pub(crate) fn times_given_up(at: usize, n: usize) -> u64 {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let (first, last) = (at / PHYS_PAGE, at.saturating_add(n.max(1) - 1) / PHYS_PAGE);
+    (first..=last).take(GIVEN_UP.len()).fold(0u64, |sum, p| sum.wrapping_add(GIVEN_UP[slot(p * PHYS_PAGE)].load(Ordering::SeqCst)))
+}
+
+/// The addresses in `[start, end)` whose page moved on although the title still maps it there.
+pub(super) fn given_up_in(start: usize, end: usize) -> Vec<(usize, usize)> {
+    if start >= end {
+        return Vec::new();
+    }
+    let g = read();
+    let Some(m) = g.as_ref().filter(|m| !m.given_up.is_empty()) else { return Vec::new() };
+    m.given_up.range(start & !(PHYS_PAGE - 1)..end).map(|(&at, &page)| (at, page)).collect()
 }
 
 /// `TitlePages::changing`. (One inside another is fine: the inner one takes back its own.)

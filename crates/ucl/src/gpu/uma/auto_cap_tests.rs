@@ -51,7 +51,7 @@ fn sparse_and_view_window_caps_default_to_4g_native_and_shrunk_under_wine() {
     // Native Windows: 4 GiB unchanged unless explicitly overridden.
     assert_eq!(sparse_window_cap_for(0, None, None, false), WINDOW);
     assert_eq!(sparse_window_cap_for(1, None, None, false), WINDOW);
-    assert_eq!(view_window_cap_for(None, false), WINDOW);
+    assert_eq!(view_window_caps_for(None, false), [WINDOW; VIEW_WINDOWS]);
 
     // Under Wine: w0=1280 MiB (-1408 CPU PTs), w1/w2=3584 MiB (-256 CPU PTs), view windows
     // stay full 4 GiB by default so contiguous multi-window GPU views never have holes.
@@ -59,15 +59,42 @@ fn sparse_and_view_window_caps_default_to_4g_native_and_shrunk_under_wine() {
     assert_eq!(sparse_window_cap_for(1, None, None, true), WINE_SPARSE_WINDOW_CAP);
     assert_eq!(sparse_window_cap_for(2, None, None, true), WINE_SPARSE_WINDOW_CAP);
     assert_eq!(WINE_SPARSE_WINDOW_CAP, 3584 << 20);
-    assert_eq!(view_window_cap_for(None, true), WINDOW);
+    assert_eq!(view_window_caps_for(None, true), [WINDOW; VIEW_WINDOWS]);
 
     // Env overrides, clamping, and 2 MiB rounding.
     assert_eq!(sparse_window_cap_for(0, Some("1536"), None, true), 1536 << 20);
     assert_eq!(sparse_window_cap_for(0, Some("100"), None, true), DESC_HEADROOM + (128 << 20));
     assert_eq!(sparse_window_cap_for(1, None, Some("2049"), false), 2050 << 20);
     assert_eq!(sparse_window_cap_for(1, None, Some("99999"), true), WINDOW);
-    assert_eq!(view_window_cap_for(Some("2560"), true), 2560 << 20);
-    assert_eq!(view_window_cap_for(Some("64"), true), 256 << 20);
+    assert_eq!(view_window_caps_for(Some("2560"), true), [2560 << 20; VIEW_WINDOWS]);
+    assert_eq!(view_window_caps_for(Some("64"), true), [256 << 20; VIEW_WINDOWS]);
+    // An absurd size is refused, not wrapped into a small one (2^44 MiB << 20 is 0).
+    assert_eq!(view_window_caps_for(Some("17592186044416"), true), [WINDOW; VIEW_WINDOWS]);
+}
+
+#[test]
+fn a_list_of_view_window_caps_leaves_unnamed_and_unreadable_windows_full() {
+    let caps = |s| view_window_caps_for(Some(s), true);
+    let m = |mb: usize| mb << 20;
+    assert_eq!(caps("3072,2048"), [m(3072), m(2048), WINDOW, WINDOW, WINDOW, WINDOW]);
+    assert_eq!(caps(" 3072 , 2049 "), [m(3072), m(2050), WINDOW, WINDOW, WINDOW, WINDOW]);
+    assert_eq!(caps("3072,"), [m(3072), WINDOW, WINDOW, WINDOW, WINDOW, WINDOW]);
+    assert_eq!(caps(",x,2048"), [WINDOW, WINDOW, m(2048), WINDOW, WINDOW, WINDOW]);
+    assert_eq!(caps("512,512,512,512,512,512,512"), [m(512); VIEW_WINDOWS]);
+    assert_eq!(caps(""), [WINDOW; VIEW_WINDOWS]);
+
+    // The buffers take their own caps; the title's addresses do not move.
+    let u = Uma::reserve_runtime_with_caps(16 << 20, 512 << 20, MAX_HEAP_WINDOWS, &[WINDOW; 3], &caps("3072,2048"))
+        .expect("16-window aperture");
+    let first = (0..u.shader_windows()).find(|&k| u.is_view_window(k)).unwrap();
+    let sizes: Vec<usize> = (first..first + VIEW_WINDOWS).map(|k| u.buffer_size(k)).collect();
+    assert_eq!(sizes, [m(3072), m(2048), WINDOW, WINDOW, WINDOW, WINDOW]);
+    let g = u.view_reserve(4 * WINDOW).expect("16 GiB contiguous GPU view");
+    for k in 0..4 {
+        assert_eq!(u.window(first + k), (g + k * WINDOW, WINDOW));
+        assert!(u.is_view(g + k * WINDOW + WINDOW - 1));
+    }
+    assert_eq!(u.view_release(g), Some(4 * WINDOW));
 }
 
 #[test]
@@ -79,7 +106,7 @@ fn capped_sparse_and_view_windows_stay_disjoint_and_keep_contiguous_views() {
         512 << 20,
         MAX_HEAP_WINDOWS,
         &caps,
-        explicit_view_cap,
+        &[explicit_view_cap; VIEW_WINDOWS],
     )
     .expect("16-window capped aperture");
 
