@@ -195,8 +195,11 @@ fn focus_loss_resets_mouse_velocity_and_wheel_state() {
     }
 
     // With no focused UCL window (`WINDOW == 0`), `apply` treats focus as lost and resets everything.
+    // (another test's window may be attached and in front: it is put back afterwards)
     let mut s = GamepadState::default();
+    let window = WINDOW.swap(0, Ordering::AcqRel);
     apply(&mut s);
+    let _ = WINDOW.compare_exchange(0, window, Ordering::AcqRel, Ordering::Acquire);
     assert_eq!(s, GamepadState::default());
     assert_eq!(DX.load(Ordering::Relaxed), 0);
     assert_eq!(DY.load(Ordering::Relaxed), 0);
