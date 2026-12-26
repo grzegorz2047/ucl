@@ -113,13 +113,18 @@ impl Fence {
     }
 }
 
+/// Extra state for a range backed by its own host buffer instead of `u56`/`u60`.
+struct Own {
+    aliases: Vec<usize>,
+}
+
 /// One exported range. `data` is what guest memory and the host view held last, in guest order.
 struct Range {
     dword: bool,
     lo: usize,
     va: [usize; 2],
     data: Vec<u8>,
-    /// Value of `OVERWRITTEN` for which the host view holds `data`.
+    /// Value of `OVERWRITTEN` (0 for own ranges) for which the host view holds `data`.
     host: Option<u64>,
     buf: RetainedPc,
     /// Staging buffers without a copy in them.
@@ -138,6 +143,7 @@ struct Range {
     seen: VecDeque<u64>,
     /// A draw into the range is between `begin` and `finish`, so a copy may hold a part of it.
     open: bool,
+    own: Option<Own>,
 }
 
 struct Inner {
@@ -212,12 +218,12 @@ impl Inner {
         let r = &self.ranges[at];
         let (lo, len) = (r.lo, r.data.len());
         let touches = |o: &Range| {
-            o.overlaps(lo, lo + len) || r.va.iter().any(|&v| v != 0 && o.overlaps_va(v, len))
+            o.clashes(lo, len, &r.va) || r.vas().any(|v| o.overlaps_va(v, len))
         };
         let good = !r.open
-            && r.host == Some(overwritten_epoch(r.dword))
+            && r.host == Some(r.epoch())
             && (self.dirty == 0 || !self.ranges.iter().any(|o| o.dirty && touches(o)))
-            && !r.va.iter().any(|&v| v != 0 && self.queued_in(v, v.saturating_add(len)))
+            && !r.vas().any(|v| self.queued_in(v, v.saturating_add(len)))
             // Never a page watch: writes by the system don't end one.
             && holds_bytes(r.va[0], &r.data);
         good.then_some(at)
@@ -257,8 +263,10 @@ impl Inner {
     /// Call it after ranges have become clean. Writes the values that waited only for these.
     unsafe fn settled(&mut self) {
         self.dirty = self.ranges.iter().filter(|r| r.dirty).count();
-        if self.dirty == 0 {
+        if !self.ranges.iter().any(|r| r.dirty && r.own.is_none()) {
             self.dirty_draws = 0;
+        }
+        if self.dirty == 0 {
             self.fences.clear();
             self.flush_requested = false;
         }
@@ -283,7 +291,7 @@ impl Inner {
         let now = WRITE_GEN.load(Ordering::Relaxed);
         // Without a draw in between the fence before it tells the same.
         if self.fences.iter().any(|&(f, before)| before == now && f <= fence) { return; }
-        if self.fences.len() >= MAX_QUEUED { flush_dirty_inner(self, None, None, false); }
+        if self.fences.len() >= MAX_QUEUED { flush_dirty_inner(self, None, None, false, false); }
         if self.dirty != 0 { self.fences.push((fence, now)); }
     }
 
@@ -344,8 +352,7 @@ struct DirtyEntry {
     ctx: usize,
     owner_tid: u32,
     earliest_fence: u64,
-    va_lo: usize,
-    va_hi: usize,
+    spans: Vec<(usize, usize)>,
     seq: u64,
     state: Arc<Mutex<Inner>>,
 }
@@ -385,9 +392,11 @@ fn can_touch_inner(owner_tid: u32, tid: u32) -> bool {
 fn refresh_dirty_bounds(reg: &[DirtyEntry]) {
     let (mut lo, mut hi) = (usize::MAX, 0usize);
     for e in reg {
-        if e.va_lo < e.va_hi {
-            lo = lo.min(e.va_lo);
-            hi = hi.max(e.va_hi);
+        for &(s_lo, s_hi) in &e.spans {
+            if s_lo < s_hi {
+                lo = lo.min(s_lo);
+                hi = hi.max(s_hi);
+            }
         }
     }
     DIRTY_LO.store(lo, Ordering::Release);
@@ -402,9 +411,9 @@ fn unregister_arc(arc: &Arc<Mutex<Inner>>) {
 }
 
 fn sync_dirty_entry(
-    arc: &Arc<Mutex<Inner>>, meta: (usize, u32, u64, bool, bool, usize, usize, u64),
+    arc: &Arc<Mutex<Inner>>, meta: (usize, u32, u64, bool, bool, Vec<(usize, usize)>, u64),
 ) {
-    let (ctx, owner_tid, earliest_fence, has_dirty, detached, va_lo, va_hi, seq) = meta;
+    let (ctx, owner_tid, earliest_fence, has_dirty, detached, spans, seq) = meta;
     let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
     if reg.iter().any(|e| Arc::ptr_eq(&e.state, arc) && e.seq > seq) {
         return;
@@ -415,11 +424,10 @@ fn sync_dirty_entry(
         entry.ctx = ctx;
         entry.owner_tid = owner_tid;
         entry.earliest_fence = earliest_fence;
-        entry.va_lo = va_lo;
-        entry.va_hi = va_hi;
+        entry.spans = spans;
         entry.seq = seq;
     } else {
-        reg.push(DirtyEntry { ctx, owner_tid, earliest_fence, va_lo, va_hi, seq, state: Arc::clone(arc) });
+        reg.push(DirtyEntry { ctx, owner_tid, earliest_fence, spans, seq, state: Arc::clone(arc) });
     }
     refresh_dirty_bounds(&reg);
     DIRTY_COUNT.store(reg.len(), Ordering::Release);
@@ -434,13 +442,13 @@ fn snapshot_dirty(filter_fence: Option<u64>) -> Vec<Arc<Mutex<Inner>>> {
         .collect()
 }
 
-fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, usize, usize, u64) {
-    let (mut lo, mut hi) = (usize::MAX, 0usize);
+fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, Vec<(usize, usize)>, u64) {
+    let mut spans = Vec::new();
     if g.dirty != 0 {
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
         for r in &g.ranges {
-            if !r.dirty { continue; }
-            for &base in &r.va {
-                if base == 0 { continue; }
+            if !r.dirty || r.own.is_some() { continue; }
+            for base in r.vas() {
                 lo = lo.min(base);
                 hi = hi.max(base.saturating_add(r.data.len()));
             }
@@ -450,9 +458,17 @@ fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, usize, usize, u64)
             lo = lo.min(w.dst);
             hi = hi.max(w.dst + w.len());
         }
+        if lo < hi { spans.push((lo, hi)); }
+        for r in &g.ranges {
+            if !r.dirty || r.own.is_none() { continue; }
+            for base in r.vas() {
+                let end = base.saturating_add(r.data.len());
+                if base < end { spans.push((base, end)); }
+            }
+        }
     }
     g.meta_seq = g.meta_seq.wrapping_add(1);
-    (g.ctx, g.owner_tid, g.dirty_fence(), g.dirty != 0, g.detached, lo, hi, g.meta_seq)
+    (g.ctx, g.owner_tid, g.dirty_fence(), g.dirty != 0, g.detached, spans, g.meta_seq)
 }
 
 impl State {
@@ -488,7 +504,7 @@ impl State {
         // The title has flushed these exports and may read them after the release.
         if can_touch_inner(g.owner_tid, cur_tid()) {
             if g.on_its_way() {
-                unsafe { flush_dirty_inner(&mut g, None, None, false); }
+                unsafe { flush_dirty_inner(&mut g, None, None, false, false); }
             }
             if g.left_out {
                 unsafe { host_flush(g.inner); }
@@ -599,21 +615,25 @@ pub(super) unsafe fn declared_raw(bc: *const c_void, len: usize) -> bool {
 }
 
 unsafe fn flush_dirty_inner(
-    g: &mut Inner, range: Option<(usize, usize)>, buf_filter: Option<*mut c_void>, drop_only: bool,
+    g: &mut Inner,
+    range: Option<(usize, usize)>,
+    buf_filter: Option<*mut c_void>,
+    drop_only: bool,
+    views_only: bool,
 ) {
     if g.inner.is_null() {
         g.ranges.clear();
         g.settled();
         return;
     }
-    let host_now = [overwritten_epoch(false), overwritten_epoch(true)];
-    let host_ok = |r: &Range| r.host == Some(host_now[usize::from(r.dword)]);
+    let host_ok = |r: &Range| r.host == Some(r.epoch());
     let inner = g.inner;
     let wanted = |r: &Range| {
         r.dirty
+            && (!views_only || r.own.is_none())
             && buf_filter.is_none_or(|buf| r.buf.as_ptr() == buf)
             && range.is_none_or(|(lo, hi)| {
-                r.va.iter().any(|&v| v != 0 && v < hi && lo < v.saturating_add(r.data.len()))
+                r.vas().any(|v| v < hi && lo < v.saturating_add(r.data.len()))
             })
     };
     if !g.ranges.iter().any(wanted) { return; }
@@ -621,7 +641,7 @@ unsafe fn flush_dirty_inner(
     if !drop_only {
         let mut any_copied = false;
         let mut others = false;
-        for r in g.ranges.iter_mut().filter(|r| r.dirty && host_ok(r)) {
+        for r in g.ranges.iter_mut().filter(|r| r.dirty && (!views_only || r.own.is_none()) && host_ok(r)) {
             if r.fetch(inner) {
                 any_copied = true;
                 others |= !wanted(r);
@@ -652,7 +672,7 @@ unsafe fn land_ready(g: &mut Inner) {
     let done = g.fence.as_ref().map_or(0, |f| f.fence.GetCompletedValue());
     let mut settled = false;
     for r in g.ranges.iter_mut().filter(|r| r.dirty) {
-        let host_now = Some(overwritten_epoch(r.dword));
+        let host_now = Some(r.epoch());
         if r.host != host_now {
             r.dirty = false;
             r.host = None;
@@ -694,7 +714,7 @@ unsafe fn fetch_dirty(g: &mut Inner, v2: &D3D11ContextXV2Obj) -> bool {
     let inner = g.inner;
     let mut copied = false;
     for r in g.ranges.iter_mut().filter(|r| r.dirty && !r.fetched()) {
-        if r.host != Some(overwritten_epoch(r.dword)) { continue; }
+        if r.host != Some(r.epoch()) { continue; }
         if r.idle.is_empty() && r.copies.len() < MAX_COPIES {
             let Some(staging) = new_staging(v2, r.data.len()) else {
                 if copied { g.submitted = false; }
@@ -915,7 +935,7 @@ pub(super) unsafe fn shader(this: *mut c_void, shd: *mut c_void) {
         if g.detached { return; }
         g.owner_tid = tid;
         if g.flush_requested && g.dirty != 0 {
-            flush_dirty_inner(&mut g, None, None, false);
+            flush_dirty_inner(&mut g, None, None, false, false);
         }
         g.shader = child_kind_of(shd) == Some(ChildKind::State)
             && (*(shd as *const D3D11ChildObj)).mem_export != 0;
@@ -937,7 +957,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
         if g.detached { return; }
         g.owner_tid = tid;
         if g.flush_requested && g.dirty != 0 {
-            flush_dirty_inner(&mut g, None, None, false);
+            flush_dirty_inner(&mut g, None, None, false, false);
         }
         for i in 0..num {
             let slot = start.wrapping_add(i);
@@ -967,7 +987,7 @@ pub(super) unsafe fn bind(this: *mut c_void, start: u32, num: u32, views: *const
             };
             if old_va != va || old_buf != buf {
                 if g.dirty != 0 && !old_buf.is_null() {
-                    flush_dirty_inner(&mut g, None, Some(old_buf), false);
+                    flush_dirty_inner(&mut g, None, Some(old_buf), false, true);
                 }
                 let mut d = D3D11_BUFFER_DESC::default();
                 if !buf.is_null() {
@@ -1048,7 +1068,7 @@ fn settle_or_drop_for_overwrite(buf_filter: Option<*mut c_void>) {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
         if g.dirty != 0 {
             let drop_only = !can_touch_inner(g.owner_tid, tid);
-            unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only); }
+            unsafe { flush_dirty_inner(&mut g, None, buf_filter, drop_only, true); }
         }
         sync_dirty_entry(&arc, entry_meta(&mut g));
     }
@@ -1174,7 +1194,7 @@ pub(super) fn overlaps_dirty(va: usize, len: usize) -> bool {
     }
     let _no_suspend = enter_no_suspend();
     let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
-    reg.iter().any(|e| e.va_lo < e.va_hi && va < e.va_hi && hi > e.va_lo)
+    reg.iter().any(|e| e.spans.iter().any(|&(s_lo, s_hi)| s_lo < s_hi && va < s_hi && hi > s_lo))
 }
 
 /// Flushes dirty export ranges overlapping `[va, va + len)` across all contexts.
@@ -1204,7 +1224,7 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
             if can_touch_inner(g.owner_tid, tid) {
                 // A queued value in the range has to land too, after all exports before it.
                 let range = range.filter(|&(lo, hi)| !g.queued_in(lo, hi));
-                unsafe { flush_dirty_inner(&mut g, range, None, false); }
+                unsafe { flush_dirty_inner(&mut g, range, None, false, false); }
             } else {
                 g.flush_requested = true;
                 pending = 1;
@@ -1223,7 +1243,7 @@ pub(super) unsafe fn flush_all(this: *mut c_void) {
     let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
     if g.dirty != 0 {
         if can_touch_inner(g.owner_tid, tid) {
-            flush_dirty_inner(&mut g, None, None, false);
+            flush_dirty_inner(&mut g, None, None, false, false);
         } else {
             g.flush_requested = true;
         }
@@ -1242,7 +1262,7 @@ pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
         if g.detached { return; }
         g.owner_tid = tid;
         if g.flush_requested && g.dirty != 0 {
-            flush_dirty_inner(&mut g, None, None, false);
+            flush_dirty_inner(&mut g, None, None, false, false);
         }
         if g.dirty != 0 && MT_PROTECTED.load(Ordering::Acquire) {
             fetch_dirty(&mut g, &*(this as *const D3D11ContextXV2Obj));
@@ -1361,13 +1381,30 @@ pub(super) struct ExportSpan {
 }
 
 impl Range {
+    fn epoch(&self) -> u64 {
+        if self.own.is_some() { 0 } else { overwritten_epoch(self.dword) }
+    }
+
+    fn vas(&self) -> impl Iterator<Item = usize> + '_ {
+        self.va
+            .into_iter()
+            .chain(self.own.iter().flat_map(|o| o.aliases.iter().copied()))
+            .filter(|&v| v != 0)
+    }
+
     fn overlaps(&self, lo: usize, hi: usize) -> bool { self.lo < hi && lo < self.lo + self.data.len() }
 
     fn overlaps_va(&self, va: usize, len: usize) -> bool {
         let hi = va.saturating_add(len);
-        self.va
-            .iter()
-            .any(|&v| v != 0 && v < hi && va < v.saturating_add(self.data.len()))
+        self.vas().any(|v| v < hi && va < v.saturating_add(self.data.len()))
+    }
+
+    fn clashes(&self, lo: usize, len: usize, vas: &[usize]) -> bool {
+        if self.own.is_some() {
+            vas.iter().any(|&v| v != 0 && self.overlaps_va(v, len))
+        } else {
+            self.overlaps(lo, lo.saturating_add(len))
+        }
     }
 
     fn has_seen(&self, gen: u64) -> bool { self.seen.binary_search(&gen).is_ok() }
@@ -1397,7 +1434,7 @@ impl Range {
     unsafe fn settle(&mut self, inner: *mut c_void) {
         if !self.dirty { return; }
         self.dirty = false;
-        if self.host != Some(overwritten_epoch(self.dword)) {
+        if self.host != Some(self.epoch()) {
             self.host = None;
             self.discard();
             return;
@@ -1479,8 +1516,7 @@ impl Range {
         // Some guest values are not from this buffer, so `data` no longer describes them.
         if copied < changed { self.host = None; }
         if copied == 0 { return true; }
-        for va in self.va {
-            if va == 0 { continue; }
+        for va in self.vas() {
             let Some(hi) = va.checked_add(len) else { continue };
             ce_uav_shadow_remove(va);
             if !note(&mut WRITTEN.lock().unwrap_or_else(|e| e.into_inner()), va, hi) {
@@ -1665,7 +1701,7 @@ unsafe fn begin_with(
             g.owner_tid = tid;
             g.used_us = now_us();
             if g.flush_requested && g.dirty != 0 {
-                flush_dirty_inner(&mut g, None, None, false);
+                flush_dirty_inner(&mut g, None, None, false, false);
             }
             // The helper stays away while this thread draws, so look for finished copies here.
             if g.fence.is_some() && !g.queued.is_empty() {
@@ -1733,24 +1769,28 @@ unsafe fn begin_with(
             }
             // The draw comes after the queued values, so their place in the range has to be right.
             if vas.iter().any(|&v| v != 0 && g.queued_in(v, v.saturating_add(len))) {
-                flush_dirty_inner(&mut g, None, None, false);
+                flush_dirty_inner(&mut g, None, None, false, false);
             }
             // The entry for the same range is another one if the other view has moved since.
             let same = |r: &Range| {
-                (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)
+                r.own.is_none()
+                    && (r.dword, r.lo, r.data.len(), r.va, r.buf.as_ptr()) == (dword, lo, len, vas, buf)
             };
             for r in g.ranges.iter_mut() {
-                if r.dirty && r.overlaps(lo, hi) && !same(r) { r.settle(inner); }
+                if r.dirty && r.clashes(lo, len, &vas) && !same(r) { r.settle(inner); }
             }
             let pos = g.ranges.iter().position(same);
             let i = match pos {
                 Some(i) => i,
                 None => {
                     if out.is_empty() {
-                        while !g.ranges.is_empty()
-                            && g.ranges.iter().map(|r| r.data.len()).sum::<usize>() + len > BUDGET
-                        {
-                            let old = (0..g.ranges.len()).min_by_key(|&i| g.ranges[i].used).unwrap();
+                        while g.ranges.iter().filter(|r| r.own.is_none()).map(|r| r.data.len()).sum::<usize>() + len > BUDGET {
+                            let Some(old) = (0..g.ranges.len())
+                                .filter(|&i| g.ranges[i].own.is_none())
+                                .min_by_key(|&i| g.ranges[i].used)
+                            else {
+                                break;
+                            };
                             let mut r = g.ranges.swap_remove(old);
                             if r.dirty { r.settle(inner); }
                         }
@@ -1765,6 +1805,7 @@ unsafe fn begin_with(
                         dword, lo, va: vas, data: vec![0; len], host: None,
                         buf: RetainedPc::from_raw(buf), idle: vec![staging], copies: VecDeque::new(),
                         dirty: false, used: 0, range_gen: 0, first_gen: 0, seen: VecDeque::new(), open: false,
+                        own: None,
                     });
                     g.ranges.len() - 1
                 }
@@ -1870,9 +1911,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         return None;
     }
     let match_base = |r: &Range| -> Option<usize> {
-        r.va.iter()
-            .copied()
-            .find(|&b| b != 0 && va >= b && end <= b.saturating_add(r.data.len()))
+        r.vas().find(|&b| va >= b && end <= b.saturating_add(r.data.len()))
     };
     let build_span = |r: &Range, base: usize| -> Option<ExportSpan> {
         let rel = va - base;
@@ -1899,7 +1938,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
         let r = unique_dirty(&g, va, len)?;
         let base = match_base(r)?;
-        if r.host != Some(overwritten_epoch(r.dword))
+        if r.host != Some(r.epoch())
             || r.buf.as_ptr().is_null()
             || r.range_gen == 0
         {
@@ -1923,7 +1962,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     if r.va != [va0, va1]
         || r.data.len() != data_len
         || r.range_gen != gen0
-        || r.host != Some(overwritten_epoch(r.dword))
+        || r.host != Some(r.epoch())
         || r.buf.as_ptr().is_null()
     {
         return None;
@@ -1938,14 +1977,14 @@ fn landed_range(g: &Inner, va: usize, len: usize, src: (usize, u32, u64, u32)) -
     let (buf, off, range_gen, _) = src;
     let end = va.checked_add(len)?;
     let r = g.ranges.iter().find(|r| range_gen != 0 && r.range_gen == range_gen)?;
-    if r.dirty || r.buf.as_ptr() as usize != buf || r.host != Some(overwritten_epoch(r.dword)) {
+    if r.dirty || r.buf.as_ptr() as usize != buf || r.host != Some(r.epoch()) {
         return None;
     }
     let rel = (off as usize).checked_sub(r.lo)?;
-    let inside = |&b: &usize| {
-        b != 0 && b.checked_add(rel) == Some(va) && end <= b.saturating_add(r.data.len())
+    let inside = |b: usize| {
+        b.checked_add(rel) == Some(va) && end <= b.saturating_add(r.data.len())
     };
-    r.va.iter().any(inside).then_some((r, rel))
+    r.vas().any(inside).then_some((r, rel))
 }
 
 /// True if the export `src` has landed at `va` and no later one has replaced it. What the title
@@ -2056,7 +2095,7 @@ pub(super) unsafe fn observe(
     let (inner, mut copied) = (g.inner, false);
     for &(at, gen) in new {
         let Some(r) = g.ranges.get_mut(at) else { continue };
-        if !r.dirty || r.range_gen != gen || r.host != Some(overwritten_epoch(r.dword)) { continue; }
+        if !r.dirty || r.range_gen != gen || r.host != Some(r.epoch()) { continue; }
         if r.idle.is_empty() {
             if r.copies.len() >= MAX_COPIES { continue; }
             let Some(staging) = new_staging(v2, r.data.len()) else { continue };
@@ -2087,7 +2126,7 @@ pub(super) unsafe fn finish(
         for &i in &exports {
             if let Some(r) = g.ranges.get_mut(i) {
                 let view = usize::from(r.dword);
-                let host_now = overwritten_epoch(r.dword);
+                let host_now = r.epoch();
                 // A flush since `begin` clears `host` if the title has changed a dword of the
                 // range. Only exports have written the host view, so the result still counts.
                 // `land` compares each dword with guest memory again.
@@ -2113,7 +2152,7 @@ pub(super) unsafe fn finish(
         g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
         g.dirty_draws = g.dirty_draws.saturating_add(1);
         if g.dirty_draws >= BATCH_LIMIT {
-            flush_dirty_inner(&mut g, None, None, false);
+            flush_dirty_inner(&mut g, None, None, false, true);
         }
         entry_meta(&mut g)
     };
@@ -2443,6 +2482,7 @@ mod tests {
             dword: false, lo: 0, va, data: vec![0; len], host,
             buf: RetainedPc(buf.cast()), idle: vec![RetainedPc(stg.cast())], copies: VecDeque::new(),
             dirty: false, used: 0, range_gen: 0, first_gen: 0, seen: VecDeque::new(), open: false,
+            own: None,
         }
     }
 
@@ -2665,7 +2705,7 @@ mod tests {
             OVERWRITTEN[0].fetch_add(1, Ordering::Release);
             {
                 let mut g = arc.lock().unwrap();
-                flush_dirty_inner(&mut g, None, None, false);
+                flush_dirty_inner(&mut g, None, None, false, false);
                 assert_eq!(g.dirty, 0);
                 assert_eq!(g.ranges[0].host, None);
             }
@@ -3576,7 +3616,7 @@ mod tests {
             // Flushing afterwards MUST still write back the untouched u60 (dword) range.
             {
                 let mut g = arc.lock().unwrap();
-                flush_dirty_inner(&mut g, None, None, false);
+                flush_dirty_inner(&mut g, None, None, false, false);
                 assert_eq!(g.dirty, 0);
             }
             assert_eq!(guest_dword, [0x11, 0x22, 0x33, 0x44]);
@@ -4441,7 +4481,7 @@ mod tests {
                 (&mut (*gpu).view)[8..].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
                 finish(this, ctx.inner, exports, [0; 4]);
 
-                flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false);
+                flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false, false);
                 assert_eq!(*guest, [4, 3, 2, 1, 8, 7, 6, 5, 12, 11, 10, 9, 16, 15, 14, 13], "moved: {moved}");
 
                 // The first byte view is back, and guest memory is as the first draw left it. The
@@ -4453,7 +4493,7 @@ mod tests {
                     assert_eq!(exports, [0]);
                     assert_eq!((*gpu).view, [1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]);
                     finish(this, ctx.inner, exports, [0; 4]);
-                    flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false);
+                    flush_dirty_inner(&mut arc.lock().unwrap(), None, None, false, false);
                     assert_eq!(*guest, [4, 3, 2, 1, 8, 7, 6, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
                 }
                 sync_dirty_entry(&arc, entry_meta(&mut arc.lock().unwrap()));
@@ -4504,7 +4544,7 @@ mod tests {
 
             {
                 let mut g = arc.lock().unwrap();
-                flush_dirty_inner(&mut g, None, None, false);
+                flush_dirty_inner(&mut g, None, None, false, false);
                 assert_eq!(g.dirty, 0);
             }
             assert_eq!(guest_dword, [0x01, 0x02, 0x03, 0x04]);
@@ -4523,8 +4563,8 @@ mod tests {
         let base_a = 0x2000_0000usize;
         let base_b = 0x2001_0000usize;
 
-        sync_dirty_entry(&arc_a, (0xA000, 1, 0, true, false, base_a, base_a + 64, 2));
-        sync_dirty_entry(&arc_b, (0xB000, 1, 0, true, false, base_b, base_b + 64, 2));
+        sync_dirty_entry(&arc_a, (0xA000, 1, 0, true, false, vec![(base_a, base_a + 64)], 2));
+        sync_dirty_entry(&arc_b, (0xB000, 1, 0, true, false, vec![(base_b, base_b + 64)], 2));
         assert!(!overlaps_dirty(base_a - 64, 64));
         assert!(!overlaps_dirty(base_a + 64, 64));
         assert!(!overlaps_dirty(base_b + 64, 64));
@@ -4532,7 +4572,7 @@ mod tests {
         assert!(overlaps_dirty(base_b, 16));
 
         // A stale lower-seq update must not shrink bounds or clear a live entry.
-        sync_dirty_entry(&arc_a, (0xA000, 1, 0, false, false, usize::MAX, 0, 1));
+        sync_dirty_entry(&arc_a, (0xA000, 1, 0, false, false, Vec::new(), 1));
         assert!(overlaps_dirty(base_a, 16));
 
         // Disjoint before_cpu_read returns cleanly without touching either entry.
@@ -5722,6 +5762,99 @@ mod tests {
             assert_eq!(&rig.gpu.ops[..], b"F");
             assert!(rig.state().lock().unwrap().left_out);
             detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn dirty_spans_skip_gap_within_one_context_and_hit_each_alias() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let arc = Arc::new(Mutex::new(Inner::new(0xC000, ptr::null_mut())));
+        let view_va = 0x2000_0000usize;
+        let own_va = 0x3000_0000usize;
+        let alias1 = 0x4000_0000usize;
+        let alias2 = 0x5000_0000usize;
+        let mut r_view = mock_range([view_va, 0], 0x100, 0, Some(overwritten_epoch(false)));
+        r_view.dirty = true;
+        let mut r_own = mock_range([own_va, 0], 0x200, 1, Some(0));
+        r_own.own = Some(Own { aliases: vec![alias1, alias2] });
+        r_own.dirty = true;
+        assert!(r_own.overlaps_va(alias1 + 0x10, 4));
+        assert!(r_own.overlaps_va(alias2 + 0x1f0, 0x20));
+        assert!(!r_own.overlaps_va(own_va + 0x200, 0x100));
+        let meta = {
+            let mut g = arc.lock().unwrap();
+            g.ranges.push(r_view);
+            g.ranges.push(r_own);
+            g.dirty = 2;
+            entry_meta(&mut g)
+        };
+        sync_dirty_entry(&arc, meta);
+        assert!(overlaps_dirty(view_va, 0x10));
+        assert!(overlaps_dirty(own_va + 0x100, 0x10));
+        assert!(overlaps_dirty(alias1, 0x10));
+        assert!(overlaps_dirty(alias2 + 0x1f0, 0x10));
+        assert!(!overlaps_dirty(view_va + 0x100, 0x1000));
+        assert!(!overlaps_dirty(own_va + 0x200, 0x1000));
+        assert!(!overlaps_dirty(alias1 + 0x200, 0x1000));
+        assert!(!overlaps_dirty(view_va - 0x100, 0x100));
+        assert!(!overlaps_dirty(alias2 + 0x200, 0x100));
+        unregister_arc(&arc);
+        assert!(!overlaps_dirty(view_va, 0x10));
+        assert!(!overlaps_dirty(alias1, 0x10));
+        assert!(!overlaps_dirty(alias2, 0x10));
+    }
+
+    #[test]
+    fn own_range_epoch_clashes_and_views_only_flush() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest_view = [0u8; 4];
+        let mut guest_own = [0u8; 4];
+        let view_va = guest_view.as_mut_ptr() as usize;
+        let own_va = guest_own.as_mut_ptr() as usize;
+        let own_alias = 0x5100_0000usize;
+        let mut mock = mock_ctx(&[0x11, 0x22, 0x33, 0x44], &[0x55, 0x66, 0x77, 0x88]);
+        unsafe {
+            set_multithread_protected(true);
+            let mut ctx = make_ctx(&mut mock);
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            let arc = state_arc(this, true).unwrap();
+            let view_epoch = overwritten_epoch(false);
+            let mut r_view = mock_range([view_va, 0], 4, 0, Some(view_epoch));
+            r_view.dirty = true;
+            let mut r_own = mock_range([own_va, 0], 4, 1, Some(0));
+            r_own.own = Some(Own { aliases: vec![own_alias] });
+            r_own.dirty = true;
+            assert_eq!(r_view.epoch(), view_epoch);
+            assert_eq!(r_own.epoch(), 0);
+            assert!(r_view.clashes(0, 4, &[0x9000_0000, 0]));
+            assert!(!r_view.clashes(4, 4, &[view_va, 0]));
+            assert!(!r_own.clashes(0, 4, &[view_va, 0]));
+            assert!(r_own.clashes(64, 4, &[own_va, 0]));
+            assert!(r_own.clashes(64, 4, &[0, own_alias]));
+            let gen_alias_before = generation(own_alias, 4);
+            {
+                let mut g = arc.lock().unwrap();
+                g.ranges.push(r_view);
+                g.ranges.push(r_own);
+                g.dirty = 2;
+                g.dirty_draws = 5;
+                flush_dirty_inner(&mut g, None, None, false, true);
+                assert_eq!(g.dirty, 1);
+                assert_eq!(g.dirty_draws, 0);
+                assert!(g.ranges[1].dirty);
+                assert!(g.ranges[1].copies.is_empty());
+            }
+            assert_eq!(guest_view, [0x11, 0x22, 0x33, 0x44]);
+            assert_eq!(guest_own, [0; 4]);
+            assert!(!mock.ops.iter().any(|&(_, id)| id == 1));
+            {
+                let mut g = arc.lock().unwrap();
+                flush_dirty_inner(&mut g, None, None, false, false);
+                assert_eq!(g.dirty, 0);
+            }
+            assert_eq!(guest_own, [0x55, 0x66, 0x77, 0x88]);
+            assert_ne!(generation(own_alias, 4), gen_alias_before);
+            detach(this);
         }
     }
 }
