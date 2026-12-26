@@ -56,9 +56,15 @@ pub struct Frame {
     pub(crate) cycle_offset: u64,
     /// The guest's ticks per host tick, times 2^32.
     pub(crate) cycle_ratio: u64,
+    /// Of the instruction that `translate_alone` made.
+    pub(crate) operand: Operand,
     pub(crate) fx: Fx,
     pub(crate) slots: [Slot; SLOTS],
 }
+
+/// Aligned as MOVAPS asks for.
+#[repr(C, align(16))]
+pub(crate) struct Operand(pub [u8; 16]);
 
 /// The registers of the x87, MMX and SSE, as FXSAVE writes them. XMM8 and up are not the guest's.
 #[repr(C, align(16))]

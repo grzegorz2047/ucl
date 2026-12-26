@@ -12,6 +12,7 @@
 compile_error!("the translation is x64 code");
 
 mod decode;
+mod device;
 mod emit;
 mod frame;
 mod os;
@@ -19,6 +20,7 @@ mod run;
 mod translate;
 
 pub use decode::{EAX, EBP, EBX, ECX, EDI, ESI, ESP};
+pub use device::Access;
 pub use frame::{host_ticks, Context, Frame, Fx, EDX};
 pub use run::{Config, Cpu, Interrupter, Unhandled};
 

@@ -89,6 +89,8 @@ pub struct Env<'a> {
     pub readable: &'a dyn Fn(u32) -> bool,
     /// The host address of a translation that exists.
     pub known: &'a dyn Fn(u32) -> Option<usize>,
+    /// Operands in memory are in [`Frame::operand`] instead.
+    pub operand_in_frame: bool,
 }
 
 macro_rules! field {
@@ -168,19 +170,19 @@ struct Translator<'a> {
 }
 
 /// The address that cannot be read.
-struct Unreadable(u32);
+pub struct Unreadable(u32);
 
 /// Reads the instruction at `eip`, the next page only when the instruction goes on there. `None`: it
 /// is longer than the processor allows.
-fn fetch(env: &Env, eip: u32) -> Result<Option<Inst>, Unreadable> {
+pub fn fetch(membase: *const u8, readable: &dyn Fn(u32) -> bool, eip: u32) -> Result<Option<Inst>, Unreadable> {
     let read = |len: usize| {
         let mut code = [0; MAX_LEN];
         for (n, byte) in code[..len].iter_mut().enumerate() {
-            *byte = unsafe { env.membase.add(eip.wrapping_add(n as u32) as usize).read_volatile() };
+            *byte = unsafe { membase.add(eip.wrapping_add(n as u32) as usize).read_volatile() };
         }
         decode(&code[..len])
     };
-    let check = |eip| if (env.readable)(eip) { Ok(()) } else { Err(Unreadable(eip)) };
+    let check = |eip| if readable(eip) { Ok(()) } else { Err(Unreadable(eip)) };
     check(eip)?;
     let in_page = 0x1000 - (eip as usize & 0xFFF);
     if in_page >= MAX_LEN {
@@ -221,7 +223,7 @@ pub fn translate(env: Env, start: u32) -> Translation {
             break;
         }
         t.site(Fix::None);
-        let inst = match fetch(&t.env, t.eip) {
+        let inst = match fetch(t.env.membase, t.env.readable, t.eip) {
             Ok(Some(inst)) => inst,
             Ok(None) => {
                 t.sys_op(SysOp::Other, 1);
@@ -273,6 +275,29 @@ pub fn translate(env: Env, start: u32) -> Translation {
         },
         code: t.asm.code,
         once: t.once,
+        sites: t.sites,
+    }
+}
+
+/// The host code of `inst` and of nothing else, from the block's `entry` on. It must not be a jump.
+pub fn translate_alone(env: Env, eip: u32, inst: &Inst) -> Translation {
+    let entry = env.offset;
+    let mut t = Translator {
+        asm: Asm::new(env.at),
+        env,
+        sites: Vec::new(),
+        links: Vec::new(),
+        eip,
+        once: true,
+    };
+    t.site(Fix::None);
+    t.inst(inst);
+    t.asm.store_imm(field!(eip), eip.wrapping_add(inst.len as u32));
+    t.leave(REASON_LOOKUP);
+    Translation {
+        block: Block { start: eip, len: inst.len as u32, entry, body: entry, stale: entry },
+        code: t.asm.code,
+        once: true,
         sites: t.sites,
     }
 }
@@ -355,6 +380,9 @@ impl Translator<'_> {
     }
 
     fn mem_or_r12(&mut self, inst: &Inst, mem: Mem, always_r12: bool) -> HostMem {
+        if self.env.operand_in_frame {
+            return field!(operand);
+        }
         if inst.addr16 {
             self.asm.lea(R12, Self::sum(mem, mem.disp));
             self.asm.op(0x0FB7, R12, HostRm::Reg(R12));

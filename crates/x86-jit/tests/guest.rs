@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use x86_jit::{Context, SysOp, EAX, EBX, ECX, EDI, EDX, ESP};
+use x86_jit::{Access, Context, SysOp, EAX, EBX, ECX, EDI, EDX, ESI, ESP};
 
 #[test]
 fn system_operations_stop_at_the_instruction() {
@@ -359,4 +359,65 @@ fn sidt() {
     code.extend((DATA + 2).to_le_bytes());
     guest.run(&code);
     assert_eq!((guest.read(DATA), guest.read(DATA + 4)), (0x07FF_0000, 0x8003_4567));
+}
+
+#[test]
+fn a_device_in_place_of_memory() {
+    const REGISTER: u32 = 0xFD00_0000;
+    let mut guest = Guest::new();
+    let at = |guest: &mut Guest, code: &[u8], answer: Access| {
+        guest.write(CODE, code);
+        guest.frame().set_eip(CODE);
+        let mut seen = Vec::new();
+        let did = unsafe {
+            guest.cpu.use_device(&mut |at, len, store, value| {
+                if at < REGISTER {
+                    return Access::Memory;
+                }
+                seen.push((at - REGISTER, len, store, *value));
+                if store {
+                    return answer;
+                }
+                *value = 0x4433_2211;
+                Access::Done
+            })
+        };
+        (did, guest.frame().eip() - CODE, seen)
+    };
+
+    // add [edi],ecx
+    guest.frame().set_gpr(EDI, REGISTER + 8);
+    guest.frame().set_gpr(ECX, 1);
+    let flags = guest.frame().eflags();
+    let seen = vec![(8, 4, false, 0), (8, 4, true, 0x4433_2212)];
+    assert_eq!(at(&mut guest, &[0x01, 0x0F], Access::Again), (true, 0, seen.clone()));
+    assert_eq!(guest.frame().eflags(), flags);
+    assert_eq!(at(&mut guest, &[0x01, 0x0F], Access::Done), (true, 2, seen));
+
+    // Without a device nothing changes: add [edi],ecx; push [edi]; rep stosd
+    guest.frame().set_gpr(EDI, DATA);
+    guest.frame().set_gpr(ESP, STACK);
+    for code in [&[0x01, 0x0F][..], &[0xFF, 0x37], &[0xF3, 0xAB]] {
+        assert_eq!(at(&mut guest, code, Access::Done), (false, 0, vec![]));
+    }
+    assert_eq!((guest.frame().gpr(ESP), guest.frame().gpr(ECX)), (STACK, 1));
+
+    // From the device to memory: rep movsd
+    guest.frame().set_gpr(ESI, REGISTER);
+    guest.frame().set_gpr(ECX, 2);
+    assert_eq!(at(&mut guest, &[0xF3, 0xA5], Access::Done).1, 2);
+    assert_eq!((guest.read(DATA), guest.read(DATA + 4)), (0x4433_2211, 0x4433_2211));
+    assert_eq!((guest.frame().gpr(ESI), guest.frame().gpr(EDI), guest.frame().gpr(ECX)), (REGISTER + 8, DATA + 8, 0));
+
+    // To the device, which has no room: rep stosb
+    guest.frame().set_gpr(EDI, REGISTER);
+    guest.frame().set_gpr(ECX, 2);
+    assert_eq!(at(&mut guest, &[0xF3, 0xAA], Access::Again).1, 0);
+    assert_eq!((guest.frame().gpr(EDI), guest.frame().gpr(ECX)), (REGISTER, 2));
+
+    // jmp [edi] and a register are not for a device.
+    for code in [[0xFF, 0x27], [0x01, 0xC8]] {
+        guest.write(CODE, &code);
+        assert!(!guest.cpu.can_use_device(CODE));
+    }
 }
