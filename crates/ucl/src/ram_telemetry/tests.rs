@@ -135,6 +135,38 @@ fn system_process_info_abi_parser_and_u32_wraparound() {
 }
 
 #[test]
+fn system_thread_states_follow_their_process_header() {
+    use super::win32::{parse_system_thread_states, SystemThreadState};
+    let hdr_size = std::mem::size_of::<SystemProcessInformationHeader>();
+    let hdr = SystemProcessInformationHeader {
+        number_of_threads: 2,
+        unique_process_id: 4242,
+        ..Default::default()
+    };
+    let mut buf = vec![0u8; hdr_size + 2 * 0x50];
+    unsafe { std::ptr::write_unaligned(buf.as_mut_ptr() as *mut SystemProcessInformationHeader, hdr) };
+    for (i, fields) in [[11u32, 0, 12, 8, 700, 1], [12, 0, 15, 15, 9, 5]].iter().enumerate() {
+        for (j, v) in fields.iter().enumerate() {
+            let at = hdr_size + i * 0x50 + 0x30 + j * 4;
+            buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    let ready = SystemThreadState { tid: 11, priority: 12, base_priority: 8, context_switches: 700, state: 1 };
+    let waiting = SystemThreadState { tid: 12, priority: 15, base_priority: 15, context_switches: 9, state: 5 };
+    assert_eq!(parse_system_thread_states(&buf, 4242), [ready, waiting]);
+    // A record cut off by the end of the buffer is left out.
+    assert_eq!(parse_system_thread_states(&buf[..buf.len() - 1], 4242), [ready]);
+    assert!(parse_system_thread_states(&buf, 1).is_empty());
+
+    #[cfg(windows)]
+    {
+        let me = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        let live = super::win32::query_system_thread_states(super::win32::current_pid());
+        assert!(live.iter().any(|t| t.tid == me && t.state == 2), "{live:?}");
+    }
+}
+
+#[test]
 fn live_pmc_ex2_and_proxy_labelling() {
     // Explicit proxy labelling check (platform-neutral).
     let synthetic = ProcessMemorySample::from_parts(

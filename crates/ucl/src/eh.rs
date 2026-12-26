@@ -1274,8 +1274,79 @@ pub struct ThreadSample {
     pub cpu_100ns: Option<u64>,
 }
 
-/// Capture every other thread of the process. While a thread is suspended only
-/// `GetThreadContext` and `copy_stack` run, avoiding heap/loader/log locks (#106).
+/// Threads that `GetThreadContext` would wait for, perhaps for seconds: it needs the thread to
+/// run, and they are pinned to a processor where a thread of the same or a higher priority was
+/// ready all the time from the first look to the second and did not run. With the priority
+/// of that thread. A thread that runs or can move to another processor is left out.
+fn unreachable(
+    ready: &[(crate::ram_telemetry::win32::SystemThreadState, Processor)],
+    now: &[crate::ram_telemetry::win32::SystemThreadState],
+    pinned_to: impl Fn(u32) -> Option<Processor>,
+) -> std::collections::HashMap<u32, i32> {
+    let starved: Vec<(Processor, i32)> = ready.iter()
+        .filter(|(r, _)| now.iter().any(|n| {
+            n.tid == r.tid && n.state == THREAD_READY && n.context_switches == r.context_switches
+        }))
+        .map(|&(r, processor)| (processor, r.priority))
+        .collect();
+    if starved.is_empty() {
+        return Default::default();
+    }
+    now.iter()
+        .filter(|t| t.state != THREAD_RUNNING)
+        .filter_map(|t| {
+            let processor = pinned_to(t.tid)?;
+            let priority = starved.iter().filter(|s| s.0 == processor).map(|s| s.1).max()?;
+            // (a waiting thread may still carry a boost)
+            (t.priority.min(t.base_priority) <= priority).then_some((t.tid, priority))
+        })
+        .collect()
+}
+
+/// `KTHREAD_STATE`: the thread waits for a processor, or has one.
+const THREAD_READY: u32 = 1;
+const THREAD_RUNNING: u32 = 2;
+
+/// Longer than the turn of a thread in the foreground (about 94 ms), so that threads
+/// that take turns do not count as starved.
+const STARVED_AFTER: std::time::Duration = std::time::Duration::from_millis(120);
+
+/// Processor group and mask with one bit set.
+type Processor = (u16, usize);
+
+/// The processor of a thread that may run on one only.
+fn pinned_to(tid: u32) -> Option<Processor> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetThreadGroupAffinity, OpenThread, THREAD_QUERY_INFORMATION};
+    unsafe {
+        let h = OpenThread(THREAD_QUERY_INFORMATION, 0, tid);
+        if h.is_null() {
+            return None;
+        }
+        let mut a = std::mem::zeroed::<windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY>();
+        let ok = GetThreadGroupAffinity(h, &mut a) != 0;
+        CloseHandle(h);
+        (ok && a.Mask.is_power_of_two()).then_some((a.Group, a.Mask))
+    }
+}
+
+/// Looks twice at the threads if one is ready on its only processor.
+fn unreachable_threads(pid: u32) -> std::collections::HashMap<u32, i32> {
+    use crate::ram_telemetry::win32::query_system_thread_states;
+    let ready: Vec<_> = query_system_thread_states(pid).into_iter()
+        .filter(|t| t.state == THREAD_READY)
+        .filter_map(|t| Some((t, pinned_to(t.tid)?)))
+        .collect();
+    if ready.is_empty() {
+        return Default::default();
+    }
+    std::thread::sleep(STARVED_AFTER);
+    unreachable(&ready, &query_system_thread_states(pid), pinned_to)
+}
+
+/// Capture every other thread of the process. An `unreachable` one comes without a stack.
+/// While a thread is suspended only `GetThreadContext` and `copy_stack` run, avoiding
+/// heap/loader/log locks (#106).
 pub fn capture_threads() -> Vec<ThreadSample> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::Debug::{GetThreadContext, CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64};
@@ -1283,6 +1354,7 @@ pub fn capture_threads() -> Vec<ThreadSample> {
     use windows_sys::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION, THREAD_SUSPEND_RESUME};
     unsafe {
         let (pid, me) = (GetCurrentProcessId(), GetCurrentThreadId());
+        let unreachable = unreachable_threads(pid);
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         if snap == INVALID_HANDLE_VALUE {
             return Vec::new();
@@ -1297,7 +1369,15 @@ pub fn capture_threads() -> Vec<ThreadSample> {
         while ok {
             if te.th32OwnerProcessID == pid && te.th32ThreadID != me {
                 let h = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, 0, te.th32ThreadID);
-                if !h.is_null() {
+                if let (false, Some(priority)) = (h.is_null(), unreachable.get(&te.th32ThreadID)) {
+                    out.push(ThreadSample {
+                        tid: te.th32ThreadID,
+                        name: thread_name(h),
+                        stack: format!("(no stack: on its processor a ready thread of priority {priority} did not run for {} ms)", STARVED_AFTER.as_millis()),
+                        cpu_100ns: thread_cpu_time_100ns(h),
+                    });
+                    CloseHandle(h);
+                } else if !h.is_null() {
                     // CONTEXT must be 16-byte aligned
                     #[repr(align(16))]
                     struct Aligned(CONTEXT);
