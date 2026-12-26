@@ -89,10 +89,18 @@ index ffac912..6821e35 100644
              return false;
          }
 diff --git a/core/native/kernel/kernel.c b/core/native/kernel/kernel.c
-index 57d122c..9f2c762 100644
+index 57d122c..92b8725 100644
 --- a/core/native/kernel/kernel.c
 +++ b/core/native/kernel/kernel.c
-@@ -1288,6 +1288,9 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
+@@ -573,6 +573,7 @@ bool nc_kernel_init(NcKernel *k, NcVm *vm)
+     nc_apc_register(k);
+     nc_io_register(k);
+     nc_xc_register(k);
++    ucl_xbox_more_kernel(k);
+ 
+     /* Data exports read at boot. */
+     uint8_t *ver = data_ptr(k, "XboxKrnlVersion");
+@@ -1288,6 +1289,9 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
      t_call_env = NULL;
      t_fault_va = va;
      t_fault_write = write;
@@ -102,7 +110,7 @@ index 57d122c..9f2c762 100644
      /* Leaving the signal handler by a jump: the fault signals unblock as
       * its return would have done. */
      sigset_t s;
-@@ -1296,6 +1299,7 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
+@@ -1296,6 +1300,7 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
      sigaddset(&s, SIGBUS);
      pthread_sigmask(SIG_UNBLOCK, &s, NULL);
      nc_longjmp(*env, 1);

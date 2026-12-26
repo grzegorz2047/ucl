@@ -14,7 +14,7 @@ import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LINES = 9  # that the title says
+LINES = 10  # that the title says
 
 
 def make(folder):
@@ -67,7 +67,7 @@ def main():
         if over and int(over[1]) < int(over[2]):
             wrong.append(line)
     saved = data / "data" / "saves" / "Partition1" / "UCLTEST.TXT"
-    if not saved.exists() or saved.read_bytes() != b"saved":
+    if not saved.exists() or saved.read_bytes() != b"saved" + 4096 * b"b" + b"aaaaa":
         wrong.append(f"{saved} is not there or not what was saved")
     picture = data / "frames" / "f1.png"
     if picture.exists():

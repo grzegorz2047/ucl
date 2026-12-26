@@ -11,7 +11,8 @@ None of hakuX's source is in this repository: `build.py` fetches it. What is her
 
 - `cpu/`: the processor. hakuX runs the title's code through FEX, which is for ARM; here it is
   [`crates/x86-jit`](../../crates/x86-jit) behind the same interface.
-- `src/`: the entry point, the window, the sound, the log and the handling of faults.
+- `src/`: the entry point, the window, the sound, the log, the handling of faults, and the kernel
+  functions that hakuX does not have (`kernel_more.c`).
 - `win/`: what hakuX takes for granted from a POSIX system, for Windows. `win/mman.c` maps the
   console's memory in pages of 4 KiB, which needs Windows 10 1803 or later.
 - `compat/`: in place of Android's headers.
@@ -49,6 +50,8 @@ What is missing:
 
 - code that a title changes while it runs is only seen when the kernel changed it (loading a section
   of the title); hakuX does not watch it for FEX either;
+- 46 of the kernel's 337 functions, nearly all of them for drivers that a title brings along (IRPs,
+  device queues): the title ends at the first call to one, and the log names it;
 - the console's network: off everywhere through the host (`net=nat`), and on Windows altogether.
 
 ## Tests
@@ -60,6 +63,7 @@ draws a picture. On Linux, with any Vulkan driver (`mesa-vulkan-drivers` has one
 python3 cores/xbox/build.py --host
 python3 cores/xbox/test/title_test.py --make /tmp/title
 python3 cores/xbox/test/title_test.py target/cores/xbox/build-host/xbox_run /tmp/title
+target/cores/xbox/build-host/kernel_test   # the functions of src/kernel_more.c, without a title
 ```
 
 The workflow does the same on Windows with the Windows build. `test/mman_test.c` tests `win/mman.c`
