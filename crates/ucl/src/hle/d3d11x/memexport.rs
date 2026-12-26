@@ -403,6 +403,10 @@ struct DirtyEntry {
 // goes on. So the helper takes this lock first, while it holds nothing, and then only tries `Inner`.
 static DIRTY: Mutex<Vec<DirtyEntry>> = Mutex::new(Vec::new());
 static DIRTY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn dirty_count() -> usize {
+    DIRTY_COUNT.load(Ordering::Relaxed)
+}
 static DIRTY_LO: AtomicUsize = AtomicUsize::new(usize::MAX);
 static DIRTY_HI: AtomicUsize = AtomicUsize::new(0);
 static MT_PROTECTED: AtomicBool = AtomicBool::new(false);

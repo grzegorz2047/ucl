@@ -50,6 +50,7 @@ pub mod shaders;
 #[cfg(test)]
 mod source_hash;
 pub mod stall;
+pub mod stall_watch;
 pub mod state;
 pub mod stubs;
 pub mod tls;
