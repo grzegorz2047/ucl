@@ -38,6 +38,8 @@ enum : uint32_t {
   kOcclusionFake = 1 << 9,
   kOcclusionFastAlt = 1 << 10,
   kOcclusionStrict = 1 << 11,
+  // The title waits for ever for a microphone that hears nothing, and does without one.
+  kNoMicrophone = 1 << 12,
 };
 
 struct Setting {
@@ -60,6 +62,7 @@ inline constexpr Setting kSettings[] = {
     {kOcclusionFake, "occlusion_query", "fake"},
     {kOcclusionFastAlt, "occlusion_query", "fast-alt"},
     {kOcclusionStrict, "occlusion_query", "strict"},
+    {kNoMicrophone, "kinect_microphone", "false"},
 };
 
 struct TitleSettings {
@@ -250,6 +253,7 @@ inline constexpr TitleSettings kTitleSettings[] = {
     {0x4D530877, kAccurateTargets | kReadbackFull},  // Halo 3: ODST (#215)
     {0x4D5308C9, kReadbackFast},  // Kinect Sports
     {0x4D5308D6, kOcclusionFake},  // Fable III
+    {0x4D53090F, kNoMicrophone},  // Nike+ Kinect Training
     {0x4D530910, kReadbackFast},  // Forza Motorsport 4 (#75)
     {0x4D530919, kNoPromotion | kReadbackFast},  // Halo 4 (#216)
     {0x4D5309B1, kReadbackFull},  // Halo: Combat Evolved Anniversary (#552)

@@ -1,0 +1,109 @@
+Titles: patches for all titles, of UCL itself, and by name
+
+Besides `patches` in the title's own folder, Xenia reads the folder `patches` beside the titles' folders
+and what UCL brings (src/titles/game_patches.h). enabled_patches and disabled_patches turn single ones on
+and off without a change to their files.
+
+diff --git a/src/xenia/patcher/patch_db.cc b/src/xenia/patcher/patch_db.cc
+index d1985ba..5e72fc5 100644
+--- a/src/xenia/patcher/patch_db.cc
++++ b/src/xenia/patcher/patch_db.cc
+@@ -6,6 +6,8 @@
+  * Released under the BSD license - see LICENSE in the root for more details. *
+  ******************************************************************************
+  */
++#include "titles/game_patches.h"
++#include "ucl_embed.h"
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/filesystem.h"
+ #include "xenia/base/logging.h"
+@@ -18,6 +20,12 @@
+ 
+ DEFINE_bool(apply_patches, true, "Enables custom patching functionality",
+             "General");
++DEFINE_string(enabled_patches, "",
++              "Patches to turn on whatever their files say: names, with "
++              "semicolons between them.",
++              "General");
++DEFINE_string(disabled_patches, "", "Patches to turn off, likewise.",
++              "General");
+ 
+ namespace xe {
+ namespace patcher {
+@@ -34,9 +42,14 @@ void PatchDB::LoadPatches() {
+     return;
+   }
+ 
+-  const std::filesystem::path patches_directory = patches_root_ / "patches";
+-  const std::vector<xe::filesystem::FileInfo> patch_files =
+-      filesystem::ListFiles(patches_directory);
++  std::vector<xe::filesystem::FileInfo> patch_files =
++      filesystem::ListFiles(patches_root_ / "patches");
++  // UCL: also those for all titles, beside the titles' folders, and its own.
++  if (ucl::embed::host) {
++    const auto shared =
++        filesystem::ListFiles(patches_root_.parent_path() / "patches");
++    patch_files.insert(patch_files.end(), shared.begin(), shared.end());
++  }
+ 
+   const std::regex patch_filename_regex("^[A-Fa-f0-9]{8}.*\\.patch\\.toml$");
+ 
+@@ -56,6 +69,12 @@ void PatchDB::LoadPatches() {
+       loaded_patches_.push_back(loaded_title_patches);
+     }
+   }
++  for (std::string_view own : ucl::titles::kGamePatches) {
++    if (!ucl::embed::host) {
++      break;
++    }
++    loaded_patches_.push_back(ReadPatches(toml::parse(own), "of UCL"));
++  }
+   XELOGI("PatchDB: Loaded patches for {} titles", loaded_patches_.size());
+ }
+ 
+@@ -71,13 +90,19 @@ PatchFileEntry PatchDB::ReadPatchFile(
+     patch_file.title_id = -1;
+     return patch_file;
+   };
++  return ReadPatches(patch_toml_fields, xe::path_to_utf8(file_path.filename()));
++}
++
++PatchFileEntry PatchDB::ReadPatches(const toml::table& patch_toml_fields,
++                                    const std::string& name) const {
++  PatchFileEntry patch_file;
+ 
+   auto title_name = patch_toml_fields.get_as<std::string>("title_name");
+   auto title_id = patch_toml_fields.get_as<std::string>("title_id");
+   auto hashes_node = patch_toml_fields.get("hash");
+ 
+   if (!title_name || !title_id || !hashes_node) {
+-    XELOGE("PatchDB: Cannot load patch file: {}", file_path.filename());
++    XELOGE("PatchDB: Cannot load patch file: {}", name);
+     patch_file.title_id = -1;
+     return patch_file;
+   }
+@@ -300,7 +325,9 @@ void PatchDB::ReadPatchHeader(PatchInfoEntry& patch_info,
+   patch_info.patch_author =
+       fields["author"].value_exact<std::string>().value_or("");
+   patch_info.is_enabled =
+-      fields["is_enabled"].value_exact<bool>().value_or(false);
++      (fields["is_enabled"].value_exact<bool>().value_or(false) ||
++       ucl::titles::Named(cvars::enabled_patches, patch_info.patch_name)) &&
++      !ucl::titles::Named(cvars::disabled_patches, patch_info.patch_name);
+ 
+   // Iterate through all available data sizes
+   for (const auto& patch_data_type : patch_data_types_size_) {
+diff --git a/src/xenia/patcher/patch_db.h b/src/xenia/patcher/patch_db.h
+index f3efbbb..5a49e94 100644
+--- a/src/xenia/patcher/patch_db.h
++++ b/src/xenia/patcher/patch_db.h
+@@ -101,6 +101,9 @@ class PatchDB {
+   void LoadPatches();
+ 
+   PatchFileEntry ReadPatchFile(const std::filesystem::path& file_path) const;
++  // UCL: of a file's contents. `name` is for the log.
++  PatchFileEntry ReadPatches(const toml::table& patch_toml_fields,
++                             const std::string& name) const;
+ 
+   std::vector<PatchFileEntry> GetTitlePatches(
+       const uint32_t title_id, const std::optional<uint64_t> hash);

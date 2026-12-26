@@ -11,6 +11,7 @@
 #include "titles/avatar_assets.h"
 #include "titles/exception_loop.h"
 #include "titles/fitness.h"
+#include "titles/game_patches.h"
 #include "titles/harmonix_keys.h"
 #include "titles/image_headers.h"
 #include "titles/settings.h"
@@ -182,6 +183,28 @@ void Settings() {
   }
 }
 
+void Patches() {
+  CHECK(Named("One", "One") && Named(" Two (x + y) ;One; ", "Two (x + y)") && Named(";;One", "One"));
+  CHECK(!Named("", "One") && !Named("", "") && !Named(" ; ", "") && !Named("One Two", "One"));
+  for (std::string_view patches : kGamePatches) {
+    // Valid TOML of this form is all that Xenia reads; the hash keeps it from any other executable.
+    for (std::string_view needed : {"title_name = \"", "\ntitle_id = \"", "\nhash = \"", "\n[[patch]]\n",
+                                    "\nis_enabled = ", "\n[[patch.be32]]\n    address = 0x8"}) {
+      CHECK(patches.find(needed) != patches.npos);
+    }
+    const auto count = [patches](std::string_view text) {
+      size_t n = 0;
+      for (size_t at = 0; (at = patches.find(text, at)) != patches.npos; ++at) {
+        ++n;
+      }
+      return n;
+    };
+    CHECK(count("[[patch]]") == count("\nname = ") && count("[[patch]]") == count("is_enabled = "));
+    CHECK(count("[[patch.be32]]") == count("address = 0x8"));
+    CHECK(count("[[patch.be32]]") == count("value = 0x"));
+  }
+}
+
 void ImageHeaders() {
   // Headers of 0x800 bytes at `address` with their security info at `offset`: the field afterwards.
   const auto field = [](uint32_t address, uint32_t offset, uint64_t bytes,
@@ -295,6 +318,7 @@ int main() {
   Blocks();
   Keys();
   Harmonix();
+  Patches();
   Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
