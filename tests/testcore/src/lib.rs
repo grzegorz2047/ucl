@@ -25,6 +25,10 @@ pub struct Start {
     title_path: *const c_char,
     data_dir: *const c_char,
     save_dir: *const c_char,
+    packages: *const *const c_char,
+    discs: *const *const c_char,
+    package_count: u32,
+    disc_count: u32,
 }
 
 #[link(name = "user32", kind = "raw-dylib")]
@@ -60,6 +64,9 @@ pub extern "C" fn ucl_core_name() -> *const c_char {
 pub unsafe extern "C" fn ucl_core_run(host: &Host, start: &Start) -> i32 {
     if host.size as usize != std::mem::size_of::<Host>() || start.size as usize != std::mem::size_of::<Start>() {
         return 10;
+    }
+    if start.package_count != 0 || start.disc_count != 0 {
+        return 16; // an original Xbox title has none
     }
     let again = std::path::Path::new(text_of(start.data_dir)).join("again");
     if asked_for("again") && !again.exists() {

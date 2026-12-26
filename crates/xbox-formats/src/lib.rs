@@ -8,6 +8,7 @@ use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 
 mod bytes;
+pub mod companions;
 pub mod xbe;
 pub mod xcontent;
 pub mod xex;
@@ -36,6 +37,8 @@ pub struct Title {
     /// The file to give the emulator: the image, the package or the executable.
     pub path: PathBuf,
     pub title_id: u32,
+    /// Tells the editions of an Xbox 360 title apart; 0 for the original Xbox.
+    pub media_id: u32,
     pub version: String,
     /// The name the file gives. An XEX has none outside its encrypted image.
     pub name: Option<String>,
@@ -43,6 +46,8 @@ pub struct Title {
     pub picture: Option<Vec<u8>>,
     /// From 1; 0: the file does not say.
     pub disc: u32,
+    /// How many discs the title has; 0: the file does not say.
+    pub discs: u32,
 }
 
 impl Title {
@@ -54,10 +59,12 @@ impl Title {
                 container,
                 path,
                 title_id: x.title_id,
+                media_id: 0,
                 version: x.version.to_string(),
                 name: x.name,
                 picture: None,
                 disc: x.disc,
+                discs: 0,
             });
         }
         let x = xex::parse(head)?;
@@ -66,10 +73,12 @@ impl Title {
             container,
             path,
             title_id: x.title_id,
+            media_id: x.media_id,
             version: xex::version_text(x.version),
             name: None,
             picture: None,
             disc: u32::from(x.disc),
+            discs: u32::from(x.discs),
         })
     }
 
@@ -122,10 +131,12 @@ fn identify_in(f: &mut (impl Read + Seek), path: &Path) -> io::Result<Option<Tit
             container: Container::Package,
             path: path.to_owned(),
             title_id: p.title_id,
+            media_id: p.media_id,
             version: xex::version_text(p.version),
             name: p.name,
             picture: p.picture,
             disc: u32::from(p.disc),
+            discs: u32::from(p.discs),
         }));
     }
     let Some(root) = xiso::open(f)? else { return Ok(None) };

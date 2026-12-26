@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess}
 use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-use xbox_formats::{Generation, Title};
+use xbox_formats::{companions, Generation, Title};
 
 use crate::hle::{gameinput, kinect};
 use crate::launcher::data_root;
@@ -218,6 +218,10 @@ struct Start {
     title_path: *const c_char,
     data_dir: *const c_char,
     save_dir: *const c_char,
+    packages: *const *const c_char,
+    discs: *const *const c_char,
+    package_count: u32,
+    disc_count: u32,
 }
 
 struct Core {
@@ -449,6 +453,20 @@ fn host(title: &Title) -> i32 {
     }
 }
 
+/// The add-ons and the update to install before `title` starts: those in the folders `dlc` and
+/// `updates` beside it, in its data folder and in UCL's.
+fn packages(title: &Title) -> Vec<PathBuf> {
+    let found = companions::packages_for(title, &[data_dir(title), data_root()]);
+    for path in &found.other_updates {
+        crate::xlog_warn!("core: this update is for another edition of the title: {}", path.display());
+    }
+    let packages: Vec<_> = found.add_ons.into_iter().chain(found.update).collect();
+    for path in &packages {
+        crate::xlog_info!("core: goes with the title: {}", path.display());
+    }
+    packages
+}
+
 fn run_core(title: &Title) -> Result<i32, String> {
     let core = Core::load(&find(title.generation)?)?;
     // SAFETY: a static string, as `cores/ucl_core.h` says.
@@ -462,6 +480,8 @@ fn run_core(title: &Title) -> Result<i32, String> {
         CString::new(p.to_string_lossy().trim_start_matches("\\\\?\\")).map_err(|e| e.to_string())
     };
     let paths = [utf8(title.path.clone())?, utf8(data_dir(title))?, utf8(data_dir(title).join("pls"))?];
+    let packages = packages(title).into_iter().map(utf8).collect::<Result<Vec<_>, _>>()?;
+    let discs = companions::discs_of(title).into_iter().map(|d| d.map(utf8).transpose()).collect::<Result<Vec<_>, _>>()?;
     let (title_id, run, address) = (title.title_id, core.run, window as usize);
     let worker = std::thread::Builder::new()
         .name("ucl-core".into())
@@ -475,6 +495,8 @@ fn run_core(title: &Title) -> Result<i32, String> {
                 pose: on_pose,
                 frame: on_frame,
             };
+            let packages: Vec<_> = packages.iter().map(|p| p.as_ptr()).collect();
+            let discs: Vec<_> = discs.iter().map(|d| d.as_ref().map_or(std::ptr::null(), |d| d.as_ptr())).collect();
             let start = Start {
                 size: std::mem::size_of::<Start>() as u32,
                 title_id,
@@ -482,6 +504,10 @@ fn run_core(title: &Title) -> Result<i32, String> {
                 title_path: paths[0].as_ptr(),
                 data_dir: paths[1].as_ptr(),
                 save_dir: paths[2].as_ptr(),
+                packages: packages.as_ptr(),
+                discs: discs.as_ptr(),
+                package_count: packages.len() as u32,
+                disc_count: discs.len() as u32,
             };
             // SAFETY: both structures and what they point to live until the core returns.
             unsafe { run(&host, &start) }
@@ -537,7 +563,8 @@ mod tests {
         assert_eq!((size_of::<Pad>(), offset_of!(Pad, sticks)), (16, 8));
         assert_eq!((size_of::<Pose>(), offset_of!(Pose, joints)), (336, 16));
         assert_eq!((size_of::<Host>(), offset_of!(Host, user), offset_of!(Host, frame)), (56, 8, 48));
-        assert_eq!((size_of::<Start>(), offset_of!(Start, window), offset_of!(Start, save_dir)), (40, 8, 32));
+        assert_eq!((size_of::<Start>(), offset_of!(Start, window), offset_of!(Start, save_dir)), (64, 8, 32));
+        assert_eq!((offset_of!(Start, packages), offset_of!(Start, disc_count)), (40, 60));
         let header = include_str!("../../../cores/ucl_core.h").replace('\r', "");
         assert!(header.contains(&format!("#define UCL_CORE_ABI {ABI}\n")));
         assert!(header.contains(&format!("#define UCL_CORE_AGAIN {AGAIN}\n")));
