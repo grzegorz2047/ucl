@@ -330,6 +330,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "xbox-formats",
 ]
 
 [[package]]
