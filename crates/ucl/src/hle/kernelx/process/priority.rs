@@ -14,6 +14,9 @@ const HELPER_PRIORITY: i32 = variable_priority(RUNNABLE) + 1;
 const MAX_HELPER_LOGS: u32 = 32;
 const INHERIT_PRIORITY: i32 = 15;
 
+// `active_site` of a thread inside a `NoSuspendGuard`.
+const NO_SUSPEND_SITE: u32 = 20;
+
 static TABLE_BOOSTED_TID: AtomicU32 = AtomicU32::new(0);
 static TABLE_GEN: AtomicU64 = AtomicU64::new(0);
 // Tracks guest/host threads holding a short critical lock outside priority.rs
@@ -133,6 +136,16 @@ unsafe fn lend_table_owner(table: &TableLock, owner: u32) -> bool {
     held
 }
 
+/// Ends a boost of the current thread. An interrupt thread of the same processor can
+/// assign it between the read and the change: then the newer priority must win.
+fn step_down(target: &AtomicI32) {
+    loop {
+        let p = restore_priority(target);
+        unsafe { set_own_native(p) };
+        if restore_priority(target) == p { return; }
+    }
+}
+
 fn restore_priority(target: &AtomicI32) -> i32 {
     let p = target.load(Ordering::SeqCst);
     if p > 0 { variable_priority(p) } else { PARKED }
@@ -183,10 +196,7 @@ impl Drop for Active<'_> {
             self.site.store(0, Ordering::SeqCst);
             if let (Some(flag), Some(target)) = (self.boosted, self.target_native) {
                 if flag.swap(false, Ordering::SeqCst) {
-                    let p = restore_priority(target);
-                    unsafe {
-                        native_set(thr::GetCurrentThread(), ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
-                    }
+                    step_down(target);
                 }
             }
         }
@@ -326,6 +336,39 @@ fn wait_for_unbusy_step(attempt: u32, started: std::time::Instant, budget: Durat
 }
 
 impl GuestPriority {
+    /// Takes the assignment. An interrupt thread first raises the soaker of its
+    /// processor and then assigns the thread for software interrupts. That one can
+    /// own its assignment at that moment, preempted behind the raised soaker. It must
+    /// run now, or both wait until Windows boosts a starved thread after seconds.
+    /// The help is repeated: another assignment can lower the owner again.
+    fn lock_assignment(&self) -> MutexGuard<'_, Assignment> {
+        if let Ok(a) = self.assignment.try_lock() { return a; }
+        let affinity = unsafe { thread_affinity(thr::GetCurrentThread()) };
+        let interrupt = affinity.is_power_of_two()
+            && unsafe { actual_base_priority(thr::GetCurrentThread()) }.is_some_and(|own| own >= variable_priority(RUNNABLE + 2));
+        if !interrupt { return self.assignment.lock().unwrap(); }
+        for attempt in 0u32.. {
+            unsafe {
+                if attempt % 16 == 0 || attempt > 64 {
+                    // A thread that only holds a graphics lock owns no assignment.
+                    let_preempted_peers_finish(affinity, |s| s.active_site.load(Ordering::SeqCst) != NO_SUSPEND_SITE);
+                    // A woken thread takes its mutex again at whatever priority it has.
+                    if self.tid != thr::GetCurrentThreadId() {
+                        lend_preempted(self.tid, self, affinity, |s| s.waiting.load(Ordering::SeqCst));
+                    }
+                }
+                // The owner is raised to our priority at least, so this lets it run.
+                if attempt > 64 { thr::Sleep(1) } else { thr::SwitchToThread(); }
+            }
+            match self.assignment.try_lock() {
+                Ok(a) => return a,
+                Err(std::sync::TryLockError::WouldBlock) => {}
+                Err(std::sync::TryLockError::Poisoned(_)) => break,
+            }
+        }
+        self.assignment.lock().unwrap()
+    }
+
     /// True while the thread may own a lock of this module. A thread that was
     /// woken takes the mutex again before it enters the next guard.
     fn inside(&self) -> bool {
@@ -335,27 +378,29 @@ impl GuestPriority {
     }
 
     fn release_deferred_wakes(&self) {
-        self.release_deferred_wakes_retry_with(|tid| unsafe { resume_thread_by_tid(tid) });
+        self.release_deferred_wakes_retry_with(self, |tid| unsafe { resume_thread_by_tid(tid) });
     }
 
-    fn release_deferred_wakes_retry_with(&self, mut resume_tid: impl FnMut(u32) -> bool) {
+    fn release_deferred_wakes_retry_with(&self, caller: &Self, mut resume_tid: impl FnMut(u32) -> bool) {
         // A transient failure must not strand the sole runnable peer as its
         // holder goes to sleep. Retry once without spinning on a dead handle.
         for _ in 0..2 {
-            self.release_deferred_wakes_with(&mut resume_tid);
+            self.release_deferred_wakes_with(caller, &mut resume_tid);
             if !self.has_deferred.load(Ordering::Acquire) { break; }
         }
     }
 
-    fn release_deferred_wakes_with(&self, mut resume_tid: impl FnMut(u32) -> bool) {
+    /// `caller` is the state of the running thread. It releases the wakes of `self`,
+    /// a thread that it has stopped, or its own.
+    fn release_deferred_wakes_with(&self, caller: &Self, mut resume_tid: impl FnMut(u32) -> bool) {
         if !self.has_deferred.swap(false, Ordering::SeqCst) {
             return;
         }
         let wakes = std::mem::take(&mut *self.deferred_wake.lock().unwrap());
         for target in wakes {
             let (need_resume, skipped_suspended) = {
-                let _active = Active::enter(self, 15);
-                let mut a = target.assignment.lock().unwrap();
+                let _active = Active::enter(caller, 15);
+                let mut a = target.lock_assignment();
                 if !(a.handoff_held && a.handoff_holder == self.tid) {
                     continue;
                 }
@@ -389,8 +434,8 @@ impl GuestPriority {
                 let ok = resume_tid(target.tid);
                 let mut retry = false;
                 {
-                    let _active = Active::enter(self, 16);
-                    let mut a = target.assignment.lock().unwrap();
+                    let _active = Active::enter(caller, 16);
+                    let mut a = target.lock_assignment();
                     trace_event(
                         4,
                         self.tid,
@@ -412,7 +457,7 @@ impl GuestPriority {
                     a.changing = false;
                 }
                 if retry {
-                    let _active = Active::enter(self, 17);
+                    let _active = Active::enter(caller, 17);
                     self.deferred_wake.lock().unwrap().push(Arc::clone(&target));
                     self.has_deferred.store(true, Ordering::Release);
                 }
@@ -472,7 +517,7 @@ impl GuestPriority {
             // new native priority before notifying us.
             loop {
                 let active = Active::enter(self, 1);
-                let mut a = self.assignment.lock().unwrap();
+                let mut a = self.lock_assignment();
                 if a.changing && a.park_requested {
                     // Mark condvar_parked while waiting so an external demotion
                     // cannot suspend self right as Condvar::wait re-acquires `a`.
@@ -558,9 +603,11 @@ impl GuestPriority {
         // syscall exit before the caller can suspend it.
         let (suspend_first_serial, waited_already_stopped) = if external && value <= PARKED {
             let active = Active::enter(caller, 3);
-            let mut a = self.assignment.lock().unwrap();
+            // Declared before `a`: the mark must outlive the mutex.
+            let _woken;
+            let mut a = self.lock_assignment();
             if a.changing && a.park_requested && !a.suspended_by_ucl && !a.condvar_parked {
-                drop(active);
+                active.release_for_wait();
                 a = self
                     .changed
                     .wait_timeout_while(a, Duration::from_millis(50), |a| {
@@ -568,7 +615,7 @@ impl GuestPriority {
                     })
                     .unwrap()
                     .0;
-                let _active = Active::enter(caller, 4);
+                _woken = Active::enter(caller, 4);
                 let startup_exempt = a.startup_park
                     || (a.startup_wait && a.applied == 1 && a.priority.is_some_and(|p| p >= RUNNABLE));
                 if !a.condvar_parked && !startup_exempt && !a.suspended_by_ucl && !a.changing {
@@ -623,7 +670,7 @@ impl GuestPriority {
         } else {
             let serial = {
                 let _active = Active::enter(caller, 5);
-                let mut a = self.assignment.lock().unwrap();
+                let mut a = self.lock_assignment();
                 a.issued += 1;
                 a.issued
             };
@@ -635,20 +682,20 @@ impl GuestPriority {
                 let release_self = (!external && value != RUNNABLE + 1 && value != 31) || value <= PARKED;
                 {
                     let _active = Active::enter(caller, 6);
-                    let mut a = self.assignment.lock().unwrap();
+                    let mut a = self.lock_assignment();
                     if serial > a.applied {
                         a.applied = serial;
                         self.changed.notify_all();
                     }
                 }
                 if release_self && self.has_deferred.load(Ordering::Acquire) {
-                    self.release_deferred_wakes_retry_with(&mut resume_tid);
+                    self.release_deferred_wakes_retry_with(caller, &mut resume_tid);
                 }
                 return status;
             }
             let s = {
                 let active = Active::enter(caller, 7);
-                let mut a = self.assignment.lock().unwrap();
+                let mut a = self.lock_assignment();
                 let prev = a.priority.unwrap_or(-1);
                 if serial <= a.applied {
                     // Re-apply the winning priority outside the mutex and activity
@@ -663,7 +710,7 @@ impl GuestPriority {
                         restore.take().unwrap()(winning);
                     }
                     if release_self && self.has_deferred.load(Ordering::Acquire) {
-                        self.release_deferred_wakes_retry_with(&mut resume_tid);
+                        self.release_deferred_wakes_retry_with(caller, &mut resume_tid);
                     }
                     return status;
                 }
@@ -784,7 +831,7 @@ impl GuestPriority {
                 let mut active = Some(active);
                 if should_release_self_deferred {
                     drop(active.take());
-                    self.release_deferred_wakes_retry_with(&mut resume_tid);
+                    self.release_deferred_wakes_retry_with(caller, &mut resume_tid);
                 }
                 let final_stop = if must_wait_for_stop {
                     // Do not return to an external preemptor (e.g. an interrupt dispatcher)
@@ -793,8 +840,8 @@ impl GuestPriority {
                     // the target (e.g. deferred resume completed), take ownership and stop it.
                     drop(active.take());
                     let guard = Active::enter(caller, 18);
-                    let a = self.assignment.lock().unwrap();
-                    drop(guard);
+                    let a = self.lock_assignment();
+                    guard.release_for_wait();
                     let (mut a, _) = self.changed.wait_timeout_while(a, Duration::from_millis(50), |a| {
                         a.changing && a.park_requested && !a.condvar_parked
                     }).unwrap();
@@ -821,7 +868,7 @@ impl GuestPriority {
         loop {
             let ok = transition(stop);
             let mut active = Some(Active::enter(caller, 8));
-            let mut a = self.assignment.lock().unwrap();
+            let mut a = self.lock_assignment();
             trace_event(4, caller.tid, self.tid, stop as i32, ok as i32, (a.park_requested as u32) | ((a.suspended_by_ucl as u32) << 1));
             if !ok {
                 if stop {
@@ -845,7 +892,7 @@ impl GuestPriority {
                 drop(a);
                 drop(active.take());
                 if release {
-                    self.release_deferred_wakes_retry_with(&mut resume_tid);
+                    self.release_deferred_wakes_retry_with(caller, &mut resume_tid);
                 }
                 crate::xlog_warn!("ERA: priority transition(tid={tid}, stop={stop}) failed");
                 return fnd::STATUS_UNSUCCESSFUL;
@@ -858,7 +905,7 @@ impl GuestPriority {
                         drop(active.take());
                         let st = apply_fn();
                         active = Some(Active::enter(caller, 9));
-                        a = self.assignment.lock().unwrap();
+                        a = self.lock_assignment();
                         if st < 0 {
                             status = st;
                             // Reconcile exactly our suspend count in the loop below.
@@ -878,7 +925,7 @@ impl GuestPriority {
                                     drop(active.take());
                                     r(winning);
                                     active = Some(Active::enter(caller, 10));
-                                    a = self.assignment.lock().unwrap();
+                                    a = self.lock_assignment();
                                 }
                             }
                         }
@@ -899,7 +946,7 @@ impl GuestPriority {
                 drop(a);
                 drop(active.take());
                 if release {
-                    self.release_deferred_wakes_retry_with(&mut resume_tid);
+                    self.release_deferred_wakes_retry_with(caller, &mut resume_tid);
                 }
                 return status;
             }
@@ -1066,7 +1113,7 @@ impl GuestPriority {
 
     fn begin_startup_wait(&self, event: impl FnOnce() -> bool) -> bool {
         let _active = Active::enter(self, 11);
-        let mut a = self.assignment.lock().unwrap();
+        let mut a = self.lock_assignment();
         let initial = a.applied == 1 && a.priority.is_some_and(|p| p >= RUNNABLE);
         let already_parked = a.applied <= 2 && !a.suspended_by_ucl && a.priority.is_some_and(|p| p <= PARKED);
         if (initial || already_parked) && event() {
@@ -1084,7 +1131,7 @@ impl GuestPriority {
 
     fn finish_startup_wait(&self, signaled: bool) {
         let active = Active::enter(self, 12);
-        let mut a = self.assignment.lock().unwrap();
+        let mut a = self.lock_assignment();
         a.startup_wait = false;
         if !signaled {
             a.startup_park = false;
@@ -1102,7 +1149,7 @@ impl GuestPriority {
 
     fn query_from(&self, caller: &Self, park: bool, limit: Option<Duration>) -> Option<i32> {
         let active = Active::enter(caller, 13);
-        let a = self.assignment.lock().unwrap();
+        let a = self.lock_assignment();
         if !park || !a.priority.is_some_and(|p| p < RUNNABLE) || (a.changing && a.park_requested) {
             return a.priority;
         }
@@ -1121,7 +1168,7 @@ impl GuestPriority {
             self.release_deferred_wakes();
             // Its guards ended the marking set by `release_for_wait`.
             self.waiting.store(true, Ordering::SeqCst);
-            a = self.assignment.lock().unwrap();
+            a = self.lock_assignment();
             if !a.handoff_held && a.priority.is_some_and(|p| p >= RUNNABLE) {
                 let _active = Active::enter(self, 14);
                 a.condvar_parked = false;
@@ -1240,28 +1287,43 @@ fn soaker_priority(value: i32) -> i32 {
 // A guest thread preempted inside this module can own a lock that the interrupt
 // thread needs next, and behind a raised soaker it could never release it. Let
 // such threads finish first. Each one steps down again when it leaves the module.
-unsafe fn let_preempted_peers_finish(affinity: usize) {
+unsafe fn let_preempted_peers_finish(affinity: usize, owns: impl Fn(&GuestPriority) -> bool) {
     let me = thr::GetCurrentThreadId();
-    let mut inside: [Option<(u32, Arc<GuestPriority>)>; 4] = [const { None }; 4];
-    {
+    // Threads of all processors count here, so leave room for more than ours.
+    let mut inside: [Option<(u32, Arc<GuestPriority>)>; 16] = [const { None }; 16];
+    let restore = {
         let mut table = TABLE.lock(me);
-        let peers = table.get_or_init().0.iter().filter(|(tid, (_, s))| **tid != me
-            && s.inside());
+        let table = table.get_or_init();
+        let peers = table.0.iter().filter(|(tid, (_, s))| **tid != me
+            && s.inside() && owns(s));
         let mut free = inside.iter_mut();
         for (tid, (_, state)) in peers {
             let Some(slot) = free.next() else { break };
             *slot = Some((*tid, Arc::clone(state)));
         }
+        table.0.get(&me).map(|(_, s)| Arc::clone(s))
+    };
+    // An interrupt thread can have lent us its priority for the table. With a boost
+    // for our own section we keep it: the end of that section takes it back.
+    if let Some(own) = restore.filter(|s| !s.boosted_for_park.load(Ordering::SeqCst)) {
+        if clear_table_boost_priority(&TABLE_BOOSTED_TID, me, Some(0)).is_some() { step_down(&own.target_native); }
     }
     for (tid, state) in inside.iter().flatten() {
-        let Some(thread) = open_same_processor(*tid, affinity) else { continue };
-        if state.inside() {
-            state.boosted_for_park.store(true, Ordering::SeqCst);
-            let p = INHERIT_PRIORITY;
-            native_set(thread, ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
-        }
-        fnd::CloseHandle(thread);
+        lend_preempted(*tid, state, affinity, GuestPriority::inside);
     }
+}
+
+/// Raises a preempted thread of our own processor until it leaves the module. One
+/// that has the priority already, or that we could not put back to its own, is left alone.
+unsafe fn lend_preempted(tid: u32, state: &GuestPriority, affinity: usize, still: impl Fn(&GuestPriority) -> bool) {
+    let Some(thread) = open_same_processor(tid, affinity) else { return };
+    let below = actual_base_priority(thread).is_some_and(|p| p < INHERIT_PRIORITY);
+    if below && state.target_native.load(Ordering::SeqCst) != 0 && still(state) {
+        state.boosted_for_park.store(true, Ordering::SeqCst);
+        let p = INHERIT_PRIORITY;
+        native_set(thread, ACTUAL_BASE_PRIORITY, (&p as *const i32).cast(), 4);
+    }
+    fnd::CloseHandle(thread);
 }
 
 fn soaker_gate_enabled() -> bool {
@@ -1277,13 +1339,13 @@ unsafe fn set_remote_priority(thread: HANDLE, value: i32) -> i32 {
     let native = if soaker_gate_enabled() { soaker_priority(value) } else { 1 };
     if native > 1 {
         let affinity = thread_affinity(thread);
-        // A hardware interrupt thread (30) takes none of these locks and is done
-        // in microseconds. It must not wait here, see REMOTE_PRIORITIES.
+        // A hardware interrupt thread (30) must not wait here, see REMOTE_PRIORITIES.
+        // If it needs a lock after this, it helps the owner then, see `lock_assignment`.
         let mut own = 0i32;
         let known = native_query(thr::GetCurrentThread(), ACTUAL_BASE_PRIORITY, (&mut own as *mut i32).cast(), 4, std::ptr::null_mut()) >= 0;
         if known && own < INHERIT_PRIORITY && affinity.is_power_of_two()
             && affinity == thread_affinity(thr::GetCurrentThread()) {
-            let_preempted_peers_finish(affinity);
+            let_preempted_peers_finish(affinity, |_| true);
         }
     }
     let status = native_set(thread, ACTUAL_BASE_PRIORITY, (&native as *const i32).cast(), 4);
@@ -1379,7 +1441,7 @@ impl NoSuspendGuard {
     }
 
     fn from_state(state: Arc<GuestPriority>, seen_gen: u64) -> Self {
-        state.active_site.store(20, Ordering::SeqCst);
+        state.active_site.store(NO_SUSPEND_SITE, Ordering::SeqCst);
         state.in_priority_rs.fetch_add(1, Ordering::SeqCst);
         state.waiting.store(false, Ordering::SeqCst);
         Self { state: Some(state), untracked_slot: None, seen_gen }
@@ -1392,15 +1454,7 @@ impl Drop for NoSuspendGuard {
             if state.in_priority_rs.fetch_sub(1, Ordering::SeqCst) == 1 {
                 state.active_site.store(0, Ordering::SeqCst);
                 if state.boosted_for_park.swap(false, Ordering::SeqCst) {
-                    let p = restore_priority(&state.target_native);
-                    unsafe {
-                        native_set(
-                            thr::GetCurrentThread(),
-                            ACTUAL_BASE_PRIORITY,
-                            (&p as *const i32).cast(),
-                            4,
-                        );
-                    }
+                    step_down(&state.target_native);
                 }
             }
         } else if let Some(slot) = self.untracked_slot.take() {
@@ -1408,15 +1462,7 @@ impl Drop for NoSuspendGuard {
             if TABLE_GEN.load(Ordering::Acquire) != self.seen_gen {
                 if let Some((_, state)) = unsafe { lookup_self(false) } {
                     if state.boosted_for_park.swap(false, Ordering::SeqCst) {
-                        let p = restore_priority(&state.target_native);
-                        unsafe {
-                            native_set(
-                                thr::GetCurrentThread(),
-                                ACTUAL_BASE_PRIORITY,
-                                (&p as *const i32).cast(),
-                                4,
-                            );
-                        }
+                        step_down(&state.target_native);
                     }
                 }
             }
@@ -2573,7 +2619,7 @@ mod tests {
 
         // Releasing deferred wakes (as park_self does) resumes the peer exactly once.
         let mut resumed = Vec::new();
-        old.release_deferred_wakes_with(|tid| { resumed.push(tid); true });
+        old.release_deferred_wakes_with(&old, |tid| { resumed.push(tid); true });
         assert_eq!(resumed, [60]);
         {
             let a = new.assignment.lock().unwrap();
@@ -2750,60 +2796,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_interrupt_thread_gets_the_table_from_an_owner_behind_a_raised_soaker() {
-        // The owner is preempted on the waiter's own processor and the raised
-        // soaker outranks it. Without help it would wait for seconds.
-        static STOP: AtomicBool = AtomicBool::new(false);
-        static HELD: AtomicBool = AtomicBool::new(false);
-        static WAITED_US: AtomicU64 = AtomicU64::new(0);
-        unsafe extern "system" fn spin(_: *mut c_void) -> u32 {
-            while !STOP.load(Ordering::Relaxed) { std::hint::spin_loop(); }
+    /// Waits of a thread for a lock whose owner is preempted on the waiter's own
+    /// processor, where the raised soaker outranks it. `own` runs its argument while
+    /// it owns the lock. The priorities are those of the soaker, the owner and the waiter.
+    fn waits_for_an_owner_behind_a_raised_soaker(own: fn(&dyn Fn()), take: fn(), [soaker, owner, waiter]: [i32; 3]) -> Vec<u64> {
+        struct Shared { own: fn(&dyn Fn()), take: fn(), stop: AtomicBool, held: AtomicBool, waiting: AtomicBool, waited_us: AtomicU64 }
+        unsafe extern "system" fn spin(s: *mut c_void) -> u32 {
+            let s = &*s.cast::<Shared>();
+            while !s.stop.load(Ordering::Relaxed) { std::hint::spin_loop(); }
             0
         }
-        unsafe extern "system" fn own(_: *mut c_void) -> u32 {
-            let guard = TABLE.lock(thr::GetCurrentThreadId());
-            HELD.store(true, Ordering::SeqCst);
+        unsafe extern "system" fn hold(s: *mut c_void) -> u32 {
+            let s = &*s.cast::<Shared>();
+            (s.own)(&|| {
+                s.held.store(true, Ordering::SeqCst);
+                // From here on the waiter has to help: the soaker already runs.
+                while !s.waiting.load(Ordering::SeqCst) { std::hint::spin_loop(); }
+                let started = std::time::Instant::now();
+                while started.elapsed() < Duration::from_millis(3) { std::hint::spin_loop(); }
+            });
+            0
+        }
+        unsafe extern "system" fn wait(s: *mut c_void) -> u32 {
+            let s = &*s.cast::<Shared>();
             let started = std::time::Instant::now();
-            while started.elapsed() < Duration::from_millis(3) { std::hint::spin_loop(); }
-            drop(guard);
-            clear_table_boost_priority(&TABLE_BOOSTED_TID, thr::GetCurrentThreadId(), None);
+            s.waiting.store(true, Ordering::SeqCst);
+            (s.take)();
+            s.waited_us.store(started.elapsed().as_micros() as u64 + 1, Ordering::SeqCst);
             0
         }
-        unsafe extern "system" fn wait(_: *mut c_void) -> u32 {
-            let started = std::time::Instant::now();
-            drop(TABLE.lock(thr::GetCurrentThreadId()));
-            WAITED_US.store(started.elapsed().as_micros() as u64 + 1, Ordering::SeqCst);
-            0
-        }
+        // The attempts of two tests would hold up each other on the one processor.
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
         let attempt = || unsafe {
-            STOP.store(false, Ordering::Relaxed);
-            HELD.store(false, Ordering::SeqCst);
-            WAITED_US.store(0, Ordering::SeqCst);
+            let shared = Shared { own, take, stop: AtomicBool::new(false), held: AtomicBool::new(false), waiting: AtomicBool::new(false), waited_us: AtomicU64::new(0) };
             let (mut process, mut system) = (0usize, 0usize);
             thr::GetProcessAffinityMask(thr::GetCurrentProcess(), &mut process, &mut system);
             let core = 1usize << (usize::BITS - 1 - process.leading_zeros());
             let start = |f, native: i32| {
-                let h = thr::CreateThread(std::ptr::null(), 0, Some(f), std::ptr::null(), thr::CREATE_SUSPENDED, std::ptr::null_mut());
+                let h = thr::CreateThread(std::ptr::null(), 0, Some(f), (&shared as *const Shared).cast(), thr::CREATE_SUSPENDED, std::ptr::null_mut());
                 assert_ne!(thr::SetThreadAffinityMask(h, core), 0);
                 thr::SetThreadPriorityBoost(h, 1);
                 assert_eq!(native_set(h, ACTUAL_BASE_PRIORITY, (&native as *const i32).cast(), 4), 0);
                 h
             };
-            let owner = start(own, variable_priority(RUNNABLE));
-            let soaker = start(spin, soaker_priority(7));
-            let waiter = start(wait, variable_priority(8));
+            let owner = start(hold, owner);
+            let soaker = start(spin, soaker);
+            let waiter = start(wait, waiter);
             thr::ResumeThread(owner);
-            while !HELD.load(Ordering::SeqCst) { std::hint::spin_loop(); }
+            while !shared.held.load(Ordering::SeqCst) { std::hint::spin_loop(); }
             thr::ResumeThread(soaker);
             thr::ResumeThread(waiter);
             thr::WaitForSingleObject(waiter, 1_000);
-            STOP.store(true, Ordering::Relaxed);
+            shared.stop.store(true, Ordering::Relaxed);
             for h in [soaker, owner, waiter] {
-                thr::WaitForSingleObject(h, 5_000);
+                // They use `shared`.
+                thr::WaitForSingleObject(h, thr::INFINITE);
                 fnd::CloseHandle(h);
             }
-            WAITED_US.load(Ordering::SeqCst)
+            shared.waited_us.load(Ordering::SeqCst)
         };
         // About 3 ms with the help, more than 100 ms without it. A busy machine can
         // delay a single attempt as long as that, so one quick attempt is enough.
@@ -2811,6 +2862,42 @@ mod tests {
         while waits.len() < 5 && !waits.iter().any(|w| (1..50_000).contains(w)) {
             waits.push(attempt());
         }
+        waits
+    }
+
+    #[test]
+    fn an_interrupt_thread_gets_the_table_from_an_owner_behind_a_raised_soaker() {
+        let waits = waits_for_an_owner_behind_a_raised_soaker(
+            |hold| unsafe {
+                let guard = TABLE.lock(thr::GetCurrentThreadId());
+                hold();
+                drop(guard);
+                clear_table_boost_priority(&TABLE_BOOSTED_TID, thr::GetCurrentThreadId(), None);
+            },
+            || unsafe { drop(TABLE.lock(thr::GetCurrentThreadId())) },
+            [soaker_priority(7), variable_priority(RUNNABLE), variable_priority(8)],
+        );
+        assert!(waits.iter().any(|w| (1..50_000).contains(w)), "waited {waits:?} us");
+    }
+
+    #[test]
+    fn a_hardware_interrupt_thread_gets_an_assignment_from_an_owner_behind_a_raised_soaker() {
+        static OWNER: Mutex<Option<Arc<GuestPriority>>> = Mutex::new(None);
+        let waits = waits_for_an_owner_behind_a_raised_soaker(
+            |hold| {
+                let (_, me) = unsafe { lookup_self(true) }.unwrap();
+                me.target_native.store(8, Ordering::SeqCst);
+                *OWNER.lock().unwrap() = Some(Arc::clone(&me));
+                let _active = Active::enter(&me, 7);
+                let _assignment = me.lock_assignment();
+                hold();
+            },
+            || {
+                let owner = OWNER.lock().unwrap().clone().unwrap();
+                drop(owner.lock_assignment());
+            },
+            [soaker_priority(29), variable_priority(8), variable_priority(30)],
+        );
         assert!(waits.iter().any(|w| (1..50_000).contains(w)), "waited {waits:?} us");
     }
 
@@ -3212,7 +3299,7 @@ mod deferred_review {
         let (in_tx, in_rx) = std::sync::mpsc::channel();
         let (go_tx, go_rx) = std::sync::mpsc::channel();
         let first = std::thread::spawn(move || {
-            old.release_deferred_wakes_with(|_| {
+            old.release_deferred_wakes_with(&old, |_| {
                 in_tx.send(()).unwrap();
                 go_rx.recv_timeout(Duration::from_secs(2)).unwrap();
                 true
@@ -3242,11 +3329,31 @@ mod deferred_review {
     }
 
     #[test]
+    fn releasing_the_wakes_of_a_stopped_thread_marks_the_running_one() {
+        // The mark decides who is raised and who steps down again. On the stopped
+        // thread it would lower the running one to the priority of the stopped one.
+        let (old, new) = pending();
+        let caller = Arc::new(GuestPriority { tid: 7_001, ..GuestPriority::default() });
+        let owned = new.assignment.lock().unwrap();
+        let running = {
+            let (old, caller) = (Arc::clone(&old), Arc::clone(&caller));
+            std::thread::spawn(move || old.release_deferred_wakes_with(&caller, |_| true))
+        };
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !caller.inside() && !old.inside() && std::time::Instant::now() < end { std::thread::yield_now(); }
+        let marked = (caller.inside(), old.inside());
+        drop(owned);
+        running.join().unwrap();
+        assert_eq!(marked, (true, false));
+        assert!(!caller.inside());
+    }
+
+    #[test]
     fn failed_resume_must_not_lose_the_only_retry() {
         let (old, new) = pending();
-        old.release_deferred_wakes_with(|_| false);
+        old.release_deferred_wakes_with(&old, |_| false);
         let mut retries = 0;
-        old.release_deferred_wakes_with(|_| { retries += 1; true });
+        old.release_deferred_wakes_with(&old, |_| { retries += 1; true });
         let a = new.assignment.lock().unwrap();
         assert_eq!((retries, a.priority, a.suspended_by_ucl, a.handoff_held, a.deferred_resume),
             (1, Some(RUNNABLE), false, false, false));
@@ -3259,7 +3366,7 @@ mod deferred_review {
         new.assign_with_handoff(&old, RUNNABLE, true, true, true, Some(&new),
             || 0, |_| {}, |_| { early += 1; true });
         let mut deferred = 0;
-        old.release_deferred_wakes_with(|_| { deferred += 1; true });
+        old.release_deferred_wakes_with(&old, |_| { deferred += 1; true });
         assert_eq!((early, deferred), (0, 1));
     }
 }
@@ -3332,7 +3439,7 @@ mod audit_edges {
         let st = target.assign_with_handoff(&holder, RUNNABLE, true, true, true, Some(&target), || 0, |_| {}, |_| true);
         assert_eq!(st, 0);
         let mut early = 0;
-        holder.release_deferred_wakes_with(|_| { early += 1; true });
+        holder.release_deferred_wakes_with(&holder, |_| { early += 1; true });
         assert_eq!(early, 0);
         go.send(()).unwrap();
         let (status, resumed) = join.join().unwrap();
@@ -3706,7 +3813,7 @@ mod abort_review {
             // Give the worker a chance to re-enter wait_parked with handoff_held=true
             // (on the old code, it overwrites priority with PARKED and blocks forever).
             std::thread::sleep(Duration::from_millis(15));
-            holder.release_deferred_wakes_with(|_| true);
+            holder.release_deferred_wakes_with(&holder, |_| true);
 
             let res = done_rx.recv_timeout(Duration::from_secs(2));
             if res.is_err() {
@@ -3811,7 +3918,7 @@ mod abort_review {
         }
         assert!(!transition_called.load(Ordering::SeqCst), "condvar-parked target must not trigger suspend transition");
 
-        holder.release_deferred_wakes_with(|_| true);
+        holder.release_deferred_wakes_with(&holder, |_| true);
         assert!(
             done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
             "externally demoted worker must remain parked after handoff release"
