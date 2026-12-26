@@ -33,7 +33,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: head, ref: '' }
+          - { name: proof, kind: proof }
+          - { name: full 1, kind: full }
+          - { name: full 2, kind: full }
+          - { name: full 3, kind: full }
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -41,9 +44,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Old commit
-        if: matrix.ref != ''
-        run: git checkout ${{ matrix.ref }}
       - name: Rust (stable, MSVC)
         run: |
           rustup toolchain install stable --profile minimal
@@ -57,14 +57,15 @@ jobs:
             target
           key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: cargo-${{ runner.os }}-
-      - name: Probe
+      - name: Proof
+        if: matrix.kind == 'proof'
         shell: pwsh
         run: |
-          curl.exe -LsSf https://get.nexte.st/latest/windows -o nextest.zip
-          Expand-Archive nextest.zip -DestinationPath nextest-bin -Force
-          $env:PATH = "$PWD\nextest-bin;$env:PATH"
-          New-Item -ItemType Directory -Force .config | Out-Null
-          Set-Content .config/nextest.toml "[profile.default]`nslow-timeout = { period = '60s', terminate-after = 4 }`nfail-fast = false`n"
-          function T($what, $e) { Write-Host "##### $what"; cargo nextest run -p ucl --lib --no-fail-fast -j 1 --success-output immediate --failure-output immediate -E $e; $global:LASTEXITCODE = 0 }
-          foreach ($i in 1..5) { T "the title, run $i" 'test(a_small_title_in_two)' }
+          cargo test -p ucl --lib -- --nocapture --test-threads=1 zz_proof
+          foreach ($i in 1..5) { cargo test -p ucl --lib -- --nocapture --test-threads=1 upload_pins::tests::case_ }
+          cargo test -p ucl --lib -- --nocapture --test-threads=1 vram::tests::
           exit 0
+      - name: Full
+        if: matrix.kind == 'full'
+        shell: pwsh
+        run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched --skip test_title_runs_in_the_launchers_process --skip zz_proof

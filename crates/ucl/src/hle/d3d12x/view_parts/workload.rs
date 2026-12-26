@@ -195,23 +195,7 @@ unsafe fn show_another(tile: usize, fill: u64) -> usize {
     home
 }
 
-unsafe extern "system" fn zz_handler(p: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) -> i32 {
-    use windows_sys::Win32::System::LibraryLoader::*;
-    static N: AtomicU64 = AtomicU64::new(0);
-    let r = &*(*p).ExceptionRecord;
-    if r.ExceptionCode as u32 == 0xC0000005 && N.fetch_add(1, Ordering::Relaxed) < 6 {
-        let mut m = std::ptr::null_mut();
-        GetModuleHandleExW(4 | 2, r.ExceptionAddress as *const u16, &mut m);
-        let mut name = [0u16; 260];
-        let n = GetModuleFileNameW(m, name.as_mut_ptr(), 260) as usize;
-        eprintln!("ZZ AV at {:?} = {}+{:#x}, access {} of {:#x}\n{}", r.ExceptionAddress, String::from_utf16_lossy(&name[..n]), r.ExceptionAddress as usize - m as usize,
-            r.ExceptionInformation[0], r.ExceptionInformation[1], std::backtrace::Backtrace::force_capture());
-    }
-    0
-}
-
 unsafe fn title(mode: &str) {
-    windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(1, Some(zz_handler));
     let u = crate::gpu::uma::get().expect("unified memory");
     let mut dev = std::ptr::null_mut();
     let hr = crate::hle::d3d12x::D3D12XboxCreateDevice(std::ptr::null_mut(), std::ptr::null(), &ID3D12Device::IID as *const _ as *const c_void, &mut dev);
@@ -547,7 +531,7 @@ fn a_small_title_in_two_windows() {
     let say = |o: &std::process::Output| {
         let tail = |b: &[u8]| {
             let s = String::from_utf8_lossy(b).into_owned();
-            s.lines().rev().take(400).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
+            s.lines().rev().take(30).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
         };
         format!("{:?}\n{}\n{}", o.status, tail(&o.stdout), tail(&o.stderr))
     };

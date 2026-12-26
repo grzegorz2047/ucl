@@ -451,6 +451,32 @@ mod tests {
         Some((dev, tex.unwrap()))
     }
 
+    /// A texture whose one tile can be unmapped: `UpdateTileMappings` takes reserved resources only,
+    /// a committed one loses the device (which every test of the process shares).
+    fn one_tile_tex() -> Option<(ID3D12Device, ID3D12Resource)> {
+        let (dev, tex) = test_tex()?;
+        let desc = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..unsafe { tex.GetDesc() } };
+        let mut reserved: Option<ID3D12Resource> = None;
+        unsafe { dev.CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, None, &mut reserved) }.ok()?;
+        let reserved = reserved.unwrap();
+        let mut tiles = 0;
+        unsafe { dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut()) };
+        assert_eq!(tiles, 1);
+        Some((dev, reserved))
+    }
+
+    #[test]
+    fn zz_proof_unmap_of_committed_and_reserved() {
+        for (what, tex) in [("reserved", one_tile_tex()), ("committed", test_tex())] {
+            let (dev, tex) = tex.unwrap();
+            let mut pages = unsafe { Pages::new(&dev) }.expect("pages");
+            let before = unsafe { dev.GetDeviceRemovedReason() };
+            let signaled = unsafe { pages.unmap(&tex, 1) };
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            println!("PROOF {what}: before {before:?}, signaled {signaled}, after {:?}", unsafe { dev.GetDeviceRemovedReason() });
+        }
+    }
+
     #[test]
     fn case_a_planned_upload_pin_blocks_until_dropped() {
         let table: Mutex<Option<HashMap<usize, PinEntry>>> = Mutex::new(None);
@@ -541,8 +567,8 @@ mod tests {
 
     #[test]
     fn case_a_b_held_unmap_stays_held_in_pages_until_pin_and_fence_clear() {
-        let Some((dev, tex)) = test_tex() else {
-            crate::gpu::recomp::runner::skip_test("no GPU for held_unmap integration test");
+        let Some((dev, tex)) = one_tile_tex() else {
+            crate::gpu::recomp::runner::skip_test("no GPU with reserved textures for held_unmap integration test");
             return;
         };
         let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -589,6 +615,9 @@ mod tests {
         let done = unsafe { pages.release_held_unmaps(Instant::now(), |_| 1) };
         assert_eq!(done.len(), 1);
         assert!(pages.held_unmaps.is_empty());
+        // The queue took the unmap: its fence gets there and the device is still there.
+        unsafe { pages.fence.SetEventOnCompletion(pages.value, windows::Win32::Foundation::HANDLE::default()) }.unwrap();
+        unsafe { dev.GetDeviceRemovedReason() }.expect("the unmap must not lose the device");
         forget_resource(key);
     }
 
