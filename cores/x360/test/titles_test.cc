@@ -9,6 +9,7 @@
 #include "titles/avatar_assets.h"
 #include "titles/exception_loop.h"
 #include "titles/fitness.h"
+#include "titles/image_headers.h"
 #include "titles/settings.h"
 
 using namespace ucl::titles;
@@ -176,12 +177,36 @@ void Settings() {
   }
 }
 
+void ImageHeaders() {
+  // Headers of 0x800 bytes at `address` with their security info at `offset`: the field afterwards.
+  const auto field = [](uint32_t address, uint32_t offset, uint64_t bytes,
+                        bool relocated) {
+    std::vector<uint8_t> headers(0x800, 0xCC);
+    for (int i = 0; i < 4; ++i) {
+      headers[0x10 + i] = uint8_t(offset >> (24 - 8 * i));
+    }
+    CHECK(RelocateSecurityInfo(headers.data(), address, bytes) == relocated);
+    CHECK(headers[0xF] == 0xCC && headers[0x14] == 0xCC);
+    return GuestCode{headers.data(), headers.size(), 0}.Word(0x10);
+  };
+  CHECK(field(0x40001000, 0xA0, 0x800, true) == 0x400010A0);
+  CHECK(field(0x40001000, 0x6B0, 0x800, true) == 0x400016B0);
+  CHECK(field(0x40001000, 0x18, 0x168, true) == 0x40001018);
+  CHECK(field(0x40001000, 0x18, 0x167, false) == 0x18);  // cut short
+  CHECK(field(0x40001000, 0x6B1, 0x800, false) == 0x6B1);
+  CHECK(field(0x40001000, 0x17, 0x800, false) == 0x17);  // in the fixed part
+  CHECK(field(0x40001000, 0xFFFFFFFF, 0x800, false) == 0xFFFFFFFF);
+  CHECK(field(0xFFFFF000, 0xF00, 0x2000, false) == 0xF00);  // past 4 GiB
+  CHECK(field(0x40001000, 0xA0, 0x17, false) == 0xA0);
+}
+
 }  // namespace
 
 int main() {
   Avatars();
   Fitness();
   ExceptionLoops();
+  ImageHeaders();
   Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;

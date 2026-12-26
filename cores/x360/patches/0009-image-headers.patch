@@ -1,0 +1,39 @@
+Kernel: XexLoadImageHeaders gives the address of the security info
+
+Titles that mount their cache drive read the media ID through the security_offset of the headers this
+call copies into their buffer. The field held the offset in the file, and the title read from there.
+The call now logs what it answered (src/titles/image_headers.h).
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its patch 230
+(BSD-3-Clause).
+
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+index 84993fd..de8842f 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_modules.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_modules.h"
++#include "titles/image_headers.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/memory.h"
+ #include "xenia/kernel/kernel_state.h"
+@@ -350,6 +351,17 @@ dword_result_t XexLoadImageHeaders_entry(pointer_t<X_ANSI_STRING> path,
+     result_status = X_STATUS_BUFFER_TOO_SMALL;
+   }
+ 
++  // UCL: titles read the security info through this field.
++  if (result_status == X_STATUS_SUCCESS) {
++    const uint64_t bytes = header_size > 0x800 ? 0x800 + bytes_read : bytes_read;
++    const bool relocated = ucl::titles::RelocateSecurityInfo(
++        reinterpret_cast<uint8_t*>(header.host_address()),
++        header.guest_address(), bytes);
++    XELOGI("XexLoadImageHeaders({}): {:X} bytes, security info at {:08X}{}",
++           target_path, bytes, uint32_t(header->security_offset),
++           relocated ? "" : " (left as in the file)");
++  }
++
+   vfs_file->Destroy();
+   return result_status;
+ }
