@@ -13,6 +13,7 @@ on:
       - 'crates/ucl/tests/cores_e2e.rs'
       - 'tests/testcore/**'
       - 'cores/ucl_core.h'
+      - 'cores/xbox/**'
       - '.github/workflows/core-tests.yml'
   pull_request:
     paths:
@@ -22,6 +23,7 @@ on:
       - 'crates/ucl/tests/cores_e2e.rs'
       - 'tests/testcore/**'
       - 'cores/ucl_core.h'
+      - 'cores/xbox/**'
       - '.github/workflows/core-tests.yml'
 
 permissions:
@@ -53,3 +55,10 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test -p ucl --test cores_e2e
         shell: pwsh
+      - name: Memory of the first Xbox
+        if: runner.os == 'Windows' && !cancelled()
+        working-directory: cores/xbox
+        run: |
+          gcc -O1 -Wall -Wextra -Werror -Iwin/include test/mman_test.c win/mman.c -o "$RUNNER_TEMP/mman_test.exe"
+          "$RUNNER_TEMP/mman_test.exe"
+        shell: bash
