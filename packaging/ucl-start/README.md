@@ -4,7 +4,7 @@ Wypakuj **cały ZIP** do nowego folderu. Zostaw podfolder **runtime** obok skryp
 
 Przygotuj własny, rozpakowany tytuł Xbox Series X|S w formacie GDK (Scarlett). Wskaż katalog z plikiem `MicrosoftGame.config` i plikami gry albo jego katalog nadrzędny, jeśli gra leży w podfolderze `Content`. Gdy brakuje konfiguracji, skrypt akceptuje także folder z jednym EXE na najwyższym poziomie. Uruchamiaj wyłącznie zaufane pliki. UCL wykonuje kod gry na komputerze.
 
-Pakiet nie zawiera gier. UCL ma ograniczoną zgodność z tytułami. Obrazy płyt, archiwa i zaszyfrowane pakiety nie są obsługiwane przez ten skrypt. UCL nie jest emulatorem Xbox 360 ani pierwszego Xbox.
+Pakiet nie zawiera gier. UCL ma ograniczoną zgodność z tytułami. Obrazy płyt, archiwa i zaszyfrowane pakiety nie są obsługiwane przez ten skrypt. Tytułów z Xbox 360 i pierwszego Xbox ten pakiet nie uruchomi: potrzebują osobnych rdzeni, których w nim nie ma. [Opis w README projektu](https://github.com/grzegorz2047/ucl#xbox-360-and-the-original-xbox).
 
 ## Windows 10/11 x64
 

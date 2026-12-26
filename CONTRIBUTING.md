@@ -163,6 +163,9 @@ UCL is **GPL-3.0-or-later**.
   source URL and licence).
 - WinDurango (LGPL-3.0) is a reference only: no code is ported from it.
 - Nothing from the console SDK: no headers, no binaries, no copied documentation.
+- The emulator cores in `cores/` stay out of the repository: `pins.env` names the revision, `build.py`
+  fetches it and applies `patches/`. A patch or file ported from another project names it, its URL and
+  its licence in its first lines. No console key goes into this repository, not in a patch either.
 - Generated files (`*_spec.rs`, tables) come with the script in `scripts/` that generates them, and
   the PR says how they were generated. Do not edit them by hand.
 - Nothing for decrypting or getting around DRM.

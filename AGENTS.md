@@ -9,9 +9,16 @@ start. This file is the short version, plus what an agent needs to know about ru
 UCL runs Xbox Series X|S (GDK) game files on Windows (and Wine / vkd3d-proton, including PS5 via
 TrinityXSX) without CPU emulation: the game's x64 code runs natively, UCL stands in for the console
 libraries (`kernelx`, XGameRuntime, D3D12.X, DirectStorage, …), and the console's RDNA2 GPU code is
-recompiled to Direct DXIL or HLSL → DXIL. Rust workspace:
+recompiled to Direct DXIL or HLSL → DXIL. Titles of the Xbox 360 and the original Xbox are the
+exception: an emulator core, a DLL in `cores\` next to `ucl.exe`, runs them in a child process. Rust
+workspace:
 - `crates/ucl` — runtime, `ucl` CLI (including `--in-process` and `library` modes), and `ucl-bench-compare`
 - `library/` — bundled TrinityXSX library UI (compiled into `ucl` via `#[path = "../../../library/..."]`)
+- `crates/xbox-formats` — recognises the older consoles' titles (disc images, packages, executables)
+- `crates/x86-jit` — the original Xbox's processor for `cores/xbox`: 32-bit x86 to x64
+- `cores/` — the interface of a core (`ucl_core.h`) and the two cores: `x360` (Xenia Canary) and `xbox`
+  (hakuX). Their sources are fetched at a pinned revision and patched by `build.py`, never committed
+- `tests/testcore` — a core for the tests of `crates/ucl/src/cores.rs`
 - `tests/testtitle` + `tests/testgamedll` — console test title for end-to-end tests
 
 Key repository docs:
@@ -32,7 +39,9 @@ cargo test -p ucl --lib <filter>                           # one area while iter
 
 - GPU tests print `SKIPPED <test>: <reason>` when the adapter cannot run them and still pass. Report
   skips; do not count them as coverage.
-- On macOS / Linux the crate does not build or run. Do not claim it does: say "not built / not tested"
+- `crates/xbox-formats`, `crates/x86-jit` and most of `cores/` also build and are tested on Linux:
+  `cargo test -p xbox-formats -p x86-jit`, and the READMEs in `cores/`. `cargo build` never builds a core.
+- On macOS / Linux the crate `ucl` does not build or run. Do not claim it does: say "not built / not tested"
   in the PR.
 - Editing files through PowerShell `Get-Content` / `Set-Content` corrupts UTF-8: use your file tools.
 - Some steps (DXC compiles of many shaders, whole-pack runs) take many minutes: run them on small
