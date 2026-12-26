@@ -50,7 +50,9 @@ const OP_UMUL: u32 = 0x51;
 const OP_DCL_RESOURCE: u32 = 0x58;
 const OP_DCL_TEMPS: u32 = 0x68;
 const OP_BFI: u32 = 0x8C;
+const OP_DCL_UAV_TYPED: u32 = 0x9C;
 const OP_DCL_RESOURCE_STRUCTURED: u32 = 0xA2;
+const OP_STORE_UAV_TYPED: u32 = 0xA4;
 const OP_F32TOF16: u32 = 0x82;
 
 // Xbox One extended SM5.0 opcodes (>= 0xF0)
@@ -729,6 +731,55 @@ fn rewrite_table_shex(pay: &[u8]) -> Option<Vec<u8>> {
 /// Variant of a converted shader that reads the constant ring's table at t64 from a typed
 /// buffer and not from a 1D texture. `None` if there is no such table or it can't change.
 pub(super) fn rewrite_table_to_buffer(blob: &[u8]) -> Option<Vec<u8>> {
+    rewrite_code(blob, rewrite_table_shex)
+}
+
+/// Declares the typed 3D views (u#) of a shader as 2D textures. Returns the code and the views as
+/// tokens with a bit for each. `None` if there are none, or if one is used for more than writes.
+fn rewrite_volume_shex(pay: &[u8]) -> Option<(Vec<u8>, u8)> {
+    const DIM_TEXTURE2D: u32 = 3;
+    const DIM_TEXTURE3D: u32 = 5;
+    const OPERAND_VIEW: u32 = 30;
+    let dwords = rd32(pay, 4)? as usize;
+    let mut toks = (0..dwords).map(|i| rd32(pay, i * 4)).collect::<Option<Vec<u32>>>()?;
+    if toks.len() < 2 || toks[0] & 0xFF != 0x50 { return None; }
+    let (mut views, mut at) = (0u8, 2);
+    while at < toks.len() {
+        let ins = instruction(&toks, at)?;
+        let (len, op) = (ins.len(), ins[0] & 0x7FF);
+        if op == OP_DCL_UAV_TYPED && (ins[0] >> 11) & 0x1F == DIM_TEXTURE3D {
+            if ins[0] & 0x8000_0000 != 0 { return None; }
+            views |= 1u8.checked_shl(*ins.get(2)?)?;
+            toks[at] = (toks[at] & !(0x1F << 11)) | (DIM_TEXTURE2D << 11);
+        } else if op != OP_CUSTOMDATA && op != OP_STORE_UAV_TYPED && !is_dcl_opcode(op) {
+            // A 2D texture has the same coordinates for a write. Other uses may not be equal.
+            for operand in parse_operands(ins)? {
+                if (operand[0] >> 12) & 0xFF == OPERAND_VIEW
+                    && 1u8.checked_shl(*operand.last()?).is_none_or(|slot| views & slot != 0)
+                {
+                    return None;
+                }
+            }
+        }
+        at += len;
+    }
+    (views != 0).then(|| (toks.iter().flat_map(|w| w.to_le_bytes()).collect(), views))
+}
+
+/// Variant of a compute shader for 2D textures in the slots (a bit for each) where it declares
+/// 3D ones. `None` if it declares none or can't change.
+pub(super) fn rewrite_volume_views(blob: &[u8]) -> Option<(Vec<u8>, u8)> {
+    let mut views = 0;
+    let code = rewrite_code(blob, |pay| {
+        let (code, slots) = rewrite_volume_shex(pay)?;
+        views = slots;
+        Some(code)
+    })?;
+    Some((code, views))
+}
+
+/// Changes the code of a shader. Its reflection data, which would describe the old code, is left out.
+fn rewrite_code(blob: &[u8], mut rewrite: impl FnMut(&[u8]) -> Option<Vec<u8>>) -> Option<Vec<u8>> {
     if blob.get(..4)? != b"DXBC" {
         return None;
     }
@@ -740,10 +791,10 @@ pub(super) fn rewrite_table_to_buffer(blob: &[u8]) -> Option<Vec<u8>> {
         let pay = blob.get(co + 8..co + 8 + rd32(blob, co + 4)? as usize)?;
         match &tag {
             b"SHDR" | b"SHEX" => {
-                kept.push((tag, rewrite_table_shex(pay)?));
+                kept.push((tag, rewrite(pay)?));
                 code = true;
             }
-            // Reflection data would still describe a texture. The host doesn't need it.
+            // The host doesn't need it.
             b"RDEF" => {}
             _ => kept.push((tag, pay.to_vec())),
         }
@@ -2433,6 +2484,44 @@ mod tests {
             device.unwrap().CreateVertexShader(&patched, None, Some(&mut shader)).unwrap();
             assert!(shader.is_some());
         }
+    }
+
+    #[test]
+    fn volume_views_become_flat_only_if_all_they_get_is_writes() {
+        use crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic;
+        let compile = |body: &str| {
+            let src = format!("RWTexture3D<uint> a : register(u2); RWTexture2D<uint> b : register(u0);
+                RWTexture3D<uint> c : register(u5); RWStructuredBuffer<uint> d : register(u3);
+                [numthreads(1, 1, 1)] void main(uint3 id : SV_DispatchThreadID) {{ {body} }}");
+            compile_fxc_dynamic(&src, "cs_5_0").unwrap()
+        };
+        let dims = |blob: &[u8]| {
+            let toks = program(blob).unwrap();
+            let (mut at, mut found) = (2, vec![]);
+            while at < toks.len() {
+                let ins = instruction(&toks, at).unwrap();
+                if ins[0] & 0x7FF == OP_DCL_UAV_TYPED { found.push((ins[2], (ins[0] >> 11) & 0x1F)); }
+                at += ins.len();
+            }
+            found.sort();
+            found
+        };
+        let code = compile("a[id] = 1; b[id.xy] = b[id.yx]; c[id.zyx] = d[id.x]; d[id.y] = 2;");
+        assert_eq!(dims(&code), [(0, 3), (2, 5), (5, 5)]);
+        let (patched, slots) = rewrite_volume_views(&code).unwrap();
+        assert_eq!(slots, 1 << 2 | 1 << 5);
+        assert_eq!(dims(&patched), [(0, 3), (2, 3), (5, 3)]);
+        assert_eq!(&patched[4..20], &dxbc_hash(&patched[20..]));
+        assert_eq!(program(&patched).unwrap().len(), program(&code).unwrap().len());
+        // Nothing to change now, and nothing in a shader without such a view.
+        assert!(rewrite_volume_views(&patched).is_none());
+        assert!(rewrite_volume_views(&compile("b[id.xy] = 1;")).is_none());
+        // A read, a size and an atomic operation.
+        for used in ["b[id.xy] = a[id];", "uint3 s; a.GetDimensions(s.x, s.y, s.z); a[id] = s.z;",
+            "InterlockedAdd(a[id], 1);"] {
+            assert!(rewrite_volume_views(&compile(used)).is_none(), "{used}");
+        }
+        assert!((0..code.len()).all(|n| rewrite_volume_views(&code[..n]).is_none()));
     }
 
     #[test]

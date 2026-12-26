@@ -16,6 +16,7 @@
 mod constant_ring;
 mod esram;
 mod export_skip;
+mod flat_views;
 mod gpu_fill;
 mod htile;
 mod memexport;
@@ -404,6 +405,7 @@ unsafe fn resolve_lazy_child(this: *mut c_void) -> *mut c_void {
             STAT_LAZY_CS_DEFERRED.load(Ordering::Relaxed)
         );
     }
+    if lazy.pc_slot == 18 { flat_views::attach(lazy.pc_dev, pc, &bc); }
     // The code may have a converted shader already, and draws with either one can be left out.
     if let Some(checked) = &(*obj).views { checked.made(pc); }
     slot.store(pc, Ordering::Release);
@@ -3855,14 +3857,14 @@ unsafe fn replay_with_bindings<'a>(
             }
             RecCmd::Dispatch { x, y, z } => {
                 if trace { DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed); }
-                htile::dispatch(imm_ctx, inner, *x, *y, *z);
+                flat_views::with_fitting_shader(inner, || htile::dispatch(imm_ctx, inner, *x, *y, *z));
             }
             RecCmd::DispatchIndirect { buf, offset } => {
                 htile::discard_pending(imm_ctx);
                 if trace { DIAG_PASS_DISPATCH.fetch_add(1, Ordering::Relaxed); }
                 let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
                     std::mem::transmute(pc_slot(inner, 42));
-                f(inner, buf.as_ptr(), *offset);
+                flat_views::with_fitting_shader(inner, || f(inner, buf.as_ptr(), *offset));
             }
             RecCmd::CopySubresourceRegion { dst, dst_sub, dx, dy, dz, src, src_sub, has_box, src_box } => {
                 let b_ptr = if *has_box { src_box.as_ptr() as *const c_void } else { ptr::null() };
@@ -11875,7 +11877,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     v2_flush_pending_cbs(this);
     ctx_prepare_ce_uavs_for_dispatch(this, inner);
     memexport::before_dispatch(this, inner);
-    htile::dispatch(this, inner, x, y, z);
+    flat_views::with_fitting_shader(inner, || htile::dispatch(this, inner, x, y, z));
     memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
@@ -11903,7 +11905,7 @@ unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_v
     ctx_prepare_ce_uavs_for_dispatch(this, inner);
     memexport::before_dispatch(this, inner);
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 42));
-    f(inner, unwrap_pc_child(buf), aligned_off);
+    flat_views::with_fitting_shader(inner, || f(inner, unwrap_pc_child(buf), aligned_off));
     memexport::dispatched(inner);
     ctx_readback_ce_uavs(this, inner);
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
@@ -14451,6 +14453,9 @@ unsafe extern "system" fn dev_create_cs(
     let hr = f(obj.inner, use_bc, use_len, cl, if out.is_null() { ptr::null_mut() } else { &mut pc_out });
     if !out.is_null() {
         *out = if hr >= 0 && !pc_out.is_null() {
+            if cl.is_null() && !use_bc.is_null() && !is_std_d3d11() {
+                flat_views::attach(obj.inner, pc_out, std::slice::from_raw_parts(use_bc.cast(), use_len));
+            }
             let w = wrap_child(pc_out, ChildKind::State, this);
             if !is_std_d3d11() {
                 let c = &mut *(w as *mut D3D11ChildObj);
