@@ -95,18 +95,25 @@ enum LibraryFilter {
     #[default]
     All,
     XboxSeries,
+    OlderXbox,
     PcGog,
     Favorites,
 }
 
 impl LibraryFilter {
-    const ALL: [LibraryFilter; 4] =
-        [LibraryFilter::All, LibraryFilter::XboxSeries, LibraryFilter::PcGog, LibraryFilter::Favorites];
+    const ALL: [LibraryFilter; 5] = [
+        LibraryFilter::All,
+        LibraryFilter::XboxSeries,
+        LibraryFilter::OlderXbox,
+        LibraryFilter::PcGog,
+        LibraryFilter::Favorites,
+    ];
 
     fn next(self) -> Self {
         match self {
             LibraryFilter::All => LibraryFilter::XboxSeries,
-            LibraryFilter::XboxSeries => LibraryFilter::PcGog,
+            LibraryFilter::XboxSeries => LibraryFilter::OlderXbox,
+            LibraryFilter::OlderXbox => LibraryFilter::PcGog,
             LibraryFilter::PcGog => LibraryFilter::Favorites,
             LibraryFilter::Favorites => LibraryFilter::All,
         }
@@ -116,7 +123,8 @@ impl LibraryFilter {
         match self {
             LibraryFilter::All => LibraryFilter::Favorites,
             LibraryFilter::XboxSeries => LibraryFilter::All,
-            LibraryFilter::PcGog => LibraryFilter::XboxSeries,
+            LibraryFilter::OlderXbox => LibraryFilter::XboxSeries,
+            LibraryFilter::PcGog => LibraryFilter::OlderXbox,
             LibraryFilter::Favorites => LibraryFilter::PcGog,
         }
     }
@@ -125,6 +133,7 @@ impl LibraryFilter {
         match self {
             LibraryFilter::All => "All",
             LibraryFilter::XboxSeries => "Xbox Series",
+            LibraryFilter::OlderXbox => "Xbox / Xbox 360",
             LibraryFilter::PcGog => "PC / GOG",
             LibraryFilter::Favorites => "Favorites",
         }
@@ -275,6 +284,10 @@ impl Menu {
         self.game_is_pc.get(catalog_idx).copied().unwrap_or(false)
     }
 
+    fn is_older_xbox(&self, catalog_idx: usize) -> bool {
+        matches!(self.game_badge(catalog_idx), "XBOX" | "X360")
+    }
+
     fn game_badge(&self, catalog_idx: usize) -> &'static str {
         self.game_badges.get(catalog_idx).copied().unwrap_or("XSX")
     }
@@ -285,7 +298,7 @@ impl Menu {
         for game in &self.catalog.games {
             let exe = library::resolve_game_executable(game, &self.ui);
             let kind = library_gog::detect_pe_kind(&exe);
-            self.game_is_pc.push(!matches!(kind, PeLaunchKind::XboxSeries));
+            self.game_is_pc.push(kind.is_pc());
             self.game_badges.push(kind.badge());
         }
     }
@@ -297,7 +310,8 @@ impl Menu {
             .enumerate()
             .filter(|(idx, game)| match self.filter {
                 LibraryFilter::All => true,
-                LibraryFilter::XboxSeries => !self.is_game_pc(*idx),
+                LibraryFilter::XboxSeries => !self.is_game_pc(*idx) && !self.is_older_xbox(*idx),
+                LibraryFilter::OlderXbox => self.is_older_xbox(*idx),
                 LibraryFilter::PcGog => self.is_game_pc(*idx),
                 LibraryFilter::Favorites => self.ui.is_favorite(&game.identity),
             })
@@ -428,7 +442,7 @@ impl Menu {
     }
 
     fn is_pc_preview(&self) -> bool {
-        !matches!(self.preview_pe_kind, PeLaunchKind::XboxSeries)
+        self.preview_pe_kind.is_pc()
     }
 
     fn active_settings_count(&self) -> usize {
@@ -707,6 +721,7 @@ impl Menu {
                             "PC 32-bit OpenGL (Zink)"
                         }
                         PeLaunchKind::XboxSeries => "Xbox Series",
+                        PeLaunchKind::OlderXbox(_) => "Xbox / Xbox 360",
                     };
                     (
                         t("Launch mode"),
@@ -758,7 +773,7 @@ impl Menu {
                 3 => {
                     let has_gamepad_api = match self.preview_pe_kind {
                         PeLaunchKind::PcNative { has_gamepad_api, .. } => has_gamepad_api,
-                        PeLaunchKind::XboxSeries => true,
+                        PeLaunchKind::XboxSeries | PeLaunchKind::OlderXbox(_) => true,
                     };
                     let mode =
                         self.selected_game().map(|g| self.ui.pc_input_mode(&g.identity)).unwrap_or(PcInputMode::Auto);
@@ -1461,7 +1476,7 @@ impl Menu {
                 match library::prepare_with_profile(&effective_game, self.ui.current_profile()) {
                     Ok(()) => {
                         let pe_kind = library_gog::detect_pe_kind(&exe);
-                        let is_pc = !matches!(pe_kind, PeLaunchKind::XboxSeries);
+                        let is_pc = pe_kind.is_pc();
                         let input_mode = self.ui.pc_input_mode(&id);
                         let lang = self.ui.language;
                         let controls_label = if let PeLaunchKind::PcNative { has_gamepad_api, .. } = pe_kind {
