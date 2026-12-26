@@ -95,6 +95,7 @@ int32_t Run(const UclStart& start) {
     }
     running = context;
   }
+  ucl::titles::PrepareSettings(start.title_id);
   int32_t result = 1;
   if (app->OnInitialize()) {
     result = context->RunMainMessageLoop();

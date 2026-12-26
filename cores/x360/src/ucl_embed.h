@@ -2,6 +2,7 @@
 #ifndef UCL_EMBED_H
 #define UCL_EMBED_H
 
+#include <cstdint>
 #include <memory>
 
 #include "ucl_core.h"
@@ -34,6 +35,15 @@ std::unique_ptr<xe::hid::InputDriver> CreateInputDriver(xe::ui::Window* window,
                                                         size_t window_z_order);
 
 }  // namespace embed
+
+namespace titles {
+
+// The settings the title needs (titles/settings.h): what Xenia's own are, before it reads its files,
+// and after that the change.
+void PrepareSettings(uint32_t title_id);
+void ApplySettings();
+
+}  // namespace titles
 }  // namespace ucl
 
 #endif

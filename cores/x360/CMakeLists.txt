@@ -4,6 +4,7 @@
 add_library(ucl_x360 SHARED
   src/ucl_core_x360.cc
   src/ucl_input_driver.cc
+  src/titles/settings.cc
 )
 
 get_target_property(_app_sources xenia-app SOURCES)

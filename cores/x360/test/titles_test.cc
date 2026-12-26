@@ -1,13 +1,15 @@
-// Tests of the answers and searches for single titles (../src/titles, all but the exports). From
+// Tests of the answers, searches and settings for single titles (../src/titles, all but the exports). From
 // cores/x360:
 //   g++ -std=c++20 -Wall -Wextra -Werror -Isrc test/titles_test.cc -o titles_test && ./titles_test
 // The PowerPC code in here is written for these tests; none of it is from a title.
 #include <cstdio>
+#include <cstring>
 #include <vector>
 
 #include "titles/avatar_assets.h"
 #include "titles/exception_loop.h"
 #include "titles/fitness.h"
+#include "titles/settings.h"
 
 using namespace ucl::titles;
 
@@ -151,12 +153,36 @@ void ExceptionLoops() {
   CHECK(FindExceptionLoops({}).empty());
 }
 
+void Settings() {
+  CHECK(SettingsOf(0x4D5307F1) == (kReadbackFast | kClearPages));  // Fable II
+  CHECK(SettingsOf(0x5553083E) == kOcclusionStrict);
+  CHECK(SettingsOf(0) == 0 && SettingsOf(0xFFFFFFFF) == 0 && SettingsOf(0x4D5307F0) == 0);
+  uint32_t known = 0;
+  for (const Setting& setting : kSettings) {
+    known |= setting.flag;
+  }
+  uint32_t last = 0;
+  for (const TitleSettings& row : kTitleSettings) {
+    CHECK(row.title_id > last);  // the search needs the order
+    last = row.title_id;
+    CHECK(row.flags && !(row.flags & ~known));
+    // No two values for one setting.
+    for (const Setting& a : kSettings) {
+      for (const Setting& b : kSettings) {
+        CHECK(!(row.flags & a.flag && row.flags & b.flag) || &a == &b ||
+              std::strcmp(a.name, b.name));
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
   Avatars();
   Fitness();
   ExceptionLoops();
+  Settings();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
 }
