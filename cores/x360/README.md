@@ -57,7 +57,9 @@ name their sources and licences.
 `src/titles` has what single titles need from the kernel and Xenia lacks, from the same source.
 
 `test/` tests everything of `src/kinect` and `src/titles` that does not need Xenia, on any system;
-the first lines of the files say how.
+the first lines of the files say how. `test/title.s` is a title of our own, headers included, that
+checks the processor and the kernel and shows a picture; `test/title_test.py` builds it on Linux and
+runs it in UCL on Windows, as the workflow `Cores` does.
 
 ## Changing the patches
 

@@ -31,20 +31,40 @@ jobs:
             g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Isrc test/${test}_test.cc -o "$RUNNER_TEMP/${test}_test"
             "$RUNNER_TEMP/${test}_test"
           done
+      - name: The title for the Windows test
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy binutils-powerpc-linux-gnu
+          python3 cores/x360/test/title_test.py --make title
+      - uses: actions/upload-artifact@v4
+        with:
+          name: x360-title
+          path: title
+          retention-days: 3
 
   x360:
     name: Xbox 360 core (Windows)
+    needs: kinect
     runs-on: windows-2025
-    timeout-minutes: 150
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
+      # The library itself: a change of the tests alone does not build it again.
+      - uses: actions/cache/restore@v4
+        id: built
+        with:
+          path: target/cores/out
+          key: x360-${{ hashFiles('cores/ucl_core.h', 'cores/x360/build.py', 'cores/x360/pins.env', 'cores/x360/CMakeLists.txt', 'cores/x360/src/**', 'cores/x360/patches/**') }}
+
       - uses: actions/cache@v4
+        if: steps.built.outputs.cache-hit != 'true'
         with:
           path: C:\VulkanSDK
           key: vulkan-sdk-1
 
       - name: Vulkan SDK (the shader compilers)
+        if: steps.built.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           if (-not (Test-Path C:\VulkanSDK)) {
@@ -56,6 +76,7 @@ jobs:
           "$sdk\Bin" >> $env:GITHUB_PATH
 
       - name: Build
+        if: steps.built.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
@@ -63,6 +84,12 @@ jobs:
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           python cores/x360/build.py --work C:\x360
           exit $LASTEXITCODE
+
+      - uses: actions/cache/save@v4
+        if: steps.built.outputs.cache-hit != 'true'
+        with:
+          path: target/cores/out
+          key: ${{ steps.built.outputs.cache-primary-key }}
 
       - name: The library loads
         shell: python
@@ -79,3 +106,25 @@ jobs:
           path: target/cores/out
           if-no-files-found: error
           retention-days: 14
+
+      # What CI has built already is taken from there.
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-${{ runner.os }}-none
+          restore-keys: cargo-${{ runner.os }}-
+      - name: Build UCL
+        run: cargo build --package ucl
+      - uses: actions/download-artifact@v4
+        with:
+          name: x360-title
+          path: title
+      - name: Test with UCL
+        env:
+          UCL_CORES_DIR: ${{ github.workspace }}\target\cores\out
+          UCL_TEST_WARP: 1
+        run: python cores/x360/test/title_test.py target/debug/ucl.exe title run
