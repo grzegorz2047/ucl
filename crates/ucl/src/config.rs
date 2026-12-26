@@ -5,6 +5,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// `CONSOLE_TYPE_XBOX_ONE_S`
+const CONSOLE_TYPE_ONE_S: u32 = 2;
+/// The default of `console_type_raw`, and what the library writes for the Series X
+const CONSOLE_TYPE_SERIES_X: u32 = 6;
+/// What the library writes for the Series S
+const CONSOLE_TYPE_SERIES_S: u32 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -325,7 +332,7 @@ impl Default for Config {
         mounts.insert("S:".into(), PLS_MOUNT_TARGET.into());
         Config {
             device_type: "anaconda".into(),
-            console_type_raw: 6,
+            console_type_raw: CONSOLE_TYPE_SERIES_X,
             gamertag: "Player1".into(),
             user_id: 0x0009_0000_0000_0001,
             console_id: CONSOLE_ID.into(),
@@ -417,6 +424,17 @@ impl Config {
     /// `device_type` names the Series S in any spelling `UCL_DEVICE_TYPE` takes ([`parse_device_type`]).
     pub fn is_series_s(&self) -> bool {
         parse_device_type(&self.device_type) == Some("lockhart")
+    }
+
+    /// What `GetConsoleType` returns. A title from before the Series consoles (`era`) knows only the
+    /// Xbox One family, and a Series S runs it as an Xbox One S: without the settings for the
+    /// Xbox One X, such as a higher resolution. A value of the user's own in `ucl.toml` wins.
+    pub fn console_type(&self, era: bool) -> u32 {
+        let own = !matches!(self.console_type_raw, CONSOLE_TYPE_SERIES_S | CONSOLE_TYPE_SERIES_X);
+        if era && self.is_series_s() && !own {
+            return CONSOLE_TYPE_ONE_S;
+        }
+        self.console_type_raw
     }
 
     /// Normalize and apply a `UCL_DEVICE_TYPE` override ("anaconda"/"series x"/"xsx"/"x" or

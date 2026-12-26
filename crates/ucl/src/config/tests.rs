@@ -19,6 +19,21 @@ fn partial_file_uses_defaults() {
 }
 
 #[test]
+fn an_older_title_sees_the_series_s_as_an_xbox_one_s() {
+    let types = |toml: &str| {
+        let c: Config = toml::from_str(toml).unwrap();
+        [c.console_type(false), c.console_type(true)]
+    };
+    assert_eq!(types(""), [6, 6]);
+    assert_eq!(types("device_type = \"lockhart\""), [6, 2]);
+    // as the library writes it
+    assert_eq!(types("device_type = \"lockhart\"\nconsole_type_raw = 5"), [5, 2]);
+    // the user's own value
+    assert_eq!(types("device_type = \"lockhart\"\nconsole_type_raw = 3"), [3, 3]);
+    assert_eq!(types("console_type_raw = 1"), [1, 1]);
+}
+
+#[test]
 fn the_console_id_fits_the_console_id_buffer() {
     // XSystemConsoleIdBytes: the 38-character console id format plus its terminator
     assert_eq!(Config::default().console_id.len() + 1, 39);
