@@ -40,6 +40,10 @@ enum : uint32_t {
   kOcclusionStrict = 1 << 11,
   // The title waits for ever for a microphone that hears nothing, and does without one.
   kNoMicrophone = 1 << 12,
+  // Only in a larger resolution than the title's: lines beside 2D elements, and passes that must stay
+  // as they are.
+  kHalfPixelHost = 1 << 13,
+  kNativePasses = 1 << 14,
 };
 
 struct Setting {
@@ -63,6 +67,10 @@ inline constexpr Setting kSettings[] = {
     {kOcclusionFastAlt, "occlusion_query", "fast-alt"},
     {kOcclusionStrict, "occlusion_query", "strict"},
     {kNoMicrophone, "kinect_microphone", "false"},
+    {kHalfPixelHost, "resolution_scale_half_pixel_host", "true"},
+    // Of Red Dead Redemption, the only title with it.
+    {kNativePasses, "draw_resolution_scale_native_passes",
+     "800x1 40x4 80x4 80x1 120x4 160x4 160x1 200x4"},
 };
 
 struct TitleSettings {
@@ -313,9 +321,11 @@ inline constexpr TitleSettings kTitleSettings[] = {
     {0x545407E5, kZeroPage},  // Civilization Revolution (#569)
     {0x545407E6, kReadbackFull},  // Mafia II (#151)
     {0x545407EF, kReadbackFast},  // NBA 2K7 (#939)
+    {0x545407F2, kHalfPixelHost},  // Grand Theft Auto IV
     {0x545407F8, kReadbackFast},  // Midnight Club: Los Angeles (#145)
     {0x54540809, kReadbackFast},  // NHL 2K8 (#109)
     {0x5454081A, kWaitForShaders},  // Bully Scholarship Edition (#19)
+    {0x5454082B, kNativePasses},  // Red Dead Redemption
     {0x5454086B, kReadbackFast},  // Max Payne 3 (#42)
     {0x5454087C, kAccurateTargets | kReadbackFast},  // Borderlands 2 (#646)
     {0x545408B2, kReadbackFast},  // WWE 2K14 (#32)

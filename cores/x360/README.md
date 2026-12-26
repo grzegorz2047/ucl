@@ -104,6 +104,9 @@ disabled_patches = ""
   adapter`); `d3d12_adapter` under `[D3D12]` chooses another.
 - `readback_resolve = "full"` under `[GPU]` is exact and slow, `"fast"` a few frames late. With
   `"none"`, the default, titles still get small pictures (`readback_resolve_small`).
+- `draw_resolution_scale_x` and `draw_resolution_scale_y` under `[GPU]` draw in a multiple of the
+  title's resolution. `draw_resolution_scale_threshold` keeps passes up to that many pixels wide as they are, which
+  often puts right what looks wrong then.
 - What shaders write to memory reaches the processor only when they write little, or when it was seen to get
   lost. If a title waits for the graphics card because of that, `readback_memexport_small = 0` and
   `readback_memexport_lost = false` under `[GPU]` turn it off; `readback_memexport = true` always does it.
