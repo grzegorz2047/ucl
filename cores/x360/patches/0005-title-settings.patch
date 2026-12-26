@@ -1,0 +1,17 @@
+Settings for single titles
+
+Gives Xenia the settings a title needs (src/titles/settings.h) once its own files are read and before
+anything starts. What config/<title ID>.config.toml says comes too late for some of them.
+
+diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
+index 2096ff9..840fbeb 100644
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -509,6 +509,7 @@ bool EmulatorApp::OnInitialize() {
+   XELOGI("Storage root: {}", storage_root);
+ 
+   config::SetupConfig(storage_root);
++  ucl::titles::ApplySettings();
+ 
+   // Honor a storage_root set in the config file, which is read only now.
+   if (!cvars::storage_root.empty()) {
