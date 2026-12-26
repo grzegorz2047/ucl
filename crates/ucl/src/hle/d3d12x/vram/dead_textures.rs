@@ -355,11 +355,12 @@ fn pending_bytes_of(res: usize) -> u64 {
 }
 
 #[cfg(test)]
-static TEST_ENABLED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-#[cfg(test)]
-static TEST_SMALL_ENABLED_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-#[cfg(test)]
-static TEST_END_SMALL_TEX_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    // (of the test's own thread: tests that run meanwhile keep theirs)
+    static TEST_ENABLED_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_SMALL_ENABLED_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static TEST_END_SMALL_TEX_OVERRIDE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) struct TestEnabledGuard {
@@ -369,13 +370,13 @@ pub(in crate::hle::d3d12x) struct TestEnabledGuard {
 #[cfg(test)]
 impl Drop for TestEnabledGuard {
     fn drop(&mut self) {
-        TEST_ENABLED_OVERRIDE.store(self.prev, Ordering::Relaxed);
+        TEST_ENABLED_OVERRIDE.set(self.prev);
     }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn enable_for_test() -> TestEnabledGuard {
-    let prev = TEST_ENABLED_OVERRIDE.swap(2, Ordering::Relaxed);
+    let prev = TEST_ENABLED_OVERRIDE.replace(2);
     TestEnabledGuard { prev }
 }
 
@@ -387,19 +388,19 @@ pub(in crate::hle::d3d12x) struct TestSmallEnabledGuard {
 #[cfg(test)]
 impl Drop for TestSmallEnabledGuard {
     fn drop(&mut self) {
-        TEST_SMALL_ENABLED_OVERRIDE.store(self.prev, Ordering::Relaxed);
+        TEST_SMALL_ENABLED_OVERRIDE.set(self.prev);
     }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn enable_small_for_test() -> TestSmallEnabledGuard {
-    let prev = TEST_SMALL_ENABLED_OVERRIDE.swap(2, Ordering::Relaxed);
+    let prev = TEST_SMALL_ENABLED_OVERRIDE.replace(2);
     TestSmallEnabledGuard { prev }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn disable_small_for_test() -> TestSmallEnabledGuard {
-    let prev = TEST_SMALL_ENABLED_OVERRIDE.swap(1, Ordering::Relaxed);
+    let prev = TEST_SMALL_ENABLED_OVERRIDE.replace(1);
     TestSmallEnabledGuard { prev }
 }
 
@@ -411,19 +412,19 @@ pub(in crate::hle::d3d12x) struct TestEndSmallTexGuard {
 #[cfg(test)]
 impl Drop for TestEndSmallTexGuard {
     fn drop(&mut self) {
-        TEST_END_SMALL_TEX_OVERRIDE.store(self.prev, Ordering::Relaxed);
+        TEST_END_SMALL_TEX_OVERRIDE.set(self.prev);
     }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn disable_end_small_tex_for_test() -> TestEndSmallTexGuard {
-    let prev = TEST_END_SMALL_TEX_OVERRIDE.swap(1, Ordering::Relaxed);
+    let prev = TEST_END_SMALL_TEX_OVERRIDE.replace(1);
     TestEndSmallTexGuard { prev }
 }
 
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn enable_end_small_tex_for_test() -> TestEndSmallTexGuard {
-    let prev = TEST_END_SMALL_TEX_OVERRIDE.swap(2, Ordering::Relaxed);
+    let prev = TEST_END_SMALL_TEX_OVERRIDE.replace(2);
     TestEndSmallTexGuard { prev }
 }
 
@@ -492,7 +493,7 @@ pub(in crate::hle::d3d12x) fn small_stats() -> (u64, u64, u64) {
 
 pub(in crate::hle::d3d12x) fn enabled() -> bool {
     #[cfg(test)]
-    match TEST_ENABLED_OVERRIDE.load(Ordering::Relaxed) {
+    match TEST_ENABLED_OVERRIDE.get() {
         1 => return false,
         2 => return true,
         _ => {}
@@ -522,7 +523,7 @@ pub(in crate::hle::d3d12x) fn release_small_enabled() -> bool {
         return false;
     }
     #[cfg(test)]
-    match TEST_SMALL_ENABLED_OVERRIDE.load(Ordering::Relaxed) {
+    match TEST_SMALL_ENABLED_OVERRIDE.get() {
         1 => return false,
         2 => return true,
         _ => {}
@@ -555,7 +556,7 @@ pub(in crate::hle::d3d12x) fn end_small_tex_enabled() -> bool {
         return false;
     }
     #[cfg(test)]
-    match TEST_END_SMALL_TEX_OVERRIDE.load(Ordering::Relaxed) {
+    match TEST_END_SMALL_TEX_OVERRIDE.get() {
         1 => return false,
         2 => return true,
         _ => {}
@@ -1385,8 +1386,6 @@ mod tests {
         assert!(!parse_end_small_tex(Some("FALSE")));
         assert!(!parse_end_small_tex(Some(" 0 ")));
 
-        // (before the switches: other tests under the lock read them)
-        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _defer_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
         {
             let _end_on = enable_end_small_tex_for_test();
@@ -1397,6 +1396,7 @@ mod tests {
             assert!(!end_small_tex_enabled());
         }
         // `may_end_with` disables only `prefer_small_tex` when `allow_small_tex` is false.
+        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = crate::gpu::recomp::runner::device() else {
             crate::gpu::recomp::runner::skip_test("no GPU for ucl_end_small_tex test");
             return;
@@ -1493,8 +1493,7 @@ mod tests {
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 
         put(true, false, D3D12_RESOURCE_FLAG_NONE);
-        let _end_small_tex_off = disable_end_small_tex_for_test();
-        TEST_ENABLED_OVERRIDE.store(1, Ordering::Relaxed);
+        TEST_ENABLED_OVERRIDE.set(1);
         assert!(!tracks_srvs_of(placeholder));
         let _on = enable_for_test();
         assert!(tracks_srvs_of(placeholder));
