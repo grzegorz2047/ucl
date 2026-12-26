@@ -1019,7 +1019,7 @@ fn render_dashboard(paths_file: &Path, notice: &str) -> String {
         for game in &catalog.games {
             let active_exe = library::resolve_game_executable(game, &ui);
             let pe_kind = crate::library_gog::detect_pe_kind(&active_exe);
-            let is_pc = !matches!(pe_kind, crate::library_gog::PeLaunchKind::XboxSeries);
+            let is_pc = pe_kind.is_pc();
             let title_enc = url_encode(&game.identity);
             let cover_box = format!(
                 "<div style='margin:10px 0;padding:10px;background:#142027;border-radius:8px'>\

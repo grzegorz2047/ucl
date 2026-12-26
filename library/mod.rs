@@ -203,6 +203,34 @@ fn from_folder(folder: &Path, source: &str) -> Result<Game, String> {
     })
 }
 
+/// The library entry of an original Xbox or Xbox 360 title. A title that is one file among others
+/// keeps its picture in its data folder, an unpacked one in its own.
+fn from_older_title(title: xbox_formats::Title, source: &str) -> Game {
+    let identity = title.identity();
+    let folder = match title.container {
+        xbox_formats::Container::Executable => title.path.parent().map(Path::to_path_buf),
+        _ => None,
+    };
+    let root_dir = folder.unwrap_or_else(|| launcher::data_root().join(&identity));
+    let mut logo = root_dir.canonicalize().ok().and_then(|dir| find_logo_in_folder(&dir, &[]));
+    if logo.is_none() {
+        logo = title.picture.as_ref().and_then(|png| {
+            let path = root_dir.join("cover.png");
+            fs::create_dir_all(&root_dir).and_then(|()| fs::write(&path, png)).ok().map(|()| path)
+        });
+    }
+    Game {
+        name: title.display_name(),
+        identity,
+        version: title.version,
+        title_id: format!("{:08X}", title.title_id),
+        executable: title.path,
+        root_dir,
+        folder: source.to_owned(),
+        logo,
+    }
+}
+
 /// True when running inside the PS5 Wine runtime where `Z:\` maps to the PS5 root filesystem.
 pub fn ps5_environment() -> bool {
     Path::new("Z:\\mnt").is_dir() || Path::new("Z:\\data").is_dir()
@@ -436,6 +464,20 @@ fn scan_directory_into(
             }
         }
         return added_here;
+    }
+
+    for title in crate::cores::titles_in(root) {
+        let unpacked = title.container == xbox_formats::Container::Executable;
+        if seen_execs.insert(title.path.to_string_lossy().to_lowercase()) {
+            games.push(from_older_title(title, source_label));
+            added_here += 1;
+        }
+        if unpacked {
+            return added_here;
+        }
+    }
+    if depth == 0 && added_here > 0 {
+        return added_here; // (its other folders hold the title's data, not games)
     }
 
     let Ok(entries) = fs::read_dir(root) else {
@@ -1099,6 +1141,9 @@ pub fn prepare_with_profile(game: &Game, profile: &Profile) -> Result<(), String
         }
         return Ok(());
     }
+    if let Ok(Some(title)) = xbox_formats::identify(&game.executable) {
+        return crate::cores::find(title.generation).map(|_| ());
+    }
     let (_, _, title) = launcher::resolve_target(&game.executable)?;
     if crate::inspect::console_imports(&game.executable).is_none() {
         return Err("the selected executable is not a valid 64-bit Windows PE program".into());
@@ -1126,6 +1171,9 @@ pub fn prepare_with_profile(game: &Game, profile: &Profile) -> Result<(), String
 
 pub fn inspect_game_folder(folder: &Path) -> Result<Game, String> {
     let label = display_path(folder);
+    if let Some(title) = crate::cores::title_at(folder) {
+        return Ok(from_older_title(title, &label));
+    }
     from_folder(folder, &label)
 }
 
@@ -2312,6 +2360,46 @@ mod tests {
         fs::write(dir.join("MicrosoftGame.config"), manifest).unwrap();
         fs::write(dir.join("game.exe"), b"MZ").unwrap();
         fs::write(dir.join("Logo.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+
+    /// The start of an original Xbox executable: headers and certificate.
+    fn write_xbe(dir: &Path, title_id: u32, name: &str) {
+        let mut xbe = vec![0u8; 0x230];
+        let mut put = |at: usize, v: u32| xbe[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(0x104, 0x1_0000);
+        put(0x108, 0x230);
+        put(0x118, 0x1_0180);
+        put(0x188, title_id);
+        xbe[..4].copy_from_slice(b"XBEH");
+        for (i, c) in name.bytes().enumerate() {
+            xbe[0x18C + 2 * i] = c;
+        }
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join("default.xbe"), xbe).unwrap();
+    }
+
+    #[test]
+    fn scan_lists_older_titles_next_to_the_later_ones() {
+        let root = temp_dir("older");
+        write_fake_game(&root.join("new"), "Test.New", "New Game");
+        write_xbe(&root.join("old"), 0x5443_0001, "Old Game");
+        // its own console's file wins in a package of a later one
+        write_fake_game(&root.join("both"), "Test.Both", "Both");
+        write_xbe(&root.join("both"), 2, "Not This");
+        fs::create_dir_all(root.join("old/media")).unwrap();
+
+        let (mut games, mut skipped) = (Vec::new(), 0);
+        assert_eq!(scan_directory_into(&root, "x", 1, &mut HashSet::new(), &mut games, &mut skipped), 3);
+        games.sort_by(|a, b| a.name.cmp(&b.name));
+        let names: Vec<_> = games.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["Both", "New Game", "Old Game"]);
+        let old = &games[2];
+        assert_eq!((old.identity.as_str(), old.title_id.as_str()), ("XBOX-54430001", "54430001"));
+        assert_eq!(old.root_dir, root.join("old"));
+        let kind = crate::library_gog::detect_pe_kind(&old.executable);
+        assert_eq!((kind.badge(), kind.is_pc()), ("XBOX", false));
+        assert_eq!(skipped, 0);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
