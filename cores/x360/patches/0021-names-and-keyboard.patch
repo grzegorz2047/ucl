@@ -1,0 +1,329 @@
+Kernel: names in Windows-1252, the locale of old titles and their keyboard
+
+Titles name files in Windows-1252 and discs have their names in it, but Xenia took a title's name for
+UTF-8 and refused all with accents (573607E4 has them). It also had no XTLGetLocaleV1, whose result
+that title puts into its paths.
+
+The keyboard told titles that a cancelled one had gone well, so that they took the empty text for a
+name, and let through characters that the title had said it cannot take.
+
+A file is closed without the global lock, as Windows may scan it for viruses then.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 26, 114 and 114b, and 129
+for the last, BSD-3-Clause.
+
+diff --git a/src/xenia/kernel/util/shim_utils.h b/src/xenia/kernel/util/shim_utils.h
+index cc661d9..e80929f 100644
+--- a/src/xenia/kernel/util/shim_utils.h
++++ b/src/xenia/kernel/util/shim_utils.h
+@@ -17,6 +17,7 @@
+ #include "xenia/base/byte_order.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/memory.h"
++#include "xenia/base/string.h"
+ #include "xenia/base/string_buffer.h"
+ #include "xenia/cpu/export_resolver.h"
+ #include "xenia/cpu/ppc/ppc_context.h"
+@@ -89,8 +90,10 @@ inline std::string_view TranslateAnsiString(const Memory* memory,
+ 
+ inline std::string TranslateAnsiPath(const Memory* memory,
+                                      const X_ANSI_STRING* ansi_string) {
+-  return string_util::trim(
+-      std::string(TranslateAnsiString(memory, ansi_string)));
++  // UCL: titles name files in Windows-1252, as discs do, and the file system
++  // has the names in UTF-8.
++  return win1252_to_utf8(string_util::trim(
++      std::string(TranslateAnsiString(memory, ansi_string))));
+ }
+ 
+ inline std::string_view TranslateAnsiStringAddress(const Memory* memory,
+diff --git a/src/xenia/kernel/xam/ui/keyboard_ui.cc b/src/xenia/kernel/xam/ui/keyboard_ui.cc
+index 72caf3d..59462ac 100644
+--- a/src/xenia/kernel/xam/ui/keyboard_ui.cc
++++ b/src/xenia/kernel/xam/ui/keyboard_ui.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/kernel/xam/ui/keyboard_ui.h"
+ 
++#include "titles/keyboard.h"
+ #include "xenia/base/string.h"
+ #include "xenia/base/string_util.h"
+ 
+@@ -21,10 +22,11 @@ KeyboardInputDialog::KeyboardInputDialog(xe::ui::ImGuiDrawer* imgui_drawer,
+                                          std::string& title,
+                                          std::string& description,
+                                          std::string& default_text,
+-                                         size_t max_length)
++                                         size_t max_length, uint32_t flags)
+     : XamModalDialog(imgui_drawer),
+       description_(description),
+-      max_chars_(max_length ? max_length - 1 : 0) {
++      max_chars_(max_length ? max_length - 1 : 0),
++      flags_(flags) {
+   if (!title.empty()) {
+     set_title(title, "XamKeyboard");
+   } else if (!description_.empty()) {
+@@ -61,10 +63,14 @@ size_t KeyboardInputDialog::FitUtf16Length(std::string_view text,
+   return text.size();
+ }
+ 
+-int KeyboardInputDialog::LimitTextLength(ImGuiInputTextCallbackData* data) {
+-  const size_t max_units = *static_cast<const size_t*>(data->UserData);
++int KeyboardInputDialog::EditText(ImGuiInputTextCallbackData* data) {
++  const auto* dialog = static_cast<const KeyboardInputDialog*>(data->UserData);
++  if (data->EventFlag == ImGuiInputTextFlags_CallbackCharFilter) {
++    return ucl::titles::KeyboardAllows(dialog->flags_, data->EventChar) ? 0 : 1;
++  }
+   const int keep = static_cast<int>(
+-      FitUtf16Length(std::string_view(data->Buf, data->BufTextLen), max_units));
++      FitUtf16Length(std::string_view(data->Buf, data->BufTextLen),
++                     dialog->max_chars_));
+ 
+   if (keep < data->BufTextLen) {
+     data->DeleteChars(keep, data->BufTextLen - keep);
+@@ -90,7 +96,13 @@ void KeyboardInputDialog::DrawContextMenu() {
+       clipboard_text ? clipboard_text : std::string_view();
+ 
+   if (ImGui::MenuItem("Paste", nullptr, false, !clipboard.empty())) {
+-    SetText(clipboard);
++    std::string allowed;
++    for (const char c : clipboard) {
++      if (ucl::titles::KeyboardAllows(flags_, static_cast<uint8_t>(c))) {
++        allowed += c;
++      }
++    }
++    SetText(allowed);
+   }
+ 
+   if (ImGui::MenuItem("Clear", nullptr, false, text_buffer_[0] != '\0')) {
+@@ -139,8 +151,12 @@ void KeyboardInputDialog::OnDraw(ImGuiIO& io) {
+   ImGui::SetNextItemWidth(input_width);
+   const bool submitted = ImGui::InputText(
+       "##Text", text_buffer_.data(), text_buffer_.size(),
+-      ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit,
+-      LimitTextLength, &max_chars_);
++      ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_CallbackEdit |
++          ImGuiInputTextFlags_CallbackCharFilter |
++          (flags_ & ucl::titles::kKeyboardPassword
++               ? ImGuiInputTextFlags_Password
++               : ImGuiInputTextFlags_None),
++      EditText, this);
+ 
+   DrawContextMenu();
+   DrawCharacterCount(input_x + input_width);
+diff --git a/src/xenia/kernel/xam/ui/keyboard_ui.h b/src/xenia/kernel/xam/ui/keyboard_ui.h
+index 2d15134..32168ed 100644
+--- a/src/xenia/kernel/xam/ui/keyboard_ui.h
++++ b/src/xenia/kernel/xam/ui/keyboard_ui.h
+@@ -21,7 +21,7 @@ class KeyboardInputDialog : public XamModalDialog {
+  public:
+   KeyboardInputDialog(xe::ui::ImGuiDrawer* imgui_drawer, std::string& title,
+                       std::string& description, std::string& default_text,
+-                      size_t max_length);
++                      size_t max_length, uint32_t flags);
+   virtual ~KeyboardInputDialog() {}
+ 
+   const std::string& text() const { return text_; }
+@@ -40,7 +40,7 @@ class KeyboardInputDialog : public XamModalDialog {
+   // Returns the byte length of the longest UTF-8 prefix that fits in
+   // max_units UTF-16 code units.
+   static size_t FitUtf16Length(std::string_view text, size_t max_units);
+-  static int LimitTextLength(ImGuiInputTextCallbackData* data);
++  static int EditText(ImGuiInputTextCallbackData* data);
+ 
+   void SetText(std::string_view text);
+   void DrawContextMenu();
+@@ -49,6 +49,8 @@ class KeyboardInputDialog : public XamModalDialog {
+ 
+   std::string description_;
+   size_t max_chars_ = 0;
++  // UCL: of XamShowKeyboardUI, see titles/keyboard.h.
++  uint32_t flags_ = 0;
+   std::vector<char> text_buffer_;
+   std::string text_;
+   bool cancelled_ = true;
+diff --git a/src/xenia/kernel/xam/xam_locale.cc b/src/xenia/kernel/xam/xam_locale.cc
+index f79ae72..c6276ae 100644
+--- a/src/xenia/kernel/xam/xam_locale.cc
++++ b/src/xenia/kernel/xam/xam_locale.cc
+@@ -675,6 +675,11 @@ dword_result_t XTLGetLanguageV2_entry() {
+ }
+ DECLARE_XAM_EXPORT1(XTLGetLanguageV2, kNone, kImplemented);
+ 
++// UCL: XGetLocale of a title, which knows only the locales of the first SDK, up
++// to that of the United States.
++dword_result_t XTLGetLocaleV1_entry() { return xeXamGetLocaleEx(111, 36); }
++DECLARE_XAM_EXPORT1(XTLGetLocaleV1, kLocale, kImplemented);
++
+ pointer_result_t XamGetLanguageLocaleFallbackString_entry(dword_t language) {
+   assert_false(language >= static_cast<uint32_t>(XLanguage::kMaxLanguages));
+   return kernel_state()->xam_state()->GetLanguageFallbackAddress(language);
+diff --git a/src/xenia/kernel/xam/xam_ui.cc b/src/xenia/kernel/xam/xam_ui.cc
+index 1eda54a..594746c 100644
+--- a/src/xenia/kernel/xam/xam_ui.cc
++++ b/src/xenia/kernel/xam/xam_ui.cc
+@@ -481,9 +481,10 @@ dword_result_t XamShowKeyboardUI_entry(
+                                          uint32_t& extended_error,
+                                          uint32_t& length) -> X_RESULT {
+       if (dialog->cancelled()) {
+-        extended_error = X_ERROR_CANCELLED;
++        // UCL: with X_ERROR_SUCCESS titles take what is in the buffer.
++        extended_error = X_HRESULT_FROM_WIN32(X_ERROR_CANCELLED);
+         length = 0;
+-        return X_ERROR_SUCCESS;
++        return X_ERROR_CANCELLED;
+       } else {
+         // Zero the output buffer.
+         auto text = xe::to_utf16(dialog->text());
+@@ -511,7 +512,8 @@ dword_result_t XamShowKeyboardUI_entry(
+     result = xeXamDispatchDialogEx<ui::KeyboardInputDialog>(
+         [&]() {
+           return new ui::KeyboardInputDialog(imgui_drawer, title_str, desc_str,
+-                                             def_text_str, buffer_length);
++                                             def_text_str, buffer_length,
++                                             flags);
+         },
+         close, overlapped);
+   }
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+index 72f0113..1194d09 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+@@ -64,7 +64,6 @@ dword_result_t NtCreateFile_entry(lpdword_t handle_out, dword_t desired_access,
+   auto target_path = std::string(StripDosDevicesPrefix(
+       util::TranslateAnsiPath(kernel_memory(), object_name)));
+ 
+-  // Enforce that the path is ASCII.
+   if (!IsValidPath(target_path, false)) {
+     return X_STATUS_OBJECT_NAME_INVALID;
+   }
+@@ -545,7 +544,6 @@ dword_result_t NtQueryFullAttributesFile_entry(
+   auto target_path = std::string(StripDosDevicesPrefix(
+       util::TranslateAnsiPath(kernel_memory(), object_name)));
+ 
+-  // Enforce that the path is ASCII.
+   if (!IsValidPath(target_path, false)) {
+     return X_STATUS_OBJECT_NAME_INVALID;
+   }
+@@ -594,7 +592,6 @@ dword_result_t NtQueryDirectoryFile_entry(
+   auto file = kernel_state()->object_table()->LookupObject<XFile>(file_handle);
+   auto name = util::TranslateAnsiPath(kernel_memory(), file_name);
+ 
+-  // Enforce that the path is ASCII.
+   if (!IsValidPath(name, true)) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+@@ -652,7 +649,6 @@ dword_result_t NtOpenSymbolicLinkObject_entry(
+   auto target_path = std::string(StripDosDevicesPrefix(
+       util::TranslateAnsiPath(kernel_memory(), object_name)));
+ 
+-  // Enforce that the path is ASCII.
+   if (!IsValidPath(target_path, false)) {
+     return X_STATUS_OBJECT_NAME_INVALID;
+   }
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
+index 8dd36a2..1710801 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io_info.cc
+@@ -267,11 +267,11 @@ dword_result_t NtSetInformationFile_entry(
+     case XFileRenameInformation: {
+       auto info = info_ptr.as<X_FILE_RENAME_INFORMATION*>();
+       // Compute path, possibly attrs relative.
+-      std::filesystem::path target_path = std::string(StripDosDevicesPrefix(
++      std::filesystem::path target_path = xe::to_path(StripDosDevicesPrefix(
+           util::TranslateAnsiPath(kernel_memory(), &info->ansi_string)));
+ 
+       // Place IsValidPath in path from where it can be accessed everywhere
+-      if (!IsValidPath(target_path.string(), false)) {
++      if (!IsValidPath(xe::path_to_utf8(target_path), false)) {
+         return X_STATUS_OBJECT_NAME_INVALID;
+       }
+ 
+diff --git a/src/xenia/kernel/xfile.cc b/src/xenia/kernel/xfile.cc
+index fd1fc5a..fc0370e 100644
+--- a/src/xenia/kernel/xfile.cc
++++ b/src/xenia/kernel/xfile.cc
+@@ -14,6 +14,7 @@
+ #include "xenia/vfs/virtual_file_system.h"
+ 
+ #include "xenia/base/byte_stream.h"
++#include "xenia/base/string.h"
+ #include "xenia/kernel/kernel_state.h"
+ 
+ namespace xe {
+@@ -84,7 +85,8 @@ X_STATUS XFile::QueryDirectory(X_FILE_DIRECTORY_INFORMATION* out_info,
+   entry->update();
+ 
+   auto end = reinterpret_cast<uint8_t*>(out_info) + length;
+-  const auto& entry_name = entry->name();
++  // UCL: as the title will name it (see TranslateAnsiPath).
++  const std::string entry_name = xe::utf8_to_win1252(entry->name());
+   if (reinterpret_cast<uint8_t*>(&out_info->file_name[0]) + entry_name.size() >
+       end) {
+     assert_always("Buffer overflow?");
+diff --git a/src/xenia/kernel/xfile.h b/src/xenia/kernel/xfile.h
+index 6c49015..d257514 100644
+--- a/src/xenia/kernel/xfile.h
++++ b/src/xenia/kernel/xfile.h
+@@ -93,7 +93,8 @@ static bool IsValidPath(const std::string_view s, bool is_pattern) {
+   // TODO(gibbed): validate path components individually
+   bool got_asterisk = false;
+   for (const auto& c : s) {
+-    if (c <= 31 || c >= 127) {
++    // UCL: from 128 on they are parts of UTF-8 characters.
++    if (static_cast<uint8_t>(c) <= 31 || c == 127) {
+       return false;
+     }
+     if (got_asterisk) {
+diff --git a/src/xenia/vfs/devices/host_path_entry.cc b/src/xenia/vfs/devices/host_path_entry.cc
+index dde66c4..7e81f8f 100644
+--- a/src/xenia/vfs/devices/host_path_entry.cc
++++ b/src/xenia/vfs/devices/host_path_entry.cc
+@@ -125,15 +125,16 @@ bool HostPathEntry::DeleteEntryInternal(Entry* entry) {
+ void HostPathEntry::RenameEntryInternal(
+     const std::vector<std::string_view>& path_parts) {
+   const std::string relative_path = xe::utf8::join_paths(path_parts);
+-  const std::string new_host_path_ = xe::utf8::join_paths(
++  const std::filesystem::path new_host_path_ = xe::to_path(xe::utf8::join_paths(
+       xe::path_to_utf8(static_cast<HostPathDevice*>(device_)->host_path()),
+-      relative_path);
++      relative_path));
+ 
+   std::error_code ec;
+   std::filesystem::rename(host_path_, new_host_path_, ec);
+   if (ec) {
+     XELOGE("RenameEntryInternal: Failed to rename '{}' to '{}': {}",
+-           xe::path_to_utf8(host_path_), new_host_path_, ec.message());
++           xe::path_to_utf8(host_path_), xe::path_to_utf8(new_host_path_),
++           ec.message());
+     return;
+   }
+   host_path_ = new_host_path_;
+diff --git a/src/xenia/vfs/devices/host_path_file.cc b/src/xenia/vfs/devices/host_path_file.cc
+index 650dfd7..3306761 100644
+--- a/src/xenia/vfs/devices/host_path_file.cc
++++ b/src/xenia/vfs/devices/host_path_file.cc
+@@ -23,6 +23,9 @@ HostPathFile::~HostPathFile() = default;
+ 
+ void HostPathFile::Destroy() {
+   Entry* entry = entry_;
++  // UCL: Windows may look through what was written now, and that must not hold
++  // up all others.
++  file_handle_.reset();
+   auto global_lock = xe::global_critical_region::AcquireDirect();
+   delete this;
+ 
+diff --git a/src/xenia/vfs/virtual_file_system.cc b/src/xenia/vfs/virtual_file_system.cc
+index 298bb96..7c8f671 100644
+--- a/src/xenia/vfs/virtual_file_system.cc
++++ b/src/xenia/vfs/virtual_file_system.cc
+@@ -150,7 +150,8 @@ Entry* VirtualFileSystem::ResolvePath(const std::string_view path) {
+   if (!device) {
+     // Supress logging the error for ShaderDumpxe:\CompareBackEnds as this is
+     // not an actual problem nor something we care about.
+-    if (path != "ShaderDumpxe:\\CompareBackEnds") {
++    // UCL: nor for an empty path, which 573607E4 tries to delete all the time.
++    if (path != "ShaderDumpxe:\\CompareBackEnds" && !path.empty()) {
+       XELOGE("ResolvePath({}) failed - device not found", path);
+     }
+     return nullptr;
