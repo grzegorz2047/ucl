@@ -2205,6 +2205,7 @@ unsafe fn argument_order_buffer(list: &ID3D12GraphicsCommandList) -> Option<ID3D
         return None;
     }
     let b = b?;
+    super::super::real::claim_committed_default(b.as_raw() as usize, super::super::real::CommittedOwner::InternalHelper);
     *g = Some((dev.as_raw() as usize, b.clone()));
     Some(b)
 }

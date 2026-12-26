@@ -1938,12 +1938,16 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
         ..Default::default()
     };
     let mut buf: Option<ID3D12Resource> = None;
-    let create_res = dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf);
+    let create_res = super::title_textures::own_work(|| {
+        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
+    });
     let create_res = match create_res {
         Err(err) if err.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
             let _ = drain_free();
             super::vram::reclaim_under_pressure_for(dev.as_raw());
-            dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
+            super::title_textures::own_work(|| {
+                dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
+            })
         }
         other => other,
     };

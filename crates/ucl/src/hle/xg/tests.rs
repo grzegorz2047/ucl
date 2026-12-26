@@ -343,3 +343,43 @@ fn the_plane_distance_in_the_callers_code_decides_its_layout() {
     assert_eq!(layout_for_caller(false), XgLayout::Era, "no title module on the stack");
     assert_eq!(layout_for_caller(true), XgLayout::Xb1);
 }
+
+#[test]
+fn mip_byte_ranges_covers_all_layers_of_6_layer_10_mip_bc6h_cubemap() {
+    let mut d = [0u8; 0x38];
+    d[0..4].copy_from_slice(&3u32.to_le_bytes()); // TEXTURE2D
+    d[0x10..0x18].copy_from_slice(&512u64.to_le_bytes());
+    d[0x18..0x1C].copy_from_slice(&512u32.to_le_bytes());
+    d[0x1C..0x1E].copy_from_slice(&6u16.to_le_bytes()); // 6 layers
+    d[0x1E..0x20].copy_from_slice(&10u16.to_le_bytes()); // 10 mips
+    d[0x20..0x24].copy_from_slice(&95u32.to_le_bytes()); // DXGI_FORMAT_BC6H_UF16
+    d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+    let tex = Texture::new(&d).expect("6L 10M BC6H texture");
+    let total = tex.size();
+    let r0 = tex.mip_byte_ranges(0);
+    assert_eq!(r0.len(), 6, "one range per cubemap layer");
+    let slice_bytes = tex.texels().unwrap().chain.slice_bytes as u64;
+    for (layer, &(off, len)) in r0.iter().enumerate() {
+        assert_eq!(off, layer as u64 * slice_bytes + tex.mip_offset(0));
+        assert!(len > 0 && off + len <= total);
+    }
+    let m0_sum: u64 = r0.iter().map(|&(_, l)| l).sum();
+    let m9_sum: u64 = tex.mip_byte_ranges(9).iter().map(|&(_, l)| l).sum();
+    assert!(m0_sum > m9_sum && m9_sum > 0);
+    assert!(tex.mip_byte_ranges(10).is_empty());
+
+    // 3D volumes are not modelled for per-mip ranges and return empty.
+    let mut d3 = [0u8; 0x38];
+    d3[0..4].copy_from_slice(&4u32.to_le_bytes()); // TEXTURE3D
+    d3[0x10..0x18].copy_from_slice(&32u64.to_le_bytes());
+    d3[0x18..0x1C].copy_from_slice(&32u32.to_le_bytes());
+    d3[0x1C..0x1E].copy_from_slice(&8u16.to_le_bytes()); // depth = 8
+    d3[0x1E..0x20].copy_from_slice(&3u16.to_le_bytes()); // 3 mips
+    d3[0x20..0x24].copy_from_slice(&28u32.to_le_bytes()); // R8G8B8A8_UNORM
+    d3[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+    d3[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+    let tex3d = Texture::new(&d3).expect("3D texture");
+    assert!(tex3d.mip_byte_ranges(0).is_empty());
+    assert!(tex3d.mip_byte_ranges(1).is_empty());
+}

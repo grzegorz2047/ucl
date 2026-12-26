@@ -2013,7 +2013,7 @@ use descriptor_heaps::*;
 
 mod views;
 use views::*;
-pub(super) use views::{dev_create_sampler_x, stage_aligned_cbv, trace_buffer_uav_clear};
+pub(super) use views::{aligned_cbv_ring_stats_for, dev_create_sampler_x, stage_aligned_cbv, trace_buffer_uav_clear};
 pub(super) use views::view_at::{
     HARD_PRESSURE_SWEEP_BATCH_LIMIT as VIEW_AT_HARD_SWEEP_BATCH,
     PinFlags as ViewAtPinFlags, active as view_at_release_active,
@@ -2048,9 +2048,9 @@ pub(super) use placement::{insert_uma_buffer, set_test_buffer_delta, set_test_co
 mod resource_calls;
 mod title_width;
 use resource_calls::*;
-pub(super) use resource_calls::{CommittedOwner, claim_committed_default, committed_default_bytes_for, committed_default_bytes_of, committed_default_entries_pair, live_pc_buffer_room, live_pc_buffer_room_in_mirror, live_pc_buffer_room_in_uma, note_mirror_va_range, note_title_address, resource_ending, title_address};
+pub(super) use resource_calls::{CommittedOwner, claim_committed_default, committed_default_bytes_for, committed_default_bytes_of, committed_default_entries_pair, committed_default_stats_for, committed_non_default_stats_for, exclude_committed_non_default, live_pc_buffer_room, live_pc_buffer_room_in_mirror, live_pc_buffer_room_in_uma, note_mirror_va_range, note_title_address, resource_ending, title_address};
 #[cfg(test)]
-pub(super) use resource_calls::{ForceCommittedTrackingGuard, TestPcBufferVaGuard, depth_twin_bytes_for, note_committed_default_for_test, other_committed_default_bytes_for, pc_buffer_va_count_for_test, pc_buffer_va_in_mirror_count_for_test, pc_buffer_va_in_uma_count_for_test, pc_buffer_va_mirror_range_count_for_test, pc_buffer_va_test_replace_and_forget_stale, set_test_res_release_after_pending_gate, set_test_res_release_before_pending_gate, take_committed_default_for_test, test_res_release_concurrent_last_leaves_scratch_pending, test_res_release_non_last_removes, test_res_release_stale_ticket};
+pub(super) use resource_calls::{ForceCommittedTrackingGuard, TestPcBufferVaGuard, depth_twin_bytes_for, note_committed_default_for_test, note_committed_non_default_for_test, other_committed_default_bytes_for, pc_buffer_va_count_for_test, pc_buffer_va_in_mirror_count_for_test, pc_buffer_va_in_uma_count_for_test, pc_buffer_va_mirror_range_count_for_test, pc_buffer_va_test_replace_and_forget_stale, set_test_res_release_after_pending_gate, set_test_res_release_before_pending_gate, take_committed_default_for_test, take_committed_non_default_for_test, test_res_release_concurrent_last_leaves_scratch_pending, test_res_release_non_last_removes, test_res_release_stale_ticket};
 
 #[cfg(test)]
 pub(super) fn placing_uma_buffer_for_test<R>(f: impl FnOnce() -> R) -> R {
@@ -3577,6 +3577,9 @@ creator!(dev_create_heap_pc, "CreateHeap", Kind::Heap, [a1]);
 
 mod heaps;
 use heaps::*;
+pub(super) use heaps::title_heap_stats_for;
+#[cfg(test)]
+pub(super) use heaps::{forget_tracked_heap_for_test, note_tracked_heap_for_test};
 creator!(dev_create_heap1_pc, "CreateHeap1", Kind::Heap, [a1, a2]);
 
 creator!(dev_create_fence_pc, "CreateFence", Kind::Fence, [a1, a2]);

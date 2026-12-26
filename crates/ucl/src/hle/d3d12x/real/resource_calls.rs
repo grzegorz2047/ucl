@@ -310,16 +310,17 @@ pub(in crate::hle::d3d12x) enum CommittedOwner {
     TwoPass = 3,
     SplitScratch = 4,
     LetGo = 5,
+    InternalHelper = 6,
 }
 
-const COMMITTED_OWNER_COUNT: usize = 6;
+const COMMITTED_OWNER_COUNT: usize = 7;
 
 #[derive(Default)]
 struct CommittedDefaultTracker {
     /// adopted committed DEFAULT resource raw ptr -> (device raw ptr, PC allocation bytes, owner)
     by_res: HashMap<usize, (usize, u64, CommittedOwner)>,
-    /// device raw ptr -> live bytes per `CommittedOwner`
-    by_dev: HashMap<usize, [u64; COMMITTED_OWNER_COUNT]>,
+    /// device raw ptr -> live `(bytes, count)` per `CommittedOwner`
+    by_dev: HashMap<usize, [(u64, u64); COMMITTED_OWNER_COUNT]>,
 }
 
 impl CommittedDefaultTracker {
@@ -331,7 +332,8 @@ impl CommittedDefaultTracker {
             self.sub_dev(old_dev, old_owner, old_bytes);
         }
         let buckets = self.by_dev.entry(dev).or_default();
-        buckets[owner as usize] = buckets[owner as usize].saturating_add(bytes);
+        buckets[owner as usize].0 = buckets[owner as usize].0.saturating_add(bytes);
+        buckets[owner as usize].1 = buckets[owner as usize].1.saturating_add(1);
     }
 
     fn claim(&mut self, res: usize, new_owner: CommittedOwner) -> u64 {
@@ -341,7 +343,8 @@ impl CommittedDefaultTracker {
         if old_owner != new_owner {
             self.sub_dev(dev, old_owner, bytes);
             let buckets = self.by_dev.entry(dev).or_default();
-            buckets[new_owner as usize] = buckets[new_owner as usize].saturating_add(bytes);
+            buckets[new_owner as usize].0 = buckets[new_owner as usize].0.saturating_add(bytes);
+            buckets[new_owner as usize].1 = buckets[new_owner as usize].1.saturating_add(1);
             self.by_res.insert(res, (dev, bytes, new_owner));
         }
         bytes
@@ -355,8 +358,47 @@ impl CommittedDefaultTracker {
 
     fn sub_dev(&mut self, dev: usize, owner: CommittedOwner, bytes: u64) {
         if let Some(buckets) = self.by_dev.get_mut(&dev) {
-            buckets[owner as usize] = buckets[owner as usize].saturating_sub(bytes);
-            if *buckets == [0; COMMITTED_OWNER_COUNT] {
+            buckets[owner as usize].0 = buckets[owner as usize].0.saturating_sub(bytes);
+            buckets[owner as usize].1 = buckets[owner as usize].1.saturating_sub(1);
+            if *buckets == [(0, 0); COMMITTED_OWNER_COUNT] {
+                self.by_dev.remove(&dev);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CommittedNonDefaultTracker {
+    /// adopted committed non-DEFAULT resource raw ptr -> (device raw ptr, bytes)
+    by_res: HashMap<usize, (usize, u64)>,
+    /// device raw ptr -> live `(bytes, count)`
+    by_dev: HashMap<usize, (u64, u64)>,
+}
+
+impl CommittedNonDefaultTracker {
+    fn insert(&mut self, res: usize, dev: usize, bytes: u64) {
+        if res == 0 || dev == 0 || bytes == 0 {
+            return;
+        }
+        if let Some((old_dev, old_bytes)) = self.by_res.insert(res, (dev, bytes)) {
+            self.sub_dev(old_dev, old_bytes);
+        }
+        let slot = self.by_dev.entry(dev).or_default();
+        slot.0 = slot.0.saturating_add(bytes);
+        slot.1 = slot.1.saturating_add(1);
+    }
+
+    fn take(&mut self, res: usize) -> Option<(usize, u64)> {
+        let (dev, bytes) = self.by_res.remove(&res)?;
+        self.sub_dev(dev, bytes);
+        Some((dev, bytes))
+    }
+
+    fn sub_dev(&mut self, dev: usize, bytes: u64) {
+        if let Some(slot) = self.by_dev.get_mut(&dev) {
+            slot.0 = slot.0.saturating_sub(bytes);
+            slot.1 = slot.1.saturating_sub(1);
+            if *slot == (0, 0) {
                 self.by_dev.remove(&dev);
             }
         }
@@ -365,10 +407,12 @@ impl CommittedDefaultTracker {
 
 static COMMITTED_DEFAULT: Mutex<Option<CommittedDefaultTracker>> = Mutex::new(None);
 static COMMITTED_DEFAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static COMMITTED_NON_DEFAULT: Mutex<Option<CommittedNonDefaultTracker>> = Mutex::new(None);
+static COMMITTED_NON_DEFAULT_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static FORCE_COMMITTED_TRACKING_FOR_TEST: AtomicBool = AtomicBool::new(false);
 
-fn committed_tracking_enabled() -> bool {
+pub(super) fn committed_tracking_enabled() -> bool {
     #[cfg(test)]
     if FORCE_COMMITTED_TRACKING_FOR_TEST.load(Ordering::Acquire) {
         return true;
@@ -396,15 +440,17 @@ impl Drop for ForceCommittedTrackingGuard {
     }
 }
 
-/// Record an adopted committed DEFAULT resource's PC allocation size (queried once at creation,
-/// only when the periodic memory report is enabled).
+/// Record an adopted committed resource's PC allocation size (queried once at creation,
+/// only when the periodic memory report is enabled). `DEFAULT` goes into `COMMITTED_DEFAULT`
+/// (owner `Other` until claimed); `UPLOAD`/`READBACK`/`CUSTOM`/`GPU_UPLOAD` go into
+/// `COMMITTED_NON_DEFAULT` (unless excluded by `track_live_l0_resource`).
 pub(super) unsafe fn note_adopted_committed_resource(dev_raw: *mut c_void, res_raw: *mut c_void) {
     if !committed_tracking_enabled() || dev_raw.is_null() || res_raw.is_null() || !is_adopted(res_raw) {
         return;
     }
     let Some(res) = ID3D12Resource::from_raw_borrowed(&res_raw) else { return };
     let mut props = D3D12_HEAP_PROPERTIES::default();
-    if res.GetHeapProperties(Some(&mut props), None).is_err() || props.Type != D3D12_HEAP_TYPE_DEFAULT {
+    if res.GetHeapProperties(Some(&mut props), None).is_err() {
         return;
     }
     let desc = res.GetDesc();
@@ -416,6 +462,15 @@ pub(super) unsafe fn note_adopted_committed_resource(dev_raw: *mut c_void, res_r
         if sz == u64::MAX { 0 } else { sz }
     };
     if bytes == 0 {
+        return;
+    }
+    if props.Type != D3D12_HEAP_TYPE_DEFAULT {
+        COMMITTED_NON_DEFAULT_ACTIVE.store(true, Ordering::Release);
+        COMMITTED_NON_DEFAULT
+            .lock()
+            .unwrap()
+            .get_or_insert_with(CommittedNonDefaultTracker::default)
+            .insert(res_raw as usize, dev_raw as usize, bytes);
         return;
     }
     // what a memory report's "other committed DEFAULT" is made of: the large ones, the first of them
@@ -474,6 +529,48 @@ fn take_committed_default(res: usize) -> Option<(usize, u64)> {
     COMMITTED_DEFAULT.lock().unwrap().as_mut().and_then(|t| t.take(res))
 }
 
+/// Remove a resource from `COMMITTED_NON_DEFAULT` (called on final release or when promoted into
+/// `L0 spilled textures` so it is never double-counted).
+pub(in crate::hle::d3d12x) fn exclude_committed_non_default(res: usize) {
+    if res == 0 || !COMMITTED_NON_DEFAULT_ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(t) = COMMITTED_NON_DEFAULT.lock().unwrap().as_mut() {
+        t.take(res);
+    }
+}
+
+/// Live `(bytes, count)` of adopted committed non-DEFAULT resources for `device`.
+pub(in crate::hle::d3d12x) fn committed_non_default_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 || !COMMITTED_NON_DEFAULT_ACTIVE.load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    COMMITTED_NON_DEFAULT
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|t| t.by_dev.get(&device).copied())
+        .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn note_committed_non_default_for_test(res: usize, dev: usize, bytes: u64) {
+    COMMITTED_NON_DEFAULT_ACTIVE.store(true, Ordering::Release);
+    COMMITTED_NON_DEFAULT
+        .lock()
+        .unwrap()
+        .get_or_insert_with(CommittedNonDefaultTracker::default)
+        .insert(res, dev, bytes);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn take_committed_non_default_for_test(res: usize) -> Option<(usize, u64)> {
+    if !COMMITTED_NON_DEFAULT_ACTIVE.load(Ordering::Acquire) {
+        return None;
+    }
+    COMMITTED_NON_DEFAULT.lock().unwrap().as_mut().and_then(|t| t.take(res))
+}
+
 #[cfg(test)]
 pub(in crate::hle::d3d12x) fn note_committed_default_for_test(res: usize, dev: usize, bytes: u64) {
     COMMITTED_DEFAULT_ACTIVE.store(true, Ordering::Release);
@@ -489,17 +586,22 @@ pub(in crate::hle::d3d12x) fn take_committed_default_for_test(res: usize) -> Opt
     take_committed_default(res)
 }
 
-/// Live video-memory bytes of adopted committed DEFAULT resources currently in `owner` for `device`.
-pub(in crate::hle::d3d12x) fn committed_default_bytes_for(device: usize, owner: CommittedOwner) -> u64 {
+/// Live `(bytes, count)` of adopted committed DEFAULT resources currently in `owner` for `device`.
+pub(in crate::hle::d3d12x) fn committed_default_stats_for(device: usize, owner: CommittedOwner) -> (u64, u64) {
     if device == 0 || !COMMITTED_DEFAULT_ACTIVE.load(Ordering::Acquire) {
-        return 0;
+        return (0, 0);
     }
     COMMITTED_DEFAULT
         .lock()
         .unwrap()
         .as_ref()
         .and_then(|t| t.by_dev.get(&device).map(|b| b[owner as usize]))
-        .unwrap_or(0)
+        .unwrap_or((0, 0))
+}
+
+/// Live video-memory bytes of adopted committed DEFAULT resources currently in `owner` for `device`.
+pub(in crate::hle::d3d12x) fn committed_default_bytes_for(device: usize, owner: CommittedOwner) -> u64 {
+    committed_default_stats_for(device, owner).0
 }
 
 /// Snapshot `(TrackedSampledTexture, Other)` adopted committed DEFAULT entries `(res, bytes)` on
@@ -731,6 +833,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             super::super::sparse::forget_buffer(this as usize);
         }
         committed_default = take_committed_default(this as usize);
+        exclude_committed_non_default(this as usize);
         if !held {
             super::super::vram::forget_committed_texture(this as usize);
         } else {
@@ -796,6 +899,7 @@ pub(super) unsafe extern "system" fn res_release(this: *mut c_void) -> u32 {
             dispatch_chain::scratch_gone_after(bytes);
         }
         if let Some((r, _, _)) = deferred_real {
+            super::super::vram::forget_retiring_deferred_fallback(r.as_raw() as usize);
             super::super::small_tex::gone(r.as_raw() as usize);
             drop(r);
         }

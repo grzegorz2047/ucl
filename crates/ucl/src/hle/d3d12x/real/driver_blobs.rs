@@ -281,13 +281,22 @@ fn skip_disk_admission(wine: bool, total: Option<u64>, pressure: bool) -> bool {
 }
 
 /// Poll from the existing two-second PSO worker, never from a draw or a RAM report.
+///
+/// `UCL_RECLAIM_EXPIRED_SHADERS=1` sweeps expired weak shader-blob entries on every poll
+/// regardless of `driver_blob_pressure()` (on PS5, Wine's 1024 MiB `ullAvailPhys` floor keeps
+/// `pressure == false`). Persisted driver-blob reclaim still respects `pressure` and
+/// `DRIVER_BLOB_IDLE_MS`.
 pub(in crate::hle::d3d12x) fn reclaim_idle_driver_blobs() {
     static EXPIRED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let sweep = *EXPIRED.get_or_init(|| std::env::var("UCL_RECLAIM_EXPIRED_SHADERS").as_deref() == Ok("1"));
     let reclaim = driver_blob_reclaim_enabled();
     if !sweep && !reclaim { return; }
     let pressure = driver_blob_pressure();
-    if sweep && pressure {
+    reclaim_idle_driver_blobs_with(sweep, reclaim, pressure);
+}
+
+fn reclaim_idle_driver_blobs_with(sweep: bool, reclaim: bool, pressure: bool) {
+    if sweep {
         super::owned_desc::reclaim_expired_shader_blobs();
     }
     if !reclaim { return; }

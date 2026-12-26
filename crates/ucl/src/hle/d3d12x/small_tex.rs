@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -1063,6 +1063,8 @@ unsafe fn init_zero_state(dev: &ID3D12Device, dev_key: usize) -> Result<ZeroStat
         .get_or_insert_with(HashMap::new)
         .insert(dev_key, (upload_q_raw, fence.clone(), init_val));
     SMALL_TEX_ZERO_VAL.fetch_max(init_val, Ordering::Release);
+    ZERO_STATE_DEV.store(dev_key, Ordering::Release);
+    ZERO_STATE_BYTES.store(ZERO_BUF_BYTES, Ordering::Release);
     Ok(ZeroState { upload_q, fence, zero_buf, ring, retired_ring: Vec::new() })
 }
 
@@ -1335,7 +1337,7 @@ unsafe fn reserve_small_tex_units(
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
         };
         let mut heap: Option<ID3D12Heap> = None;
-        dev.CreateHeap(&l0_hd, &mut heap).ok()?;
+        super::title_textures::own_work(|| dev.CreateHeap(&l0_hd, &mut heap)).ok()?;
         let heap = heap?;
         super::residency_priority::set_heap(dev, &heap, super::residency_priority::ResidencyTier::Low);
         Some(heap)
@@ -1378,7 +1380,7 @@ unsafe fn reserve_small_tex_units(
                 None
             };
             let mut heap: Option<ID3D12Heap> = None;
-            dev.CreateHeap(&l1_hd, &mut heap).ok()?;
+            super::title_textures::own_work(|| dev.CreateHeap(&l1_hd, &mut heap)).ok()?;
             let heap = heap?;
             if let Some(res) = budget_reservation {
                 res.commit(heap_bytes);
@@ -1602,21 +1604,56 @@ pub(super) fn heap_bytes_total() -> u64 {
     })
 }
 
-/// Total local video-memory (L1) bytes of small-texture heaps currently allocated for `device`.
-pub(super) fn heap_bytes_for(device: usize) -> u64 {
+/// Total local video-memory (L1) bytes and heap count of small-texture heaps for `device`.
+pub(super) fn l1_heap_stats_for(device: usize) -> (u64, u64) {
     if !enabled() || device == 0 {
-        return 0;
+        return (0, 0);
     }
-    POOL.lock().unwrap().as_ref().map_or(0, |pool| {
+    POOL.lock().unwrap().as_ref().map_or((0, 0), |pool| {
         if pool.dev == device {
             pool.heaps
                 .iter()
                 .filter_map(|h| h.as_ref().filter(|ph| !ph.is_l0).map(|ph| ph.bytes))
-                .fold(0u64, u64::saturating_add)
+                .fold((0u64, 0u64), |(b, n), bytes| (b.saturating_add(bytes), n.saturating_add(1)))
         } else {
-            0
+            (0, 0)
         }
     })
+}
+
+/// Total L0 bytes and heap count of small-texture heaps for `device`.
+pub(super) fn l0_heap_stats_for(device: usize) -> (u64, u64) {
+    if !enabled() || device == 0 {
+        return (0, 0);
+    }
+    POOL.lock().unwrap().as_ref().map_or((0, 0), |pool| {
+        if pool.dev == device {
+            pool.heaps
+                .iter()
+                .filter_map(|h| h.as_ref().filter(|ph| ph.is_l0).map(|ph| ph.bytes))
+                .fold((0u64, 0u64), |(b, n), bytes| (b.saturating_add(bytes), n.saturating_add(1)))
+        } else {
+            (0, 0)
+        }
+    })
+}
+
+static ZERO_STATE_DEV: AtomicUsize = AtomicUsize::new(0);
+static ZERO_STATE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Live `zero_buf` (DEFAULT) bytes and count owned by `small_tex`'s `ZeroState` for `device`.
+/// (`src_upload` is dropped after initialization completes.)
+pub(super) fn zero_state_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 || ZERO_STATE_DEV.load(Ordering::Acquire) != device {
+        return (0, 0);
+    }
+    let bytes = ZERO_STATE_BYTES.load(Ordering::Acquire);
+    if bytes > 0 { (bytes, 1) } else { (0, 0) }
+}
+
+/// Total local video-memory (L1) bytes of small-texture heaps currently allocated for `device`.
+pub(super) fn heap_bytes_for(device: usize) -> u64 {
+    l1_heap_stats_for(device).0
 }
 
 /// Snapshot of L1 `small_tex` heaps and live placements on `device`:

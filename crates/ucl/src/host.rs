@@ -636,6 +636,9 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     if let Some(line) = crate::hle::d3d12x::vram::deferred_memory_census() {
                         crate::xlog_info!("{line} (counted in {} ms)", from.elapsed().as_millis());
                     }
+                    if let Some(fb_line) = crate::hle::d3d12x::vram::deferred_fallback_table_line() {
+                        crate::xlog_info!("{fb_line}");
+                    }
                     if let Some(coh_line) = crate::hle::d3d12x::coherent_hot_slices_status_line() {
                         crate::xlog_info!("{coh_line}");
                     }

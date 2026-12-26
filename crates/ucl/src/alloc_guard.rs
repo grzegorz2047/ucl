@@ -239,6 +239,16 @@ pub fn ballast_held() -> bool {
     BALLAST_STATE.load(Ordering::Acquire) == BALLAST_HELD
 }
 
+/// `(base, size)` of the ballast allocation while it is still held (`None` once released or unset).
+pub(crate) fn ballast_range() -> Option<(usize, usize)> {
+    if BALLAST_STATE.load(Ordering::Acquire) != BALLAST_HELD {
+        return None;
+    }
+    let at = BALLAST_AT.load(Ordering::Acquire);
+    let len = BALLAST_LEN.load(Ordering::Relaxed);
+    (at != 0 && len > 0).then_some((at, len))
+}
+
 /// Whether a configured ballast has finished being released in this process (used so callers
 /// outside `LAZY` retry once if another thread just released the ballast moments earlier).
 pub fn ballast_was_released() -> bool {

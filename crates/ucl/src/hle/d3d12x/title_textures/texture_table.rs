@@ -344,6 +344,24 @@ pub(in crate::hle::d3d12x) enum SmallCoverKind {
     Partial = 2,
 }
 
+/// Diagnostic-only classification of a shadowed `!placed` entry that has no live different-range cover (`rev#4390` §1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(in crate::hle::d3d12x) enum SmallNolcKind {
+    /// (a) A live (active) texture with the exact same VA range `[va, end)` exists.
+    SameRangeLive = 0,
+    /// (b) No live overlap, but at least one other shadowed texture overlaps `[va, end)`.
+    ShadowedOnly = 1,
+    /// (c) Neither active nor other shadowed textures overlap `[va, end)`.
+    NothingOverlaps = 2,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) struct SmallNolcDiag {
+    pub(in crate::hle::d3d12x) kind: SmallNolcKind,
+    pub(in crate::hle::d3d12x) in_shadowed_writers: bool,
+}
+
 /// Diagnostic-only cover metadata recorded for a shadowed `!placed` entry (`rev#4222` b).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::hle::d3d12x) struct SmallCoverInfo {
@@ -1525,6 +1543,28 @@ impl Table {
         self.active_overlaps(va, end)
             .into_iter()
             .any(|(ova, ores, oend)| ores != res && (ova != va || oend != end))
+    }
+
+    pub(super) fn classify_nolc(&self, res: usize, va: usize, end: usize) -> SmallNolcDiag {
+        let kind = if self
+            .active_overlaps(va, end)
+            .into_iter()
+            .any(|(ova, ores, oend)| ores != res && ova == va && oend == end)
+        {
+            SmallNolcKind::SameRangeLive
+        } else if self
+            .shadowed_overlaps(va, end)
+            .into_iter()
+            .any(|(_, ores, _)| ores != res)
+        {
+            SmallNolcKind::ShadowedOnly
+        } else {
+            SmallNolcKind::NothingOverlaps
+        };
+        SmallNolcDiag {
+            kind,
+            in_shadowed_writers: self.shadowed_writers.contains(&res),
+        }
     }
 
     pub(super) fn has_newer_different_overlap(&self, res: usize, va: usize, end: usize, my_seq: u64) -> bool {

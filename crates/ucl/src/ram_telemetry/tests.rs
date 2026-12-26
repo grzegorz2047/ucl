@@ -1063,17 +1063,17 @@ fn driver_nocache_heaps_splits_0x404_and_0x204_from_unclassified_other_and_track
     // double-counting UMA windows or sparse CPU copy.
     use crate::hle::d3d12x::memory_report::{Kind, Part};
     let parts = vec![
-        Part { owner: "UMA window", kind: Kind::Commit, bytes: 4096 << 20 },
-        Part { owner: "UMA window", kind: Kind::NonLocal, bytes: 4096 << 20 },
-        Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: 512 << 20 },
-        Part { owner: "target pages", kind: Kind::Video, bytes: 100 << 20 },
-        Part { owner: "target slack incl cooling", kind: Kind::Video, bytes: 20 << 20 },
-        Part { owner: "arenas", kind: Kind::Video, bytes: 64 << 20 },
-        Part { owner: "sparse tiles", kind: Kind::Video, bytes: 200 << 20 },
-        Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: 300 << 20 },
-        Part { owner: "small-texture heaps", kind: Kind::Video, bytes: 32 << 20 },
-        Part { owner: "L0 spilled textures", kind: Kind::NonLocal, bytes: 48 << 20 },
-        Part { owner: "texture upload staging", kind: Kind::NonLocal, bytes: 16 << 20 },
+        Part::new("UMA window", Kind::Commit, 4096 << 20),
+        Part::new("UMA window", Kind::NonLocal, 4096 << 20),
+        Part::new("sparse CPU copy", Kind::Commit, 512 << 20),
+        Part::new("target pages", Kind::Video, 100 << 20),
+        Part::new("target slack incl cooling", Kind::Video, 20 << 20),
+        Part::new("arenas", Kind::Video, 64 << 20),
+        Part::new("sparse tiles", Kind::Video, 200 << 20),
+        Part::new("tracked committed sampled textures", Kind::Video, 300 << 20),
+        Part::new("small-texture heaps", Kind::Video, 32 << 20),
+        Part::new("L0 spilled textures", Kind::NonLocal, 48 << 20),
+        Part::new("texture upload staging", Kind::NonLocal, 16 << 20),
     ];
     let heaps = D3d12TrackedHeaps::from_memory_report_parts(&parts);
     assert_eq!(heaps.vram_target_pools_bytes, 120 << 20);

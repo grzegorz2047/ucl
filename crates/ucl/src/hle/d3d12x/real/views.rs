@@ -736,6 +736,17 @@ unsafe impl Send for AlignedCbvRing {}
 
 static ALIGNED_CBV_RING: Mutex<Option<AlignedCbvRing>> = Mutex::new(None);
 static ALIGNED_CBV_CUR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ALIGNED_CBV_RING_DEV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static ALIGNED_CBV_RING_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Live `(bytes, count)` of the 64 MiB raw PC aligned CBV UPLOAD ring on `device`.
+pub(in crate::hle::d3d12x) fn aligned_cbv_ring_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 || ALIGNED_CBV_RING_DEV.load(Ordering::Acquire) != device {
+        return (0, 0);
+    }
+    let bytes = ALIGNED_CBV_RING_BYTES.load(Ordering::Acquire);
+    if bytes > 0 { (bytes, 1) } else { (0, 0) }
+}
 
 /// Where the CPU has the `len` bytes at `va`: `(address, offset in them, bytes)`, cut where a
 /// 64 KiB page of a GPU view ends and the next lies elsewhere for the CPU (`cpu_at`).
@@ -833,6 +844,8 @@ pub(in crate::hle::d3d12x) unsafe fn stage_aligned_cbv(this: *mut c_void, consol
                 let range = D3D12_RANGE { Begin: 0, End: 0 };
                 if r.Map(0, Some(&range), Some(&mut mapped)).is_ok() && !mapped.is_null() {
                     let gpu = r.GetGPUVirtualAddress();
+                    ALIGNED_CBV_RING_DEV.store(this as usize, Ordering::Release);
+                    ALIGNED_CBV_RING_BYTES.store(RING_CAP as u64, Ordering::Release);
                     *g = Some(AlignedCbvRing {
                         _res: r,
                         cpu: mapped as *mut u8,

@@ -417,6 +417,9 @@ unsafe fn place_on_pages_reason(
                             touch_mask: 0,
                             min_srv_mip: None,
                             whole_upload_due: false,
+                            fallback_reason: None,
+                            fallback_uploaded: false,
+                            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
                         },
                     );
                     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1873,6 +1876,9 @@ mod placement_drop_tests {
                         touch_mask: 0,
                         min_srv_mip: None,
                         whole_upload_due: false,
+                        fallback_reason: None,
+                        fallback_uploaded: false,
+                        fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
                     },
                 );
                 DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

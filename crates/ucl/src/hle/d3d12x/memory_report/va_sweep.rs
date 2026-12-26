@@ -58,6 +58,43 @@ pub struct AllocationBaseSummary {
     pub whole: Option<(usize, usize)>,
 }
 
+/// Number of exhaustive size buckets for unknown private allocation bases.
+pub const UNKNOWN_SIZE_BUCKETS: usize = 9;
+
+const UNKNOWN_SIZE_LABELS: [&str; UNKNOWN_SIZE_BUCKETS] = [
+    ">=64M", "32-64M", "16-32M", "8-16M", "4-8M", "1-4M", "256K-1M", "64-256K", "<64K",
+];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SizeBucket {
+    pub count: usize,
+    pub bytes: u64,
+}
+
+fn unknown_size_bucket(bytes: u64) -> usize {
+    const M: u64 = 1 << 20;
+    const K: u64 = 1 << 10;
+    if bytes >= 64 * M {
+        0
+    } else if bytes >= 32 * M {
+        1
+    } else if bytes >= 16 * M {
+        2
+    } else if bytes >= 8 * M {
+        3
+    } else if bytes >= 4 * M {
+        4
+    } else if bytes >= M {
+        5
+    } else if bytes >= 256 * K {
+        6
+    } else if bytes >= 64 * K {
+        7
+    } else {
+        8
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OtherMemorySweep {
     pub elapsed_ms: u64,
@@ -72,22 +109,29 @@ pub struct OtherMemorySweep {
     pub va_reserve_private: u64,
     pub va_reserve_mapped: u64,
     pub va_reserve_image: u64,
+    pub title_window: u64,
     pub uma_committed: u64,
     pub uma_sparse: u64,
     pub uma_other_aperture: u64,
     pub kernelx_gpu_fallback: u64,
     pub kernelx_cpu_plain: u64,
     pub kernelx_phys_pool: u64,
+    pub program_image: u64,
+    pub audio: u64,
+    pub ballast: u64,
     pub unknown_private: u64,
     pub unknown_priv_rw: u64,
     pub unknown_priv_rw_wc: u64,
     pub unknown_priv_rx: u64,
     pub unknown_priv_ro: u64,
     pub unknown_priv_other: u64,
+    pub unknown_priv_by_size: [SizeBucket; UNKNOWN_SIZE_BUCKETS],
     pub unknown_private_base_count: usize,
     pub top_unknown_bases: Vec<AllocationBaseSummary>,
     pub top_mapped_bases: Vec<AllocationBaseSummary>,
     pub heaps: HeapSummaryReport,
+    pub thread_count: Option<u32>,
+    pub xmem_live_bytes: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,12 +146,16 @@ pub(crate) struct RawVaRegion {
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct KnownRanges {
+    pub title_window: Vec<(usize, usize)>,
     pub uma_committed: Vec<(usize, usize)>,
     pub uma_sparse: Vec<(usize, usize)>,
     pub uma_aperture: Vec<(usize, usize)>,
     pub kernelx_gpu_fallback: Vec<(usize, usize)>,
     pub kernelx_cpu_plain: Vec<(usize, usize)>,
     pub kernelx_phys_pool: Vec<(usize, usize)>,
+    pub program_image: Vec<(usize, usize)>,
+    pub audio: Vec<(usize, usize)>,
+    pub ballast: Vec<(usize, usize)>,
 }
 
 /// Normalize `(base, len)` ranges into sorted, non-overlapping `[start, end)` half-open intervals.
@@ -219,12 +267,16 @@ pub(super) fn classify_va_regions(
     known: &KnownRanges,
     heap_roots: &HashSet<usize>,
 ) -> OtherMemorySweep {
+    let title_window_iv = merge_intervals(&known.title_window);
     let uma_committed_iv = merge_intervals(&known.uma_committed);
     let uma_sparse_iv = merge_intervals(&known.uma_sparse);
     let uma_aperture_iv = merge_intervals(&known.uma_aperture);
     let gpu_fb_iv = merge_intervals(&known.kernelx_gpu_fallback);
     let cpu_plain_iv = merge_intervals(&known.kernelx_cpu_plain);
     let phys_pool_iv = merge_intervals(&known.kernelx_phys_pool);
+    let program_image_iv = merge_intervals(&known.program_image);
+    let audio_iv = merge_intervals(&known.audio);
+    let ballast_iv = merge_intervals(&known.ballast);
 
     let mut sweep = OtherMemorySweep::default();
     let mut unknown_by_base: BTreeMap<usize, BaseAccumulator> = BTreeMap::new();
@@ -262,6 +314,10 @@ pub(super) fn classify_va_regions(
                 sweep.va_commit_private = sweep.va_commit_private.saturating_add(bytes);
                 let end = reg.base.saturating_add(reg.size);
                 let rem = vec![(reg.base, end)];
+                // Split title_window BEFORE uma_committed so the coherent window is partitioned
+                // cleanly with zero double-counting.
+                let (ov, rem) = split_against_mask(&rem, &title_window_iv);
+                sweep.title_window = sweep.title_window.saturating_add(ov);
                 let (ov, rem) = split_against_mask(&rem, &uma_committed_iv);
                 sweep.uma_committed = sweep.uma_committed.saturating_add(ov);
                 let (ov, rem) = split_against_mask(&rem, &uma_sparse_iv);
@@ -274,6 +330,12 @@ pub(super) fn classify_va_regions(
                 sweep.kernelx_cpu_plain = sweep.kernelx_cpu_plain.saturating_add(ov);
                 let (ov, rem) = split_against_mask(&rem, &phys_pool_iv);
                 sweep.kernelx_phys_pool = sweep.kernelx_phys_pool.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &program_image_iv);
+                sweep.program_image = sweep.program_image.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &audio_iv);
+                sweep.audio = sweep.audio.saturating_add(ov);
+                let (ov, rem) = split_against_mask(&rem, &ballast_iv);
+                sweep.ballast = sweep.ballast.saturating_add(ov);
 
                 let unknown_bytes: u64 = rem.iter().map(|&(s, e)| (e - s) as u64).sum();
                 if unknown_bytes > 0 {
@@ -301,6 +363,11 @@ pub(super) fn classify_va_regions(
     }
 
     sweep.unknown_private_base_count = unknown_by_base.len();
+    for acc in unknown_by_base.values() {
+        let bucket = &mut sweep.unknown_priv_by_size[unknown_size_bucket(acc.committed)];
+        bucket.count = bucket.count.saturating_add(1);
+        bucket.bytes = bucket.bytes.saturating_add(acc.committed);
+    }
     let mut top_unknown: Vec<AllocationBaseSummary> = unknown_by_base
         .into_iter()
         .map(|(alloc_base, acc)| AllocationBaseSummary {
@@ -436,6 +503,7 @@ pub(crate) fn snapshot_va_regions() -> Vec<RawVaRegion> {
 
 fn snapshot_known_ranges() -> KnownRanges {
     let mut known = KnownRanges::default();
+    known.title_window = crate::hle::kernelx::title_coherent_all_ranges();
     if let Some(u) = crate::gpu::uma::existing() {
         known.uma_committed = u.committed_ranges();
         known.uma_sparse = u.sparse_window_ranges();
@@ -445,7 +513,44 @@ fn snapshot_known_ranges() -> KnownRanges {
     known.kernelx_gpu_fallback = kx.gpu_fallback;
     known.kernelx_cpu_plain = kx.cpu_plain;
     known.kernelx_phys_pool = kx.phys_pool;
+    known.program_image = crate::modules::mapped_modules()
+        .into_iter()
+        .filter(|m| m.base != 0 && m.size > 0)
+        .map(|m| (m.base, m.size))
+        .collect();
+    known.audio = crate::hle::acphal::owned_ranges();
+    known.ballast = crate::alloc_guard::ballast_range().into_iter().collect();
     known
+}
+
+fn capture_process_thread_count() -> Option<u32> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+    unsafe {
+        let pid = GetCurrentProcessId();
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+        if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut te: THREADENTRY32 = std::mem::zeroed();
+        te.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+        let mut count = 0u32;
+        if Thread32First(snap, &mut te) != 0 {
+            loop {
+                if te.th32OwnerProcessID == pid {
+                    count = count.saturating_add(1);
+                }
+                if Thread32Next(snap, &mut te) == 0 {
+                    break;
+                }
+            }
+        }
+        CloseHandle(snap);
+        Some(count)
+    }
 }
 
 /// Parse `UCL_OTHER_MEM_SWEEP`: default ON when unset/empty for backwards compatibility;
@@ -548,8 +653,10 @@ pub fn capture() -> OtherMemorySweep {
     let regions = snapshot_va_regions();
     let t3 = std::time::Instant::now();
     let mut sweep = classify_va_regions(&regions, &known, &heap_roots);
-    let t4 = std::time::Instant::now();
     sweep.heaps = heaps;
+    sweep.thread_count = capture_process_thread_count();
+    sweep.xmem_live_bytes = crate::ram_telemetry::snapshot_xmem_heap_live_bytes();
+    let t4 = std::time::Instant::now();
     sweep.heap_summary_ms = t1.duration_since(t0).as_millis() as u64;
     sweep.known_ranges_ms = t2.duration_since(t1).as_millis() as u64;
     sweep.va_regions_ms = t3.duration_since(t2).as_millis() as u64;
@@ -593,7 +700,7 @@ impl OtherMemorySweep {
 
     pub fn format_lines(&self, tag: &str) -> Vec<String> {
         let mb = |b: u64| b >> 20;
-        let mut lines = Vec::with_capacity(2 + self.top_unknown_bases.len() + self.top_mapped_bases.len());
+        let mut lines = Vec::with_capacity(3 + self.top_unknown_bases.len() + self.top_mapped_bases.len());
         let default_str = match self.heaps.default_heap {
             Some(d) => format!(
                 "{:#x} alloc {} MB, commit {} MB, reserve {} MB",
@@ -604,23 +711,32 @@ impl OtherMemorySweep {
             ),
             None => "unavailable".to_string(),
         };
+        let threads_str = match self.thread_count {
+            Some(n) => n.to_string(),
+            None => "unknown".to_string(),
+        };
         lines.push(format!(
-            "other-mem sweep ({tag}, {} ms): va_commit {} MB (private {} MB, mapped {} MB, image {} MB; priv_reserve {} MB); private_owners(uma {} MB, sparse {} MB, uma_other {} MB, gpu_fallback {} MB, cpu_plain {} MB, phys_pool {} MB, unknown_private {} MB across {} bases); default_heap({default_str}; total_heaps {}); phases_ms(heap={}, known={}, va={}, classify={})",
+            "other-mem sweep ({tag}, {} ms): va_commit {} MB (private {} MB, mapped {} MB, image {} MB; priv_reserve {} MB); private_owners(title_window {} MB, uma {} MB, sparse {} MB, uma_other {} MB, gpu_fallback {} MB, cpu_plain {} MB, phys_pool {} MB, program_image {} MB, audio {} MB, ballast {} MB, unknown_private {} MB across {} bases); default_heap({default_str}; total_heaps {}); threads {threads_str}; xmem_live {} MB; phases_ms(heap={}, known={}, va={}, classify={})",
             self.elapsed_ms,
             mb(self.total_va_committed()),
             mb(self.va_commit_private),
             mb(self.va_commit_mapped),
             mb(self.va_commit_image),
             mb(self.va_reserve_private),
+            mb(self.title_window),
             mb(self.uma_committed),
             mb(self.uma_sparse),
             mb(self.uma_other_aperture),
             mb(self.kernelx_gpu_fallback),
             mb(self.kernelx_cpu_plain),
             mb(self.kernelx_phys_pool),
+            mb(self.program_image),
+            mb(self.audio),
+            mb(self.ballast),
             mb(self.unknown_private),
             self.unknown_private_base_count,
             self.heaps.heap_count,
+            mb(self.xmem_live_bytes),
             self.heap_summary_ms,
             self.known_ranges_ms,
             self.va_regions_ms,
@@ -633,6 +749,18 @@ impl OtherMemorySweep {
             mb(self.unknown_priv_rx),
             mb(self.unknown_priv_ro),
             mb(self.unknown_priv_other),
+        ));
+        let size_parts: Vec<String> = UNKNOWN_SIZE_LABELS
+            .iter()
+            .zip(self.unknown_priv_by_size.iter())
+            .map(|(label, b)| format!("{label} {} ({} MB)", b.count, mb(b.bytes)))
+            .collect();
+        let total_bucket_count: usize = self.unknown_priv_by_size.iter().map(|b| b.count).sum();
+        let total_bucket_bytes: u64 = self.unknown_priv_by_size.iter().map(|b| b.bytes).sum();
+        lines.push(format!(
+            "other-mem sweep ({tag}) unknown_priv_by_size: {} [total {total_bucket_count} bases, {} MB]",
+            size_parts.join(", "),
+            mb(total_bucket_bytes),
         ));
         for (i, b) in self.top_unknown_bases.iter().enumerate() {
             let heap_tag = if b.is_heap_root { " [heap-root]" } else { "" };

@@ -9,16 +9,17 @@ fn remainder_and_partial_query_failure_are_explicit() {
         local: Some(Segment { usage: 9_000 * M, budget: 11_000 * M }),
         non_local: None,
         parts: vec![
-            Part { owner: "UMA window", kind: Kind::Commit, bytes: 4_096 * M },
-            Part { owner: "target pages", kind: Kind::Video, bytes: 5_000 * M },
-            Part { owner: "upload staging", kind: Kind::NonLocal, bytes: 400 * M },
+            Part::new("UMA window", Kind::Commit, 4_096 * M),
+            Part::new("target pages", Kind::Video, 5_000 * M),
+            Part::new("upload staging", Kind::NonLocal, 400 * M),
         ],
         aside_allocators: None,
+        live_psos: None,
         view_at_textures: None,
     };
     assert_eq!(s.other(Kind::Video), Some(4_000 * M as i64));
     assert_eq!(s.other(Kind::NonLocal), None);
-    assert_eq!(s.line(), "memory by owner (MB): commit 10000 (UMA window 4096, other 5904); video memory 9000 of a 11000 budget (target pages 5000, other 4000); non-local unknown (upload staging 400)");
+    assert_eq!(s.line(), "memory by owner (MB): commit 10000 (UMA window 4096, other (driver + unnamed) 5904); video memory 9000 of a 11000 budget (target pages 5000, other (driver + unnamed) 4000); non-local unknown (upload staging 400)");
     let over = Snapshot { non_local: Some(Segment { usage: 300 * M, budget: 16_000 * M }), ..s };
     assert_eq!(over.other(Kind::NonLocal), Some(-(100 * M as i64)));
     let unknown = Snapshot { commit: None, ..over };
@@ -31,24 +32,24 @@ fn remainder_and_partial_query_failure_are_explicit() {
     };
     let line = reverse.line();
     assert!(line.contains("video memory unknown (target pages 5000)"), "{line}");
-    assert!(line.contains("non-local 700 of a 2000 budget (upload staging 400, other 300)"), "{line}");
+    assert!(line.contains("non-local 700 of a 2000 budget (upload staging 400, other (driver + unnamed) 300)"), "{line}");
 }
 
 #[test]
 fn signed_remainders_truncate_and_saturate() {
     let tiny = Snapshot {
         local: Some(Segment { usage: (1 << 20) - 1, budget: 1 << 20 }),
-        parts: vec![Part { owner: "one MiB", kind: Kind::Video, bytes: 1 << 20 }],
+        parts: vec![Part::new("one MiB", Kind::Video, 1 << 20)],
         ..Default::default()
     };
     assert_eq!(tiny.other(Kind::Video), Some(-1));
-    assert!(tiny.line().contains("other 0"), "{}", tiny.line());
+    assert!(tiny.line().contains("other (driver + unnamed) 0"), "{}", tiny.line());
 
     let large = Snapshot {
         commit: Some(0),
         parts: vec![
-            Part { owner: "large", kind: Kind::Commit, bytes: u64::MAX },
-            Part { owner: "saturated", kind: Kind::Commit, bytes: 1 },
+            Part::new("large", Kind::Commit, u64::MAX),
+            Part::new("saturated", Kind::Commit, 1),
         ],
         ..Default::default()
     };
@@ -69,11 +70,12 @@ fn heap_charge_and_uma_measurement_cover_all_three_cases() {
         local: ps5_local,
         non_local: ps5_nl,
         parts: vec![
-            Part { owner: "UMA window", kind: Kind::Commit, bytes: 3_072 * M },
-            Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(ps5_local, ps5_nl, 0, 0) },
-            Part { owner: "named video owners", kind: Kind::Video, bytes: 3_405 * M },
+            Part::new("UMA window", Kind::Commit, 3_072 * M),
+            Part::new("D3D12 heaps", Kind::Commit, heap_charge(ps5_local, ps5_nl, 0, 0)),
+            Part::new("named video owners", Kind::Video, 3_405 * M),
         ],
         aside_allocators: None,
+        live_psos: None,
         view_at_textures: None,
     };
     assert_eq!(ps5_snap.other(Kind::Video), Some(1_059 * M as i64));
@@ -142,27 +144,62 @@ fn device_snapshot_has_budget_and_all_owners() {
         "sparse pool fragments",
         "sparse pools retired",
         "tracked committed sampled textures",
+        "deferred fallback committed",
         "two-pass buffers",
         "split scratch",
         "small-texture heaps",
         "depth twins",
         "late_release",
+        "title heaps",
+        "internal helper heaps",
+        "internal committed DEFAULT",
         "other committed DEFAULT",
         "L0 spilled textures",
+        "small-texture L0 heaps",
         "texture upload staging",
         "sparse staging/readback",
+        "title non-DEFAULT heaps",
+        "non-DEFAULT committed",
+        "aligned CBV ring",
     ] {
         assert!(s.parts.iter().any(|p| p.owner == owner), "{owner} missing: {}", s.line());
     }
-    for owner in ["L0 spilled textures", "texture upload staging", "sparse staging/readback"] {
+    let expected_staging_kind = staging_kind_for(s.non_local);
+    for owner in [
+        "L0 spilled textures",
+        "small-texture L0 heaps",
+        "texture upload staging",
+        "sparse staging/readback",
+        "title non-DEFAULT heaps",
+        "non-DEFAULT committed",
+        "aligned CBV ring",
+    ] {
         assert!(
-            s.parts.iter().any(|p| p.kind == Kind::NonLocal && p.owner == owner),
-            "non-local {owner} missing: {}",
+            s.parts.iter().any(|p| p.kind == expected_staging_kind && p.owner == owner),
+            "{expected_staging_kind:?} {owner} missing: {}",
             s.line()
         );
     }
+    // Exact byte identity: sum(named owners) + other == total for every known segment.
+    for (kind, total) in [
+        (Kind::Commit, s.commit),
+        (Kind::Video, s.local.map(|seg| seg.usage)),
+        (Kind::NonLocal, s.non_local.map(|seg| seg.usage)),
+    ] {
+        if let Some(total_bytes) = total {
+            let other = s.other(kind).expect("other must be Some when total is Some");
+            assert_eq!(
+                i128::from(s.counted(kind)) + i128::from(other),
+                i128::from(total_bytes),
+                "exact byte identity failed for {kind:?}: {}",
+                s.line()
+            );
+        }
+    }
     assert!(s.aside_allocators.is_some());
     assert!(s.line().contains("; put-aside PC allocators "), "{}", s.line());
+    assert!(s.live_psos.is_some());
+    assert!(s.line().contains("; live PSOs "), "{}", s.line());
     let (uma_nl, uma_l) = super::super::real::uma_dxgi_bytes_for(super::super::real::device_raw() as usize);
     if uma_nl > 0 {
         assert!(s.parts.iter().any(|p| p.kind == Kind::NonLocal && p.owner == "UMA window"), "non-local UMA window missing: {}", s.line());
@@ -179,10 +216,10 @@ fn non_local_owners_account_for_l0_upload_and_sparse_without_double_counting() {
         local: Some(Segment { usage: 4_000 * M, budget: 6_000 * M }),
         non_local: Some(Segment { usage: 5_000 * M, budget: 8_000 * M }),
         parts: vec![
-            Part { owner: "UMA window", kind: Kind::NonLocal, bytes: 3_584 * M },
-            Part { owner: "L0 spilled textures", kind: Kind::NonLocal, bytes: 320 * M },
-            Part { owner: "texture upload staging", kind: Kind::NonLocal, bytes: 128 * M },
-            Part { owner: "sparse staging/readback", kind: Kind::NonLocal, bytes: 96 * M },
+            Part::new("UMA window", Kind::NonLocal, 3_584 * M),
+            Part::new("L0 spilled textures", Kind::NonLocal, 320 * M),
+            Part::new("texture upload staging", Kind::NonLocal, 128 * M),
+            Part::new("sparse staging/readback", Kind::NonLocal, 96 * M),
         ],
         ..Default::default()
     };
@@ -192,7 +229,7 @@ fn non_local_owners_account_for_l0_upload_and_sparse_without_double_counting() {
     let line = s.line();
     assert!(
         line.contains(
-            "non-local 5000 of a 8000 budget (UMA window 3584, L0 spilled textures 320, texture upload staging 128, sparse staging/readback 96, other 872)"
+            "non-local 5000 of a 8000 budget (UMA window 3584, L0 spilled textures 320, texture upload staging 128, sparse staging/readback 96, other (driver + unnamed) 872)"
         ),
         "{line}"
     );
@@ -461,8 +498,8 @@ fn view_at_textures_is_a_sub_figure_not_added_to_video_total() {
     let s = Snapshot {
         local: Some(Segment { usage: 6_000 * M, budget: 8_000 * M }),
         parts: vec![
-            Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: 1_200 * M },
-            Part { owner: "small-texture heaps", kind: Kind::Video, bytes: 500 * M },
+            Part::new("tracked committed sampled textures", Kind::Video, 1_200 * M),
+            Part::new("small-texture heaps", Kind::Video, 500 * M),
         ],
         view_at_textures: Some(900 * M),
         ..Default::default()
@@ -470,7 +507,7 @@ fn view_at_textures_is_a_sub_figure_not_added_to_video_total() {
     assert_eq!(s.counted(Kind::Video), 1_700 * M);
     assert_eq!(s.other(Kind::Video), Some((4_300 * M) as i64));
     let line = s.line();
-    assert!(line.contains("other 4300"), "{line}");
+    assert!(line.contains("other (driver + unnamed) 4300"), "{line}");
     assert!(line.ends_with("; view-at textures 900"), "{line}");
 }
 
@@ -492,6 +529,7 @@ fn other_mem_sweep_disjoint_attribution_does_not_double_count() {
         kernelx_gpu_fallback: vec![(0x10_0000_0000, 10 * M), (0x20_0000_0000, 32 * M)],
         kernelx_cpu_plain: vec![(0x30_0000_0000, 24 * M)],
         kernelx_phys_pool: vec![(0x40_0000_0000, 16 * M)],
+        ..Default::default()
     };
     let heap_roots = HashSet::from([0x60_0000_0000usize]);
     let regions = vec![
@@ -749,4 +787,506 @@ fn parse_activity_env_treats_explicit_zero_and_off_as_disabled() {
     for on in [Some("1"), Some(" 1 "), Some("true"), Some("yes"), Some("on")] {
         assert!(parse_activity_env(on), "expected enabled for {on:?}");
     }
+}
+
+#[test]
+fn exact_byte_sum_identity_holds_for_all_kinds_and_uma_routing() {
+    const M: u64 = 1 << 20;
+    let commit_total = 10_000 * M + 123_456;
+    let video_total = 4_382 * M + 777;
+    let nl_total = 512 * M + 999_999;
+    let s = Snapshot {
+        commit: Some(commit_total),
+        local: Some(Segment { usage: video_total, budget: 4_464 * M }),
+        non_local: Some(Segment { usage: nl_total, budget: 8_192 * M }),
+        parts: vec![
+            Part::new("UMA window", Kind::Commit, 3_072 * M + 513),
+            Part::new("D3D12 heaps", Kind::Commit, 4_894 * M + 1024),
+            Part::counted("deferred fallback committed", Kind::Video, 240 * M + 333, 267),
+            Part::counted("title heaps", Kind::Video, 52 * M + 7, 14),
+            Part::counted("internal helper heaps", Kind::Video, 6 * M + 4096, 5),
+            Part::counted("internal committed DEFAULT", Kind::Video, 12 * M + 111, 9),
+            Part::counted("other committed DEFAULT", Kind::Video, 100 * M + 222, 42),
+            Part::counted("aligned CBV ring", Kind::NonLocal, 64 * M + 1, 1),
+            Part::counted("non-DEFAULT committed", Kind::NonLocal, 512 * M + 1000, 31),
+        ],
+        aside_allocators: Some(3),
+        live_psos: Some((1234, 8 * M)),
+        view_at_textures: None,
+    };
+    for (kind, total) in [
+        (Kind::Commit, commit_total),
+        (Kind::Video, video_total),
+        (Kind::NonLocal, nl_total),
+    ] {
+        let other = s.other(kind).expect("other must be Some");
+        assert_eq!(
+            i128::from(s.counted(kind)) + i128::from(other),
+            i128::from(total),
+            "exact byte identity failed for {kind:?}"
+        );
+    }
+    // Negative remainder still satisfies the exact byte identity.
+    assert!(s.other(Kind::NonLocal).unwrap() < 0);
+    let line = s.line();
+    assert!(line.contains("deferred fallback committed 240 [n=267]"), "{line}");
+    assert!(line.contains("title heaps 52 [n=14]"), "{line}");
+    assert!(line.contains("internal committed DEFAULT 12 [n=9]"), "{line}");
+    assert!(line.contains("UMA window 3072,"), "{line}");
+    assert!(line.contains("; put-aside PC allocators 3; live PSOs 1234 (8 MB DXIL)"), "{line}");
+
+    // Zero-budget UMA routes staging/non-DEFAULT/L0 rows into Kind::Video so non-local other == 0.
+    assert_eq!(staging_kind_for(Some(Segment { usage: 0, budget: 0 })), Kind::Video);
+    assert_eq!(staging_kind_for(Some(Segment { usage: 1, budget: 100 })), Kind::NonLocal);
+    assert_eq!(staging_kind_for(None), Kind::NonLocal);
+    let uma_snap = Snapshot {
+        local: Some(Segment { usage: 4_382 * M, budget: 4_464 * M }),
+        non_local: Some(Segment { usage: 0, budget: 0 }),
+        parts: vec![
+            Part::counted("aligned CBV ring", staging_kind_for(Some(Segment { usage: 0, budget: 0 })), 64 * M, 1),
+            Part::new("texture upload staging", staging_kind_for(Some(Segment { usage: 0, budget: 0 })), 9 * M),
+        ],
+        ..Default::default()
+    };
+    assert_eq!(uma_snap.other(Kind::NonLocal), Some(0));
+    assert_eq!(i128::from(uma_snap.counted(Kind::Video)) + i128::from(uma_snap.other(Kind::Video).unwrap()), i128::from(4_382 * M));
+}
+
+#[test]
+fn named_trackers_account_and_shrink_without_double_counting() {
+    use super::super::real::{
+        CommittedOwner, claim_committed_default, committed_default_stats_for,
+        committed_non_default_stats_for, exclude_committed_non_default,
+        forget_tracked_heap_for_test, note_committed_default_for_test,
+        note_committed_non_default_for_test, note_tracked_heap_for_test,
+        take_committed_default_for_test, take_committed_non_default_for_test,
+        title_heap_stats_for,
+    };
+    const M: u64 = 1 << 20;
+    let dev = 0x7777_4353_0001usize;
+    let r_def = 0x7777_4353_1001usize;
+    let r_nd1 = 0x7777_4353_2001usize;
+    let r_nd2 = 0x7777_4353_2002usize;
+    let h_vid = 0x7777_4353_3001usize;
+    let h_nl = 0x7777_4353_3002usize;
+
+    // 1. CommittedOwner::InternalHelper moves out of Other with zero double-counting and shrinks to 0.
+    note_committed_default_for_test(r_def, dev, 12 * M);
+    assert_eq!(committed_default_stats_for(dev, CommittedOwner::Other), (12 * M, 1));
+    assert_eq!(committed_default_stats_for(dev, CommittedOwner::InternalHelper), (0, 0));
+    assert_eq!(claim_committed_default(r_def, CommittedOwner::InternalHelper), 12 * M);
+    assert_eq!(committed_default_stats_for(dev, CommittedOwner::Other), (0, 0));
+    assert_eq!(committed_default_stats_for(dev, CommittedOwner::InternalHelper), (12 * M, 1));
+    assert_eq!(take_committed_default_for_test(r_def), Some((dev, 12 * M)));
+    assert_eq!(committed_default_stats_for(dev, CommittedOwner::InternalHelper), (0, 0));
+
+    // 2. Non-DEFAULT committed tracker increments, excludes L0-promoted resources, and shrinks to 0.
+    note_committed_non_default_for_test(r_nd1, dev, 8 * M);
+    note_committed_non_default_for_test(r_nd2, dev, 16 * M);
+    assert_eq!(committed_non_default_stats_for(dev), (24 * M, 2));
+    exclude_committed_non_default(r_nd1);
+    assert_eq!(committed_non_default_stats_for(dev), (16 * M, 1));
+    assert_eq!(take_committed_non_default_for_test(r_nd2), Some((dev, 16 * M)));
+    assert_eq!(committed_non_default_stats_for(dev), (0, 0));
+
+    // 3. Title heap tracker splits video vs non-DEFAULT and shrinks cleanly to 0.
+    note_tracked_heap_for_test(h_vid, dev, 32 * M, true);
+    note_tracked_heap_for_test(h_nl, dev, 20 * M, false);
+    assert_eq!(title_heap_stats_for(dev), ((32 * M, 1), (20 * M, 1)));
+    forget_tracked_heap_for_test(h_vid);
+    forget_tracked_heap_for_test(h_nl);
+    assert_eq!(title_heap_stats_for(dev), ((0, 0), (0, 0)));
+}
+
+#[test]
+fn va_sweep_names_known_ranges_buckets_all_unknowns_and_reports_threads_xmem() {
+    use va_sweep::{KnownRanges, RawVaRegion, classify_va_regions};
+    use std::collections::HashSet;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_PRIVATE, PAGE_READWRITE};
+
+    const M: usize = 1 << 20;
+    const K: usize = 1 << 10;
+    let known = KnownRanges {
+        // title_window is nested inside uma_committed; must partition cleanly without double-counting.
+        title_window: vec![(0x20_0000_0000, 128 * M)],
+        uma_committed: vec![(0x20_0000_0000, 512 * M)],
+        program_image: vec![(0x10_1000_0000, 176 * M)],
+        audio: vec![(0x14_4200_0000, 251 * M)],
+        ballast: vec![(0x14_8400_0000, 32 * M)],
+        ..Default::default()
+    };
+    let mut regions = vec![
+        RawVaRegion { base: 0x20_0000_0000, alloc_base: 0x20_0000_0000, size: 512 * M, state: MEM_COMMIT, mem_type: MEM_PRIVATE, protect: PAGE_READWRITE },
+        RawVaRegion { base: 0x10_1000_0000, alloc_base: 0x10_1000_0000, size: 176 * M, state: MEM_COMMIT, mem_type: MEM_PRIVATE, protect: PAGE_READWRITE },
+        RawVaRegion { base: 0x14_4200_0000, alloc_base: 0x14_4200_0000, size: 251 * M, state: MEM_COMMIT, mem_type: MEM_PRIVATE, protect: PAGE_READWRITE },
+        RawVaRegion { base: 0x14_8400_0000, alloc_base: 0x14_8400_0000, size: 32 * M, state: MEM_COMMIT, mem_type: MEM_PRIVATE, protect: PAGE_READWRITE },
+    ];
+    // Add 25 unknown private bases (> TOP_UNKNOWN_LIMIT = 20) spanning multiple size buckets.
+    let sizes = [
+        70 * M, 40 * M, 32 * M, 20 * M, 16 * M,
+        15 * M, 15 * M, 12 * M, 8 * M, 6 * M,
+        4 * M, 3 * M, 2 * M, 2 * M, 1 * M,
+        512 * K, 512 * K, 256 * K, 128 * K, 128 * K,
+        64 * K, 32 * K, 16 * K, 8 * K, 4 * K,
+    ];
+    assert_eq!(sizes.len(), 25);
+    for (i, sz) in sizes.into_iter().enumerate() {
+        let base = 0x50_0000_0000 + i * 0x1000_0000;
+        regions.push(RawVaRegion {
+            base,
+            alloc_base: base,
+            size: sz,
+            state: MEM_COMMIT,
+            mem_type: MEM_PRIVATE,
+            protect: PAGE_READWRITE,
+        });
+    }
+
+    let mut s = classify_va_regions(&regions, &known, &HashSet::new());
+    s.thread_count = Some(42);
+    s.xmem_live_bytes = 17 * M as u64;
+
+    assert_eq!(s.title_window, 128 * M as u64);
+    assert_eq!(s.uma_committed, 384 * M as u64);
+    assert_eq!(s.program_image, 176 * M as u64);
+    assert_eq!(s.audio, 251 * M as u64);
+    assert_eq!(s.ballast, 32 * M as u64);
+
+    let accounted = s.title_window
+        + s.uma_committed
+        + s.uma_sparse
+        + s.uma_other_aperture
+        + s.kernelx_gpu_fallback
+        + s.kernelx_cpu_plain
+        + s.kernelx_phys_pool
+        + s.program_image
+        + s.audio
+        + s.ballast
+        + s.unknown_private;
+    assert_eq!(accounted, s.va_commit_private);
+
+    assert_eq!(s.top_unknown_bases.len(), 20);
+    assert_eq!(s.unknown_private_base_count, 25);
+    let bucket_count: usize = s.unknown_priv_by_size.iter().map(|b| b.count).sum();
+    let bucket_bytes: u64 = s.unknown_priv_by_size.iter().map(|b| b.bytes).sum();
+    assert_eq!(bucket_count, 25);
+    assert_eq!(bucket_bytes, s.unknown_private);
+    assert_eq!(s.unknown_priv_by_size[0].count, 1); // >=64M (70M)
+    assert_eq!(s.unknown_priv_by_size[1].count, 2); // 32-64M (40M, 32M)
+    assert_eq!(s.unknown_priv_by_size[2].count, 2); // 16-32M (20M, 16M)
+    assert_eq!(s.unknown_priv_by_size[3].count, 4); // 8-16M (15, 15, 12, 8)
+    assert_eq!(s.unknown_priv_by_size[4].count, 2); // 4-8M (6, 4)
+    assert_eq!(s.unknown_priv_by_size[5].count, 4); // 1-4M (3, 2, 2, 1)
+    assert_eq!(s.unknown_priv_by_size[6].count, 3); // 256K-1M (512K, 512K, 256K)
+    assert_eq!(s.unknown_priv_by_size[7].count, 3); // 64-256K (128K, 128K, 64K)
+    assert_eq!(s.unknown_priv_by_size[8].count, 4); // <64K (32K, 16K, 8K, 4K)
+
+    let lines = s.format_lines("test");
+    assert!(lines[0].contains("title_window 128 MB"), "{}", lines[0]);
+    assert!(lines[0].contains("program_image 176 MB"), "{}", lines[0]);
+    assert!(lines[0].contains("audio 251 MB"), "{}", lines[0]);
+    assert!(lines[0].contains("ballast 32 MB"), "{}", lines[0]);
+    assert!(lines[0].contains("threads 42; xmem_live 17 MB"), "{}", lines[0]);
+    assert!(lines.iter().any(|l| l.starts_with("other-mem sweep (test) unknown_priv_by_size:") && l.contains("[total 25 bases,")), "{lines:?}");
+
+    let live = va_sweep::capture();
+    assert!(live.thread_count.is_some_and(|n| n >= 1), "expected live thread count >= 1, got {:?}", live.thread_count);
+}
+
+#[test]
+fn real_device_named_owners_grow_by_exact_size_and_return_on_release() {
+    const CHILD: &str = "UCL_TEST_MEMORY_REPORT_REAL_OWNERS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        crate::gpu::recomp::runner::run_child_test(
+            "hle::d3d12x::memory_report::tests::real_device_named_owners_grow_by_exact_size_and_return_on_release",
+            CHILD,
+            "real-device named-owners memory report child test failed",
+        );
+        return;
+    }
+    use std::collections::BTreeMap;
+    use windows::core::Interface;
+    use windows::Win32::Foundation::E_INVALIDARG;
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+    if !super::super::late_release::enabled() {
+        crate::gpu::recomp::runner::child_skip("UCL_LATE_RELEASE=0");
+    }
+    let _warp_guard = super::super::bind::lock_warp_tests_for_test();
+    let _track_guard = super::super::real::ForceCommittedTrackingGuard::enter();
+    let _global = super::super::vram::test_local_budget_global_lock();
+    let _budget = super::super::vram::set_test_local_budget(Some(4_096 << 20), None);
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
+            crate::gpu::recomp::runner::child_skip("no DXGI factory");
+        };
+        let Ok(warp) = factory.EnumWarpAdapter::<IDXGIAdapter>() else {
+            crate::gpu::recomp::runner::child_skip("no WARP adapter");
+        };
+        let mut dev: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_11_0, &mut dev).is_err() {
+            crate::gpu::recomp::runner::child_skip("no WARP D3D12 device");
+        }
+        let dev = dev.unwrap();
+        let raw = dev.as_raw();
+        super::super::real::adopt(raw, super::super::real::Kind::Device);
+        super::super::late_release::drain_known(true);
+
+        let snap_map = |s: &Snapshot| -> BTreeMap<(&'static str, u8), (u64, Option<u64>)> {
+            let k = |kind: Kind| match kind { Kind::Video => 0u8, Kind::NonLocal => 1u8, Kind::Commit => 2u8 };
+            s.parts.iter().map(|p| ((p.owner, k(p.kind)), (p.bytes, p.count))).collect()
+        };
+        let assert_only_delta = |before: &Snapshot, after: &Snapshot, target_owner: &'static str, target_kind: Kind, delta_bytes: u64, delta_count: i64, label: &str| {
+            let m0 = snap_map(before);
+            let m1 = snap_map(after);
+            let k = |kind: Kind| match kind { Kind::Video => 0u8, Kind::NonLocal => 1u8, Kind::Commit => 2u8 };
+            let target_key = (target_owner, k(target_kind));
+            for (&key, &(b0, c0)) in &m0 {
+                let &(b1, c1) = m1.get(&key).expect("row must remain present");
+                if key == target_key {
+                    assert_eq!(b1, b0 + delta_bytes, "{label}: {target_owner} bytes mismatch");
+                    if let (Some(n0), Some(n1)) = (c0, c1) {
+                        assert_eq!(n1 as i128, n0 as i128 + delta_count as i128, "{label}: {target_owner} count mismatch");
+                    }
+                } else if key.1 == k(Kind::Commit) {
+                    // Process commit / DXGI heap charge may drift slightly; only assert D3D12 owner rows are disjoint.
+                    continue;
+                } else {
+                    assert_eq!((b1, c1), (b0, c0), "{label}: unexpected change in unrelated row {key:?}: before=({b0},{c0:?}) after=({b1},{c1:?})");
+                }
+            }
+        };
+
+        const M: u64 = 1 << 20;
+        let base = snapshot_for_device(raw);
+        let sk = staging_kind_for(base.non_local);
+
+        // 1. Title DEFAULT heap (1 MiB) -> ONLY "title heaps" grows.
+        {
+            let mut h: Option<ID3D12Heap> = None;
+            let hd = D3D12_HEAP_DESC {
+                SizeInBytes: M,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            dev.CreateHeap(&hd, &mut h).expect("DEFAULT heap");
+            let h = h.unwrap();
+            let during = snapshot_for_device(raw);
+            assert_only_delta(&base, &during, "title heaps", Kind::Video, M, 1, "title DEFAULT heap");
+            drop(h);
+        }
+        let after_def_heap = snapshot_for_device(raw);
+        assert_only_delta(&base, &after_def_heap, "title heaps", Kind::Video, 0, 0, "after drop title DEFAULT heap");
+
+        // 2. Title UPLOAD heap (1 MiB) -> ONLY "title non-DEFAULT heaps" grows.
+        {
+            let mut h: Option<ID3D12Heap> = None;
+            let hd = D3D12_HEAP_DESC {
+                SizeInBytes: M,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            };
+            dev.CreateHeap(&hd, &mut h).expect("UPLOAD heap");
+            let h = h.unwrap();
+            let during = snapshot_for_device(raw);
+            assert_only_delta(&base, &during, "title non-DEFAULT heaps", sk, M, 1, "title UPLOAD heap");
+            drop(h);
+        }
+        let after_upl_heap = snapshot_for_device(raw);
+        assert_only_delta(&base, &after_upl_heap, "title non-DEFAULT heaps", sk, 0, 0, "after drop title UPLOAD heap");
+
+        // 3. Non-DEFAULT committed buffer (1 MiB UPLOAD) -> ONLY "non-DEFAULT committed" grows.
+        {
+            let mut buf: Option<ID3D12Resource> = None;
+            let bd = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: M,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &bd,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+                None,
+                &mut buf,
+            )
+            .expect("UPLOAD committed buf");
+            let buf = buf.unwrap();
+            let during = snapshot_for_device(raw);
+            assert_only_delta(&base, &during, "non-DEFAULT committed", sk, M, 1, "non-DEFAULT committed buf");
+            drop(buf);
+        }
+        super::super::late_release::drain_known(true);
+        let after_nd = snapshot_for_device(raw);
+        assert_only_delta(&base, &after_nd, "non-DEFAULT committed", sk, 0, 0, "after drop non-DEFAULT committed buf");
+
+        // 4. L0 texture -> excluded from "non-DEFAULT committed", ONLY "L0 spilled textures" grows.
+        {
+            let td = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 256,
+                Height: 256,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                ..Default::default()
+            };
+            let props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let mut tex: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_COMMON, None, &mut tex)
+                .expect("CUSTOM L0 tex");
+            let tex = tex.unwrap();
+            let actual = dev.GetResourceAllocationInfo(0, &[td]).SizeInBytes;
+            assert!(actual > 0);
+            super::super::vram::track_live_l0_resource(tex.as_raw() as usize, actual);
+            let during = snapshot_for_device(raw);
+            assert_only_delta(&base, &during, "L0 spilled textures", sk, actual, 0, "L0 texture");
+            drop(tex);
+        }
+        super::super::late_release::drain_known(true);
+        let after_l0 = snapshot_for_device(raw);
+        assert_only_delta(&base, &after_l0, "L0 spilled textures", sk, 0, 0, "after drop L0 texture");
+
+        // 5. Large deferred array texture whose reserved path is refused ->
+        //    ONLY "deferred fallback committed" grows; retiring fallback does NOT bump
+        //    late_release::held_bytes_for (128 MiB cap untouched), while report's "late_release"
+        //    row shows it until drain.
+        let ph_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 6,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let mut ph_opt: Option<ID3D12Resource> = None;
+        dev.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &ph_desc,
+            D3D12_RESOURCE_STATE_COMMON,
+            None,
+            &mut ph_opt,
+        )
+        .expect("placeholder");
+        let ph = ph_opt.unwrap();
+        let ph_raw = ph.as_raw() as usize;
+        let base_ph = snapshot_for_device(raw);
+        let arr_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 6,
+            MipLevels: 8,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            ..Default::default()
+        };
+        let expected_arr_bytes = dev.GetResourceAllocationInfo(0, &[arr_desc]).SizeInBytes;
+        assert!(expected_arr_bytes > 0);
+        super::super::vram::register_deferred_for_test(
+            ph_raw,
+            raw as usize,
+            0x2200_0000,
+            arr_desc,
+            D3D12_RESOURCE_STATE_COMMON.0 as u32,
+            expected_arr_bytes,
+        );
+        let _refuse = super::super::vram::ForceReservedRefuseGuard::enter(E_INVALIDARG.0);
+        let mat = super::super::vram::materialize_deferred(ph_raw, false, super::super::vram::MaterializeWhy::Upload);
+        assert!(mat.is_some(), "deferred fallback must materialize on WARP");
+        drop(mat);
+        drop(_refuse);
+
+        let during_fb = snapshot_for_device(raw);
+        assert_only_delta(&base_ph, &during_fb, "deferred fallback committed", Kind::Video, expected_arr_bytes, 1, "deferred fallback committed");
+        let fb_line = super::super::vram::deferred_fallback_table_line().expect("fallback diagnostic table");
+        assert!(fb_line.contains("ReservedCreateRefused"), "{fb_line}");
+        assert!(fb_line.contains("layers=6"), "{fb_line}");
+        assert!(fb_line.contains("mips=8"), "{fb_line}");
+        assert!(fb_line.contains("uploaded=1/1"), "{fb_line}");
+
+        let held_before_drop = super::super::late_release::held_bytes_for(raw as usize);
+        let pause = super::super::late_release::PauseReleaseThreadGuard::enter();
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        drop(ph);
+        let held_after_drop = super::super::late_release::held_bytes_for(raw as usize);
+        let retiring_snap = snapshot_for_device(raw);
+        let ph_bytes = dev.GetResourceAllocationInfo(0, &[ph_desc]).SizeInBytes;
+        assert_eq!(
+            held_after_drop,
+            held_before_drop + ph_bytes,
+            "late_release::held_bytes_for must NOT include deferred fallback bytes (128 MiB cap untouched)"
+        );
+        assert_eq!(
+            super::super::vram::retiring_deferred_fallback_bytes_for(raw as usize),
+            expected_arr_bytes,
+            "retiring deferred fallback bytes must appear in report-only counter"
+        );
+        let lr_row = |s: &Snapshot| s.parts.iter().find(|p| p.kind == Kind::Video && p.owner == "late_release").map_or(0, |p| p.bytes);
+        assert_eq!(lr_row(&retiring_snap), lr_row(&base_ph) + ph_bytes + expected_arr_bytes);
+        let fb_row = |s: &Snapshot| s.parts.iter().find(|p| p.kind == Kind::Video && p.owner == "deferred fallback committed").map_or(0, |p| p.bytes);
+        assert_eq!(fb_row(&retiring_snap), fb_row(&base_ph));
+
+        drop(pause);
+        super::super::late_release::drain_known(true);
+        let after_fb = snapshot_for_device(raw);
+        assert_eq!(super::super::vram::retiring_deferred_fallback_bytes_for(raw as usize), 0);
+        assert_only_delta(&base, &after_fb, "deferred fallback committed", Kind::Video, 0, 0, "after drain deferred fallback");
+    }
+}
+
+#[test]
+fn srv_mip_mask_respects_resource_min_lod_clamp() {
+    use windows::Win32::Graphics::Direct3D12::*;
+    let mk_arr = |most_detailed: u32, mips: u32, clamp: f32| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                MostDetailedMip: most_detailed,
+                MipLevels: mips,
+                FirstArraySlice: 0,
+                ArraySize: 6,
+                PlaneSlice: 0,
+                ResourceMinLODClamp: clamp,
+            },
+        },
+        ..Default::default()
+    };
+    let mask_for = super::super::vram::srv_mip_mask_for_desc_for_test;
+    // All 8 mips, no clamp -> bits 0..8
+    assert_eq!(mask_for(8, Some(&mk_arr(0, u32::MAX, 0.0))), 0b1111_1111);
+    // Clamp 2.0 (and fractional 2.9 floored to 2) -> bits 2..8 (6 levels)
+    assert_eq!(mask_for(8, Some(&mk_arr(0, u32::MAX, 2.0))), 0b1111_1100);
+    assert_eq!(mask_for(8, Some(&mk_arr(0, u32::MAX, 2.9))), 0b1111_1100);
+    assert_eq!(mask_for(8, Some(&mk_arr(0, u32::MAX, 2.0))).count_ones(), 6);
+    // MostDetailedMip > clamp stays at MostDetailedMip (3..8)
+    assert_eq!(mask_for(8, Some(&mk_arr(3, u32::MAX, 2.0))), 0b1111_1000);
+    // Explicit MipLevels=4 (0..4) clamped at 2.0 -> bits 2..4
+    assert_eq!(mask_for(8, Some(&mk_arr(0, 4, 2.0))), 0b0000_1100);
+    // Clamp beyond view range -> 0
+    assert_eq!(mask_for(8, Some(&mk_arr(0, 2, 2.0))), 0);
 }

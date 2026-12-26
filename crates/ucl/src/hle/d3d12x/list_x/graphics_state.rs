@@ -1483,6 +1483,7 @@ unsafe fn predication_buffer(list: *mut c_void) -> Option<usize> {
     let mut buf: Option<ID3D12Resource> = None;
     dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf).ok()?;
     let buf = buf?;
+    real::claim_committed_default(buf.as_raw() as usize, real::CommittedOwner::InternalHelper);
     let mut buf_opt = Some(buf);
     let (raw, extra) = LISTS.with(list as usize, |s| {
         let buf = buf_opt.take().unwrap();

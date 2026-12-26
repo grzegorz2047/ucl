@@ -2364,6 +2364,7 @@ unsafe fn dispose_resource_final(res: usize, backing: Option<usize>) {
         }
     }
     if let Some(b) = backing {
+        super::vram::forget_retiring_deferred_fallback(b);
         super::small_tex::gone(b);
         drop(ID3D12Resource::from_raw(b as *mut c_void));
     }

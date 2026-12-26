@@ -5862,6 +5862,7 @@ pub(in crate::hle::d3d12x) fn release_live_l0(key: usize) {
 /// (ABA address reuse) is replaced cleanly without double-counting or underflow.
 #[inline]
 pub(in crate::hle::d3d12x) fn track_live_l0_resource(raw: usize, bytes: u64) {
+    super::super::real::exclude_committed_non_default(raw);
     note_live_l0(raw, bytes);
 }
 

@@ -1920,6 +1920,29 @@ use pools::*;
 pub use pools::pool_bytes;
 pub(super) use pools::{memory_bytes_for, reclaim_under_pressure_deadline, tile_none_count};
 
+/// Live `(bytes, count)` of internal helper heaps (`zero_heap` and `poison` tile) owned by sparse
+/// `State` on `device`.
+pub(in crate::hle::d3d12x) fn helper_heap_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 {
+        return (0, 0);
+    }
+    let g = lock_state();
+    let Some(s) = g.as_ref() else { return (0, 0) };
+    if s.dev.as_raw() as usize != device {
+        return (0, 0);
+    }
+    let (mut bytes, mut count) = (0u64, 0u64);
+    if let Some((_, tiles)) = s.zero_heap.as_ref() {
+        bytes = bytes.saturating_add((*tiles as u64).saturating_mul(TILE as u64));
+        count = count.saturating_add(1);
+    }
+    if s.poison.is_some() {
+        bytes = bytes.saturating_add(TILE as u64);
+        count = count.saturating_add(1);
+    }
+    (bytes, count)
+}
+
 mod commit;
 use commit::*;
 pub use commit::{

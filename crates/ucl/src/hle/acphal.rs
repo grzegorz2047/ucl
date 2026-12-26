@@ -338,6 +338,17 @@ pub unsafe extern "system" fn ApuAlloc(va: *mut *mut c_void, apu: *mut u32, size
     S_OK
 }
 
+/// `(va, size)` of every owned `ApuAlloc` allocation, for `va_sweep` attribution.
+pub(crate) fn owned_ranges() -> Vec<(usize, usize)> {
+    APU.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .regions
+        .iter()
+        .filter(|r| r.owned && r.va != 0 && r.size > 0)
+        .map(|r| (r.va, (r.size as usize).next_multiple_of(4096)))
+        .collect()
+}
+
 /// ApuFree(va)
 pub unsafe extern "system" fn ApuFree(va: *mut c_void) -> HRESULT {
     use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};

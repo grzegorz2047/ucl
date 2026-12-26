@@ -617,6 +617,10 @@ impl CompileOverlay {
         )
         .ok()?;
         let tex = tex?;
+        super::super::real::claim_committed_default(
+            windows::core::Interface::as_raw(&tex) as usize,
+            super::super::real::CommittedOwner::InternalHelper,
+        );
 
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total_bytes = 0u64;

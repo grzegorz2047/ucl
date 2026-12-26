@@ -4288,3 +4288,139 @@ fn gpu_owed_init_residual_memory_failure_backs_off_while_written_returns_no_memo
         uma.free(mem);
     }
 }
+
+#[test]
+fn nolc_classifies_twin_shadowed_only_nothing_and_shadowed_writers() {
+    let _test_guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = SHADOWED_REVIVED_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _small_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
+    let mut buf = vec![0x42u8; 0x1_0000];
+    let va = buf.as_mut_ptr() as usize;
+    let tex = Arc::new(xg::Texture::new(&console_desc(3, 64, 64, 1, 1, 28, 0x105)).unwrap());
+    let tex_big = Arc::new(xg::Texture::new(&console_desc(3, 128, 64, 1, 1, 28, 0x105)).unwrap());
+    let size = tex.size() as usize;
+    assert_eq!(size, 0x4000, "4x 4 KiB pages");
+
+    let (a1, b1, c1) = (0xE900_0001usize, 0xE900_0002usize, 0xE900_0003usize);
+    let (a2, c2, d2) = (0xE900_0011usize, 0xE900_0012usize, 0xE900_0013usize);
+    let (a3, b3, c3, d3) = (0xE900_0021usize, 0xE900_0022usize, 0xE900_0023usize, 0xE900_0024usize);
+    let (s_old, s_cov) = (0xE900_0031usize, 0xE900_0032usize);
+    let all_keys = [a1, b1, c1, a2, c2, d2, a3, b3, c3, d3, s_old, s_cov];
+
+    struct CleanupGuard([usize; 12]);
+    impl Drop for CleanupGuard {
+        fn drop(&mut self) {
+            let mut t = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            for k in self.0 {
+                let _ = t.remove_with_pending(k);
+            }
+            update_lengths(&t);
+        }
+    }
+    let _cleanup = CleanupGuard(all_keys);
+
+    // 1. Twin (SameRangeLive): A and B share [va, va+0x4000), C covers both, C is removed -> B active, A twin nolc.
+    let (a1_gen, a1_rgen) = {
+        let mut t = TEXTURES.lock().unwrap();
+        let mut ea = mk_shadow_test_entry(va, &tex, false, 1);
+        ea.dead_ended = false;
+        let _ = t.insert(a1, ea);
+        let mut eb = mk_shadow_test_entry(va, &tex, false, 2);
+        eb.dead_ended = false;
+        let _ = t.insert(b1, eb);
+        let mut ec = mk_shadow_test_entry(va, &tex_big, false, 3);
+        ec.dead_ended = false;
+        let _ = t.insert(c1, ec);
+        let _ = t.remove_with_pending(c1);
+        assert!(t.by_res.contains_key(&b1), "twin B must become active when C is removed");
+        let o = &t.shadowed[&a1];
+        (o.generation, o.revival_gen)
+    };
+    assert!(matches!(
+        prepare_small_end_check(a1, a1_gen, Some(a1_rgen)),
+        SmallEndPrep::NoLiveCover(SmallNolcDiag {
+            kind: SmallNolcKind::SameRangeLive,
+            in_shadowed_writers: false,
+        })
+    ));
+    assert_eq!(
+        check_covered_for_dead_texture(a1, a1_gen, Some(a1_rgen), true),
+        CoveredCheck::NoLiveCover
+    );
+
+    // 2. Chain -> NothingOverlaps + shadowed_writers bit.
+    let va2 = 0xE910_0000usize;
+    let (a2_gen, a2_rgen) = {
+        let mut t = TEXTURES.lock().unwrap();
+        let _ = t.insert(a2, mk_shadow_test_entry(va2, &tex, false, 1));
+        let _ = t.insert(c2, mk_shadow_test_entry(va2 + 0x1000, &tex, false, 2));
+        let _ = t.insert(d2, mk_shadow_test_entry(va2 + 0x4000, &tex, false, 3));
+        let _ = t.remove_with_pending(c2);
+        let o = &t.shadowed[&a2];
+        (o.generation, o.revival_gen)
+    };
+    assert!(matches!(
+        prepare_small_end_check(a2, a2_gen, Some(a2_rgen)),
+        SmallEndPrep::NoLiveCover(SmallNolcDiag {
+            kind: SmallNolcKind::NothingOverlaps,
+            in_shadowed_writers: false,
+        })
+    ));
+    {
+        let mut t = TEXTURES.lock().unwrap();
+        t.note_shadowed_write_dropped(a2);
+    }
+    assert!(matches!(
+        prepare_small_end_check(a2, a2_gen, Some(a2_rgen)),
+        SmallEndPrep::NoLiveCover(SmallNolcDiag {
+            kind: SmallNolcKind::NothingOverlaps,
+            in_shadowed_writers: true,
+        })
+    ));
+
+    // 3. Chain -> ShadowedOnly: B3 shadows A3, C3 shadows B3 (overlapping A3), D3 shadows C3 (disjoint from A3/B3).
+    let va3 = 0xE920_0000usize;
+    let (a3_gen, a3_rgen) = {
+        let mut t = TEXTURES.lock().unwrap();
+        let _ = t.insert(a3, mk_shadow_test_entry(va3, &tex, false, 1));
+        let _ = t.insert(b3, mk_shadow_test_entry(va3 + 0x2000, &tex, false, 2));
+        let _ = t.insert(c3, mk_shadow_test_entry(va3 + 0x3000, &tex, false, 3));
+        let _ = t.insert(d3, mk_shadow_test_entry(va3 + 0x6000, &tex, false, 4));
+        let _ = t.remove_with_pending(c3);
+        assert!(t.shadowed.contains_key(&b3), "B3 must remain shadowed");
+        let o = &t.shadowed[&a3];
+        (o.generation, o.revival_gen)
+    };
+    assert!(matches!(
+        prepare_small_end_check(a3, a3_gen, Some(a3_rgen)),
+        SmallEndPrep::NoLiveCover(SmallNolcDiag {
+            kind: SmallNolcKind::ShadowedOnly,
+            in_shadowed_writers: false,
+        })
+    ));
+
+    // 4. Early stop (`full_part_scan = false`) returns `part_share = None`, while diagnostic full scan returns `Mid25To75`.
+    let (s_gen, s_rgen) = {
+        let mut t = TEXTURES.lock().unwrap();
+        let mut eo = mk_shadow_test_entry(va, &tex, false, 1);
+        eo.dead_ended = false;
+        unsafe { texture_upload::populate_hashes_for_test(&eo.known, va, size) };
+        let _ = t.insert(s_old, eo);
+        let mut ec = mk_shadow_test_entry(va + 0x1000, &tex, false, 2);
+        ec.dead_ended = false;
+        let _ = t.insert(s_cov, ec);
+        let o = &t.shadowed[&s_old];
+        (o.generation, o.revival_gen)
+    };
+    buf[0..0x1000].fill(0xAA);
+    let snap = match prepare_small_end_check(s_old, s_gen, Some(s_rgen)) {
+        SmallEndPrep::Ready(s) => s,
+        _ => panic!("expected Ready(snap)"),
+    };
+    let (ev_fast, share_fast, _) = unsafe { evaluate_small_end_evidence_detailed(&snap, false) };
+    assert_eq!(ev_fast, SmallEndEvidence::Partly);
+    assert_eq!(share_fast, None);
+    let (ev_full, share_full, _) = unsafe { evaluate_small_end_evidence_detailed(&snap, true) };
+    assert_eq!(ev_full, SmallEndEvidence::Partly);
+    assert_eq!(share_full, Some(SmallPartShare::Mid25To75));
+}

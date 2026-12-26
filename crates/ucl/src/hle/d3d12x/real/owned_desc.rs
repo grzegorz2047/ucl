@@ -261,6 +261,26 @@ pub(super) fn reclaim_expired_shader_blobs() {
     }
 }
 
+#[cfg(test)]
+pub(super) fn insert_expired_shader_blob_for_test(bytes: &[u8]) -> (u64, usize) {
+    let hash = crate::gpu::shader::fnv64(bytes);
+    let key = (hash, bytes.len());
+    let arc: Arc<[u8]> = bytes.into();
+    let weak = Arc::downgrade(&arc);
+    drop(arc);
+    let shard = &SHADER_BLOBS[(hash as usize) & (SHADER_BLOB_SHARDS - 1)];
+    let mut g = shard.lock().unwrap();
+    g.get_or_insert_with(HashMap::new).entry(key).or_default().push(weak);
+    key
+}
+
+#[cfg(test)]
+pub(super) fn has_shader_blob_key_for_test(key: (u64, usize)) -> bool {
+    let shard = &SHADER_BLOBS[(key.0 as usize) & (SHADER_BLOB_SHARDS - 1)];
+    let g = shard.lock().unwrap();
+    g.as_ref().is_some_and(|m| m.contains_key(&key))
+}
+
 /// Deduplicate immutable shader blobs across lazy `OwnedDesc` instances using weak references.
 /// Titles that register tens of thousands of pipeline state variants reuse the same shader code
 /// across many descriptors; sharing one `Arc<[u8]>` per unique blob saves over 1 GiB of heap RAM

@@ -98,7 +98,7 @@ pub use dead_class_report::dead_memory_classes_line;
 
 mod texture_table;
 use texture_table::*;
-pub(in crate::hle::d3d12x) use texture_table::SmallCoverInfo;
+pub(in crate::hle::d3d12x) use texture_table::{SmallCoverInfo, SmallNolcDiag, SmallNolcKind};
 
 /// Where the title's memory of a texture is, for the census in `vram::deferred_memory_census`.
 pub(super) enum Place {
@@ -168,12 +168,35 @@ pub(super) struct SmallEndCheckSnapshot {
 /// Outcome of Phase 1 (`prepare_small_end_check`) under `TEXTURES`.
 pub(super) enum SmallEndPrep {
     Ready(SmallEndCheckSnapshot),
-    NoLiveCover,
+    NoLiveCover(SmallNolcDiag),
     GpuWritten,
     GoneOrUncovered,
     Revived,
     StateNotIdle,
     NotEndable,
+}
+
+/// Share of non-zero pages changed for a `SmallEndEvidence::Partly` entry (`rev#4383`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum SmallPartShare {
+    Lt25 = 0,
+    Mid25To75 = 1,
+    Gt75 = 2,
+}
+
+/// Classify `changed / old` into `<25%`, `25–75%`, or `>75%` using exact integer math.
+pub(super) fn classify_part_share(changed: usize, old: usize) -> Option<SmallPartShare> {
+    if old == 0 || changed == 0 || changed >= old {
+        return None;
+    }
+    if changed.saturating_mul(4) < old {
+        Some(SmallPartShare::Lt25)
+    } else if changed.saturating_mul(4) > old.saturating_mul(3) {
+        Some(SmallPartShare::Gt75)
+    } else {
+        Some(SmallPartShare::Mid25To75)
+    }
 }
 
 /// Outcome of Phase 2 (`evaluate_small_end_evidence`) run strictly outside `TEXTURES` (`rev#4226` #4).
@@ -189,7 +212,8 @@ pub(super) enum SmallEndEvidence {
 
 /// Phase 1 of `rev#4223` / `rev#4226` Commit B: verify eligibility, `!gpu_written`, and live
 /// different-range cover under `TEXTURES`, returning a compact snapshot so memory reads and
-/// hashing run unlocked.
+/// hashing run unlocked. For `NoLiveCover` (`rev#4383`), still returns the snapshot so Phase 2
+/// can measure whether title memory actually changed.
 pub(super) fn prepare_small_end_check(
     res: usize,
     generation: u64,
@@ -227,7 +251,7 @@ pub(super) fn prepare_small_end_check(
     let size = e.tex.size() as usize;
     let end = e.va.saturating_add(size);
     if !t.has_live_different_cover(res, e.va, end) {
-        return SmallEndPrep::NoLiveCover;
+        return SmallEndPrep::NoLiveCover(t.classify_nolc(res, e.va, end));
     }
     SmallEndPrep::Ready(SmallEndCheckSnapshot {
         va: e.va,
@@ -238,30 +262,45 @@ pub(super) fn prepare_small_end_check(
     })
 }
 
-/// Phase 2 of `rev#4223` / `rev#4226` Commit B: compare title memory against last-uploaded page
-/// hashes without holding `TEXTURES`, stopping immediately at the first unchanged non-zero page.
-/// Returns `(evidence, bytes_hashed)`.
-pub(super) unsafe fn evaluate_small_end_evidence(snap: &SmallEndCheckSnapshot) -> (SmallEndEvidence, u64) {
+/// Phase 2 (`rev#4390` §3): compare title memory against last-uploaded page hashes without
+/// holding `TEXTURES`. When `full_part_scan` is `false` (the default), stops at the first
+/// unchanged non-zero page and returns `None` for `part_share`.
+pub(super) unsafe fn evaluate_small_end_evidence_detailed(
+    snap: &SmallEndCheckSnapshot,
+    full_part_scan: bool,
+) -> (SmallEndEvidence, Option<SmallPartShare>, u64) {
     let pages = if snap.paged {
         page_map(snap.va, snap.size, true)
     } else {
         None
     };
-    let cmp = texture_upload::compare_known_pages(&snap.known, snap.src, snap.size, pages.as_deref(), true);
-    let ev = if cmp.had_zero_hash {
-        SmallEndEvidence::UnkPartlyKnown
+    let cmp = texture_upload::compare_known_pages(&snap.known, snap.src, snap.size, pages.as_deref(), !full_part_scan);
+    let (ev, share) = if cmp.had_zero_hash {
+        (SmallEndEvidence::UnkPartlyKnown, None)
     } else if cmp.expected_pages == 0 || cmp.known_pages != cmp.expected_pages {
-        SmallEndEvidence::UnkNoHashes
+        (SmallEndEvidence::UnkNoHashes, None)
     } else if cmp.nonzero_old_pages == 0 {
-        SmallEndEvidence::AllZero
+        (SmallEndEvidence::AllZero, None)
     } else if cmp.nonzero_same == 0 {
-        SmallEndEvidence::Changed
+        (SmallEndEvidence::Changed, None)
     } else if cmp.nonzero_changed == 0 {
-        SmallEndEvidence::Same
+        (SmallEndEvidence::Same, None)
     } else {
-        SmallEndEvidence::Partly
+        let s = if full_part_scan {
+            classify_part_share(cmp.nonzero_changed, cmp.nonzero_old_pages)
+        } else {
+            None
+        };
+        (SmallEndEvidence::Partly, s)
     };
-    (ev, cmp.bytes_hashed)
+    (ev, share, cmp.bytes_hashed)
+}
+
+/// Phase 2 helper returning `(evidence, bytes_hashed)` for existing callers/tests.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) unsafe fn evaluate_small_end_evidence(snap: &SmallEndCheckSnapshot) -> (SmallEndEvidence, u64) {
+    let (ev, _, bytes) = evaluate_small_end_evidence_detailed(snap, false);
+    (ev, bytes)
 }
 
 /// Check one shadowed entry under `TEXTURES` for `dead_textures::end_one`, returning why it is
@@ -384,6 +423,12 @@ pub(in crate::hle::d3d12x) fn remove_test_entry(res: usize) {
     let (_, _, delta, _, _) = t.remove_with_pending(res);
     adjust_pending(delta);
     update_lengths(&t);
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn test_shadowed_gen_rgen(res: usize) -> Option<(u64, u64)> {
+    let t = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    t.shadowed.get(&res).map(|e| (e.generation, e.revival_gen))
 }
 
 /// Mark a dead-ended texture pending with unknown known-pages so that if a covering placement is
@@ -516,6 +561,41 @@ pub(super) fn places(textures: &[[usize; 2]]) -> Vec<Place> {
         })
     };
     textures.iter().map(|[a, b]| of(*a).or_else(|| of(*b)).unwrap_or(Place::Unknown)).collect()
+}
+
+/// Outcome of looking up a fallback texture's layout in `TEXTURES` (`rev#4390` §4).
+pub(super) enum FallbackTitleLayout {
+    Active {
+        base: usize,
+        paged: bool,
+        tex: Arc<xg::Texture>,
+    },
+    Shadowed {
+        tex_bytes: u64,
+    },
+    Missing,
+}
+
+/// Look up live-active vs shadowed vs missing title layout for fallback telemetry without nesting locks.
+pub(super) fn fallback_title_layouts(textures: &[[usize; 2]]) -> Vec<FallbackTitleLayout> {
+    let t = TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let of = |res: usize| {
+        if let Some(e) = t.by_res.get(&res) {
+            Some(FallbackTitleLayout::Active {
+                base: if e.paged { e.va } else { e.src },
+                paged: e.paged,
+                tex: Arc::clone(&e.tex),
+            })
+        } else {
+            t.shadowed.get(&res).map(|e| FallbackTitleLayout::Shadowed {
+                tex_bytes: e.tex.size(),
+            })
+        }
+    };
+    textures
+        .iter()
+        .map(|[a, b]| of(*a).or_else(|| of(*b)).unwrap_or(FallbackTitleLayout::Missing))
+        .collect()
 }
 
 /// PC texture → its place in the title's memory

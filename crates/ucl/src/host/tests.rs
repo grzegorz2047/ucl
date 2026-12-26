@@ -30,11 +30,12 @@ fn process_memory_breakdown_formats_owners_ws_and_page_fault_rate() {
         local: Some(Segment { usage: 4_800 << 20, budget: 5_226 << 20 }),
         non_local: Some(Segment { usage: 5_100 << 20, budget: 7_395 << 20 }),
         parts: vec![
-            Part { owner: "UMA window", kind: Kind::Commit, bytes: 3_400 << 20 },
-            Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: 700 << 20 },
-            Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: 6_500 << 20 },
+            Part::new("UMA window", Kind::Commit, 3_400 << 20),
+            Part::new("sparse CPU copy", Kind::Commit, 700 << 20),
+            Part::new("D3D12 heaps", Kind::Commit, 6_500 << 20),
         ],
         aside_allocators: None,
+        live_psos: None,
         view_at_textures: None,
     };
     let line = format_process_memory_breakdown(

@@ -95,6 +95,16 @@ static SMALL_GAUGE_BYTES: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Cumulative ended counts/bytes by endable evidence (`[0]` changed, `[1]` all_zero).
 static SMALL_ENDED_EV_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SMALL_ENDED_EV_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `rev#4390` §1: zero-page-read live gauges for `NoLiveCover` items by table overlap kind:
+/// `[0]` twin (`SameRangeLive`), `[1]` `ShadowedOnly`, `[2]` `NothingOverlaps`.
+static SMALL_NOLC_KIND_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SMALL_NOLC_KIND_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// `rev#4390` §1: subset of `NoLiveCover` items present in `Table::shadowed_writers`.
+static SMALL_NOLC_WRITERS_COUNT: AtomicU64 = AtomicU64::new(0);
+static SMALL_NOLC_WRITERS_BYTES: AtomicU64 = AtomicU64::new(0);
+/// `rev#4383`: live gauges for live-covered `Partly` items by changed-page share (`<25%`, `25-75%`, `>75%`).
+static SMALL_PART_SHARE_COUNTS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static SMALL_PART_SHARE_BYTES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// `rev#4226` #6 hashing cost telemetry.
 static SMALL_HASHED_BYTES: AtomicU64 = AtomicU64::new(0);
 static SMALL_HASHED_US: AtomicU64 = AtomicU64::new(0);
@@ -131,6 +141,61 @@ pub(in crate::hle::d3d12x) fn small_evidence_gauges() -> ([u64; 6], [u64; 6], [u
     )
 }
 
+/// `(nolc_kind_counts[3], nolc_kind_bytes[3], nolc_writers[2], part_share_counts[3], part_share_bytes[3])`.
+pub(in crate::hle::d3d12x) fn small_nolc_and_part_gauges() -> ([u64; 3], [u64; 3], [u64; 2], [u64; 3], [u64; 3]) {
+    (
+        std::array::from_fn(|i| SMALL_NOLC_KIND_COUNTS[i].load(Ordering::Relaxed)),
+        std::array::from_fn(|i| SMALL_NOLC_KIND_BYTES[i].load(Ordering::Relaxed)),
+        [
+            SMALL_NOLC_WRITERS_COUNT.load(Ordering::Relaxed),
+            SMALL_NOLC_WRITERS_BYTES.load(Ordering::Relaxed),
+        ],
+        std::array::from_fn(|i| SMALL_PART_SHARE_COUNTS[i].load(Ordering::Relaxed)),
+        std::array::from_fn(|i| SMALL_PART_SHARE_BYTES[i].load(Ordering::Relaxed)),
+    )
+}
+
+fn set_item_nolc_diag(
+    item: &mut SmallPendingItem,
+    next: Option<(super::super::title_textures::SmallNolcDiag, u64)>,
+) {
+    if let Some((old_d, old_b)) = item.last_nolc_diag.take() {
+        SMALL_NOLC_KIND_COUNTS[old_d.kind as usize].fetch_sub(1, Ordering::Relaxed);
+        SMALL_NOLC_KIND_BYTES[old_d.kind as usize].fetch_sub(old_b, Ordering::Relaxed);
+        if old_d.in_shadowed_writers {
+            SMALL_NOLC_WRITERS_COUNT.fetch_sub(1, Ordering::Relaxed);
+            SMALL_NOLC_WRITERS_BYTES.fetch_sub(old_b, Ordering::Relaxed);
+        }
+    }
+    if let Some((new_d, new_b)) = next {
+        SMALL_NOLC_KIND_COUNTS[new_d.kind as usize].fetch_add(1, Ordering::Relaxed);
+        SMALL_NOLC_KIND_BYTES[new_d.kind as usize].fetch_add(new_b, Ordering::Relaxed);
+        if new_d.in_shadowed_writers {
+            SMALL_NOLC_WRITERS_COUNT.fetch_add(1, Ordering::Relaxed);
+            SMALL_NOLC_WRITERS_BYTES.fetch_add(new_b, Ordering::Relaxed);
+        }
+        item.last_nolc_diag = Some((new_d, new_b));
+    }
+}
+
+fn set_item_part_share(item: &mut SmallPendingItem, next: Option<(super::super::title_textures::SmallPartShare, u64)>) {
+    if let Some((old_s, old_b)) = item.last_part_share.take() {
+        SMALL_PART_SHARE_COUNTS[old_s as usize].fetch_sub(1, Ordering::Relaxed);
+        SMALL_PART_SHARE_BYTES[old_s as usize].fetch_sub(old_b, Ordering::Relaxed);
+    }
+    if let Some((new_s, new_b)) = next {
+        SMALL_PART_SHARE_COUNTS[new_s as usize].fetch_add(1, Ordering::Relaxed);
+        SMALL_PART_SHARE_BYTES[new_s as usize].fetch_add(new_b, Ordering::Relaxed);
+        item.last_part_share = Some((new_s, new_b));
+    }
+}
+
+fn clear_item_gauges(item: &mut SmallPendingItem) {
+    set_item_gauge(item, None);
+    set_item_nolc_diag(item, None);
+    set_item_part_share(item, None);
+}
+
 fn set_item_gauge(item: &mut SmallPendingItem, next: Option<(SmallGaugeClass, u64)>) {
     if let Some((old_c, old_b)) = item.last_gauge.take() {
         SMALL_GAUGE_COUNTS[old_c as usize].fetch_sub(1, Ordering::Relaxed);
@@ -140,6 +205,10 @@ fn set_item_gauge(item: &mut SmallPendingItem, next: Option<(SmallGaugeClass, u6
         SMALL_GAUGE_COUNTS[new_c as usize].fetch_add(1, Ordering::Relaxed);
         SMALL_GAUGE_BYTES[new_c as usize].fetch_add(new_b, Ordering::Relaxed);
         item.last_gauge = Some((new_c, new_b));
+    }
+    if next.is_none() {
+        set_item_nolc_diag(item, None);
+        set_item_part_share(item, None);
     }
 }
 
@@ -323,6 +392,9 @@ struct SmallPendingItem {
     generation: u64,
     revival_gen: u64,
     last_gauge: Option<(SmallGaugeClass, u64)>,
+    last_nolc_diag: Option<(super::super::title_textures::SmallNolcDiag, u64)>,
+    last_part_share: Option<(super::super::title_textures::SmallPartShare, u64)>,
+    part_share_scanned: bool,
 }
 
 impl Ord for SmallPendingItem {
@@ -550,6 +622,29 @@ fn parse_end_small_tex(env: Option<&str>) -> bool {
     )
 }
 
+/// Pure parser for `UCL_SMALL_PART_SHARE_DIAG`: default OFF (`false`, `rev#4390` §3).
+fn parse_part_share_diag(env: Option<&str>) -> bool {
+    matches!(
+        env.map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
+    )
+}
+
+/// Diagnostic-only switch enabling one full page scan per `Partly` live-covered small texture
+/// (`UCL_SMALL_PART_SHARE_DIAG=1|on|true`; default OFF so normal `tick()` stops at first unchanged page).
+fn part_share_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_part_share_diag(std::env::var("UCL_SMALL_PART_SHARE_DIAG").ok().as_deref());
+        if on {
+            crate::xlog_info!(
+                "D3D12.X: UCL_SMALL_PART_SHARE_DIAG=1: measuring changed-page share once per Partly small texture"
+            );
+        }
+        on
+    })
+}
+
 /// Whether deferred `small_tex` textures are ended when dead (`UCL_END_SMALL_TEX`, default `1`).
 pub(in crate::hle::d3d12x) fn end_small_tex_enabled() -> bool {
     if !super::super::small_tex::defer_enabled() {
@@ -758,6 +853,8 @@ fn unmaterialize_detailed(placeholder: usize, state: u32) -> Result<(ID3D12Resou
     e.ended_saved_bytes = saved_bytes;
     e.materialized_reserved = false;
     e.materialized_l0 = false;
+    e.fallback_reason = None;
+    e.fallback_uploaded = false;
     e.initial_state = state;
     e.min_srv_mip = None;
     e.touch_mask = 0;
@@ -916,6 +1013,9 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                             generation,
                             revival_gen: rgen,
                             last_gauge: None,
+                            last_nolc_diag: None,
+                            last_part_share: None,
+                            part_share_scanned: false,
                         }));
                     }
                 }
@@ -1024,10 +1124,11 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
             let ss = small_live_srv_stats();
             let sc = small_cover_diag_stats();
             let (gc, gb, ec, eb, h_bytes, h_us) = small_evidence_gauges();
+            let (nk, nb, nw, pc, pb) = small_nolc_and_part_gauges();
             let (mk_m, mk_c, mk_gc) = marker_stats();
             let heap_mb = super::super::small_tex::heap_bytes_total() >> 20;
             crate::xlog_info!(
-                "D3D12.X: {n} dead textures ended so far ({} descriptors nulled); {} came back; {} views restored; {} dead ones left alone for a view outside the shared heap; {} still dead; small: {sm_end} ended ({} MB), {sm_back} came back, heap={heap_mb}MB; small_srv(with_srv={}, slots={}, nulled_tex={}, back={}); small_cover(w_yes/no): eq={}/{} cont={}/{} part={}/{} unk={}; small_ev_ended(ch={}/{}M az={}/{}M) small_ev_live(same={}/{}M part={}/{}M unk_no={}/{}M unk_pk={}/{}M unk_gw={}/{}M nolc={}/{}M hash={}M/{}ms); markers(mag2d={mk_m} cyan={mk_c} gone_cp={mk_gc}); q={}, stale(gone={}, rev={}, pin={}, state={}, ne={})",
+                "D3D12.X: {n} dead textures ended so far ({} descriptors nulled); {} came back; {} views restored; {} dead ones left alone for a view outside the shared heap; {} still dead; small: {sm_end} ended ({} MB), {sm_back} came back, heap={heap_mb}MB; small_srv(with_srv={}, slots={}, nulled_tex={}, back={}); small_cover(w_yes/no): eq={}/{} cont={}/{} part={}/{} unk={}; small_ev_ended(ch={}/{}M az={}/{}M) small_ev_live(same={}/{}M part={}/{}M unk_no={}/{}M unk_pk={}/{}M unk_gw={}/{}M nolc={}/{}M hash={}M/{}ms); nolc_kind(twin={}/{}M sh_only={}/{}M none={}/{}M sw={}/{}M); part_share(<25={}/{}M 25-75={}/{}M >75={}/{}M); markers(mag2d={mk_m} cyan={mk_c} gone_cp={mk_gc}); q={}, stale(gone={}, rev={}, pin={}, state={}, ne={})",
                 STATS[1].load(Ordering::Relaxed),
                 STATS[2].load(Ordering::Relaxed),
                 STATS[4].load(Ordering::Relaxed),
@@ -1055,6 +1156,13 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 gc[5], gb[5] >> 20,
                 h_bytes >> 20,
                 h_us / 1000,
+                nk[0], nb[0] >> 20,
+                nk[1], nb[1] >> 20,
+                nk[2], nb[2] >> 20,
+                nw[0], nw[1] >> 20,
+                pc[0], pb[0] >> 20,
+                pc[1], pb[1] >> 20,
+                pc[2], pb[2] >> 20,
                 q_len,
                 st[0],
                 st[1],
@@ -1102,9 +1210,12 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 Some(item.revival_gen),
             ) {
                 super::super::title_textures::SmallEndPrep::Ready(snap) => snap,
-                super::super::title_textures::SmallEndPrep::NoLiveCover => {
+                super::super::title_textures::SmallEndPrep::NoLiveCover(diag) => {
+                    // `rev#4390` §1 & §3: zero page reads for `nolc`; classify overlap kind only.
                     let b = pending_bytes_of(item.res);
+                    set_item_part_share(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::NoLiveCover, b)));
+                    set_item_nolc_diag(&mut item, Some((diag, b)));
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
                     requeue.push(item);
@@ -1113,6 +1224,8 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 }
                 super::super::title_textures::SmallEndPrep::GpuWritten => {
                     let b = pending_bytes_of(item.res);
+                    set_item_nolc_diag(&mut item, None);
+                    set_item_part_share(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::UnkGpuWritten, b)));
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
@@ -1121,13 +1234,13 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                     continue;
                 }
                 super::super::title_textures::SmallEndPrep::GoneOrUncovered => {
-                    set_item_gauge(&mut item, None);
+                    clear_item_gauges(&mut item);
                     SMALL_STALE_STATS[StaleReason::GoneOrUncovered as usize].fetch_add(1, Ordering::Relaxed);
                     phase1_skipped += 1;
                     continue;
                 }
                 super::super::title_textures::SmallEndPrep::Revived => {
-                    set_item_gauge(&mut item, None);
+                    clear_item_gauges(&mut item);
                     SMALL_STALE_STATS[StaleReason::Revived as usize].fetch_add(1, Ordering::Relaxed);
                     phase1_skipped += 1;
                     continue;
@@ -1140,15 +1253,18 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                     continue;
                 }
                 super::super::title_textures::SmallEndPrep::NotEndable => {
-                    set_item_gauge(&mut item, None);
+                    clear_item_gauges(&mut item);
                     SMALL_STALE_STATS[StaleReason::NotEndable as usize].fetch_add(1, Ordering::Relaxed);
                     phase1_skipped += 1;
                     continue;
                 }
             };
-            // Phase 2 (UNLOCKED): hash with early exit on first unchanged non-zero page.
+            // Phase 2 (UNLOCKED): stop at first unchanged non-zero page unless diagnostic full scan
+            // (`UCL_SMALL_PART_SHARE_DIAG=1`) has not yet measured this item.
+            let full_part_scan = part_share_diag_enabled() && !item.part_share_scanned;
             let t_hash = Instant::now();
-            let (ev, bytes_hashed) = super::super::title_textures::evaluate_small_end_evidence(&snap);
+            let (ev, part_share, bytes_hashed) =
+                super::super::title_textures::evaluate_small_end_evidence_detailed(&snap, full_part_scan);
             let hash_us = t_hash.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if bytes_hashed > 0 {
                 hashed_count += 1;
@@ -1162,6 +1278,8 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 super::super::title_textures::SmallEndEvidence::AllZero => 1usize,
                 super::super::title_textures::SmallEndEvidence::Same => {
                     let b = pending_bytes_of(item.res);
+                    set_item_nolc_diag(&mut item, None);
+                    set_item_part_share(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::Same, b)));
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
@@ -1170,7 +1288,12 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 }
                 super::super::title_textures::SmallEndEvidence::Partly => {
                     let b = pending_bytes_of(item.res);
+                    set_item_nolc_diag(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::Partly, b)));
+                    if full_part_scan {
+                        item.part_share_scanned = true;
+                        set_item_part_share(&mut item, part_share.map(|ps| (ps, b)));
+                    }
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
                     requeue.push(item);
@@ -1178,6 +1301,8 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 }
                 super::super::title_textures::SmallEndEvidence::UnkNoHashes => {
                     let b = pending_bytes_of(item.res);
+                    set_item_nolc_diag(&mut item, None);
+                    set_item_part_share(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::UnkNoHashes, b)));
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
@@ -1186,6 +1311,8 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                 }
                 super::super::title_textures::SmallEndEvidence::UnkPartlyKnown => {
                     let b = pending_bytes_of(item.res);
+                    set_item_nolc_diag(&mut item, None);
+                    set_item_part_share(&mut item, None);
                     set_item_gauge(&mut item, Some((SmallGaugeClass::UnkPartlyKnown, b)));
                     item.backoff_secs = next_backoff_secs(item.backoff_secs);
                     item.due_at = now + Duration::from_secs(item.backoff_secs);
@@ -1195,9 +1322,15 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
             };
             // Phase 3: re-verify generation/revival_gen/!gpu_written/live cover under locks and end.
             let q_len = s.pending_small.len();
-            match end_one(item.res, item.generation, Some(item.revival_gen), q_len, &mut s.waiting_small) {
+            match end_one(
+                item.res,
+                item.generation,
+                Some(item.revival_gen),
+                q_len,
+                &mut s.waiting_small,
+            ) {
                 (EndOutcome::Ended, ended_bytes) => {
-                    set_item_gauge(&mut item, None);
+                    clear_item_gauges(&mut item);
                     SMALL_ENDED_EV_COUNTS[end_ev_slot].fetch_add(1, Ordering::Relaxed);
                     SMALL_ENDED_EV_BYTES[end_ev_slot].fetch_add(ended_bytes, Ordering::Relaxed);
                     small_drained += 1;
@@ -1212,7 +1345,7 @@ pub(in crate::hle::d3d12x) unsafe fn tick() {
                         item.due_at = now + DEAD_FOR;
                         requeue.push(item);
                     } else {
-                        set_item_gauge(&mut item, None);
+                        clear_item_gauges(&mut item);
                     }
                 }
             }
@@ -1299,6 +1432,9 @@ mod tests {
             touch_mask: TOUCH_SRV,
             min_srv_mip: Some(1),
             whole_upload_due: true,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         };
         let placeholder = 0x7E57_DEAD_0001usize;
         let put = |e: DeferredEntry| {
@@ -1436,6 +1572,9 @@ mod tests {
             touch_mask: TOUCH_SRV,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         };
         assert!(may_end_with(&e, false, true));
         assert!(!may_end_with(&e, true, false));
@@ -1487,6 +1626,9 @@ mod tests {
                 touch_mask: TOUCH_SRV,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             };
             drop(lock_deferred().get_or_insert_with(HashMap::new).insert(placeholder, e));
         };
@@ -1564,6 +1706,9 @@ mod tests {
             touch_mask: TOUCH_SRV,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         };
         drop(lock_deferred().get_or_insert_with(HashMap::new).insert(placeholder, e));
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1834,6 +1979,9 @@ mod tests {
                 touch_mask: TOUCH_SRV,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             };
             drop(lock_deferred().get_or_insert_with(HashMap::new).insert(ph, e));
             DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1944,6 +2092,9 @@ mod tests {
             generation: 1,
             revival_gen: 0,
             last_gauge: None,
+            last_nolc_diag: None,
+            last_part_share: None,
+            part_share_scanned: false,
         }));
         // Fresh item due at t0 + 20s.
         heap.push(Reverse(SmallPendingItem {
@@ -1954,6 +2105,9 @@ mod tests {
             generation: 1,
             revival_gen: 0,
             last_gauge: None,
+            last_nolc_diag: None,
+            last_part_share: None,
+            part_share_scanned: false,
         }));
         let first = heap.pop().unwrap().0;
         let second = heap.pop().unwrap().0;
@@ -1971,6 +2125,9 @@ mod tests {
             generation: 1,
             revival_gen: 0,
             last_gauge: None,
+            last_nolc_diag: None,
+            last_part_share: None,
+            part_share_scanned: false,
         };
         let (c0, b0, ..) = small_evidence_gauges();
         set_item_gauge(&mut item, Some((SmallGaugeClass::Same, 4096)));
@@ -2008,5 +2165,68 @@ mod tests {
         };
         assert_eq!(marker_srv_desc_for(Some(&srv_cube)).ViewDimension, D3D12_SRV_DIMENSION_TEXTURECUBE);
         assert_eq!(marker_srv_desc_for(None).ViewDimension, D3D12_SRV_DIMENSION_TEXTURE2D);
+    }
+
+    #[test]
+    fn nolc_chain_and_part_share_diag_parse() {
+        use crate::hle::d3d12x::title_textures::{
+            check_covered_for_dead_texture, classify_part_share,
+            prepare_small_end_check, register_test_active_entry, remove_test_entry,
+            test_shadowed_gen_rgen, CoveredCheck, SmallEndPrep, SmallNolcDiag,
+            SmallNolcKind, SmallPartShare,
+        };
+        let _vram_lock = super::VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!parse_part_share_diag(None));
+        assert!(!parse_part_share_diag(Some("")));
+        assert!(!parse_part_share_diag(Some("0")));
+        assert!(!parse_part_share_diag(Some("off")));
+        assert!(!parse_part_share_diag(Some("false")));
+        assert!(parse_part_share_diag(Some("1")));
+        assert!(parse_part_share_diag(Some("on")));
+        assert!(parse_part_share_diag(Some("true")));
+        assert!(parse_part_share_diag(Some(" TRUE ")));
+        assert_eq!(classify_part_share(1, 10), Some(SmallPartShare::Lt25));
+        assert_eq!(classify_part_share(2, 4), Some(SmallPartShare::Mid25To75));
+        assert_eq!(classify_part_share(3, 4), Some(SmallPartShare::Mid25To75));
+        assert_eq!(classify_part_share(4, 5), Some(SmallPartShare::Gt75));
+        assert_eq!(classify_part_share(0, 4), None);
+        assert_eq!(classify_part_share(4, 4), None);
+
+        let _on = enable_for_test();
+        let _small_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
+
+        let mut d = [0u8; 0x38];
+        d[0..4].copy_from_slice(&3u32.to_le_bytes());
+        d[0x10..0x18].copy_from_slice(&64u64.to_le_bytes());
+        d[0x18..0x1C].copy_from_slice(&64u32.to_le_bytes());
+        d[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        d[0x1E..0x20].copy_from_slice(&1u16.to_le_bytes());
+        d[0x20..0x24].copy_from_slice(&28u32.to_le_bytes());
+        d[0x24..0x28].copy_from_slice(&1u32.to_le_bytes());
+        d[0x2C..0x30].copy_from_slice(&0x105u32.to_le_bytes());
+        let tex = std::sync::Arc::new(crate::hle::xg::Texture::new(&d).unwrap());
+
+        // Chain: C covers A, D covers C (not A), remove C -> A stays shadowed with NothingOverlaps.
+        let (a, c, d_res) = (0x7E5A_2001usize, 0x7E5A_2002usize, 0x7E5A_2003usize);
+        let base_va = 0x8A_0000_0000usize;
+        register_test_active_entry(a, base_va, std::sync::Arc::clone(&tex), false, D3D12_RESOURCE_STATE_COMMON);
+        register_test_active_entry(c, base_va + 0x1000, std::sync::Arc::clone(&tex), false, D3D12_RESOURCE_STATE_COMMON);
+        register_test_active_entry(d_res, base_va + 0x4000, tex, false, D3D12_RESOURCE_STATE_COMMON);
+        remove_test_entry(c);
+        let (gen, rgen) = test_shadowed_gen_rgen(a).expect("A must stay shadowed in chain");
+
+        assert!(matches!(
+            prepare_small_end_check(a, gen, Some(rgen)),
+            SmallEndPrep::NoLiveCover(SmallNolcDiag {
+                kind: SmallNolcKind::NothingOverlaps,
+                in_shadowed_writers: false,
+            })
+        ));
+        assert_eq!(
+            check_covered_for_dead_texture(a, gen, Some(rgen), true),
+            CoveredCheck::NoLiveCover
+        );
+        remove_test_entry(a);
+        remove_test_entry(d_res);
     }
 }

@@ -354,6 +354,24 @@ impl Texture {
         self.plane_surface(self.main as u32).map_or(0, |(s, at)| at + s.mip_offset(i))
     }
 
+    /// `(byte_offset, byte_len)` ranges in title memory for every slice/layer of mip level `mip`.
+    /// For 2D/array/cube textures (`depth == 0`), returns one range per array slice; for 3D volumes
+    /// (`depth > 0`), per-mip ranges are not modelled and this returns empty.
+    pub fn mip_byte_ranges(&self, mip: usize) -> Vec<(u64, u64)> {
+        let Some((s, at)) = self.plane_surface(self.main as u32) else {
+            return Vec::new();
+        };
+        if s.depth > 0 || mip >= s.chain.levels.len() {
+            return Vec::new();
+        }
+        let (pw, ph) = s.padded(mip);
+        let slice_len = (pw * ph) as u64 * s.bpe as u64;
+        let off = s.mip_offset(mip);
+        (0..s.array as usize)
+            .map(|slice| (at + slice as u64 * s.chain.slice_bytes as u64 + off, slice_len))
+            .collect()
+    }
+
     /// byte offset of element (x, y) of level `i` in slice `slice` of the texels
     pub fn element_offset(&self, i: usize, x: usize, y: usize, slice: usize) -> u64 {
         self.plane_surface(self.main as u32).map_or(0, |(s, at)| at + s.element_offset(i, x, y, slice))

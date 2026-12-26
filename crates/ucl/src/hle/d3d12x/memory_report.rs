@@ -45,6 +45,17 @@ pub struct Part {
     pub owner: &'static str,
     pub kind: Kind,
     pub bytes: u64,
+    pub count: Option<u64>,
+}
+
+impl Part {
+    pub const fn new(owner: &'static str, kind: Kind, bytes: u64) -> Self {
+        Self { owner, kind, bytes, count: None }
+    }
+
+    pub const fn counted(owner: &'static str, kind: Kind, bytes: u64, count: u64) -> Self {
+        Self { owner, kind, bytes, count: Some(count) }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -60,9 +71,22 @@ pub struct Snapshot {
     pub non_local: Option<Segment>,
     pub parts: Vec<Part>,
     pub aside_allocators: Option<usize>,
+    pub live_psos: Option<(usize, u64)>,
     /// Resident bytes owned by live view-by-address textures (sub-figure of existing video owners;
     /// deliberately kept out of `parts` so it is never double-counted in `counted()` / `other()`).
     pub view_at_textures: Option<u64>,
+}
+
+/// Which DXGI segment receives `UPLOAD`/`READBACK`/`CUSTOM` allocations and L0 spill rows.
+/// On zero-budget UMA adapters (e.g. PS5 `non_local = 0/0`), `vkd3d-proton` reports all heaps in
+/// `local.usage`, so charging staging/L0 rows to `Kind::Video` prevents negative `non-local other`
+/// and hides them out of `Video other`.
+pub(crate) fn staging_kind_for(non_local: Option<Segment>) -> Kind {
+    if non_local.is_some_and(|s| s.budget == 0 && s.usage == 0) {
+        Kind::Video
+    } else {
+        Kind::NonLocal
+    }
 }
 
 impl Snapshot {
@@ -86,9 +110,12 @@ impl Snapshot {
         let smb = |b: i64| b / (1 << 20);
         let parts = |kind: Kind| {
             let mut out: Vec<String> = self.parts.iter().filter(|p| p.kind == kind)
-                .map(|p| format!("{} {}", p.owner, mb(p.bytes))).collect();
+                .map(|p| match p.count {
+                    Some(n) => format!("{} {} [n={n}]", p.owner, mb(p.bytes)),
+                    None => format!("{} {}", p.owner, mb(p.bytes)),
+                }).collect();
             if let Some(other) = self.other(kind) {
-                out.push(format!("other {}", smb(other)));
+                out.push(format!("other (driver + unnamed) {}", smb(other)));
             }
             out.join(", ")
         };
@@ -104,11 +131,15 @@ impl Snapshot {
             Some(n) => format!("; put-aside PC allocators {n}"),
             None => String::new(),
         };
+        let psos = match self.live_psos {
+            Some((n, dxil_bytes)) => format!("; live PSOs {n} ({} MB DXIL)", mb(dxil_bytes)),
+            None => String::new(),
+        };
         let view_at = match self.view_at_textures {
             Some(bytes) => format!("; view-at textures {}", mb(bytes)),
             None => String::new(),
         };
-        format!("memory by owner (MB): {commit}; {}; {}{aside}{view_at}",
+        format!("memory by owner (MB): {commit}; {}; {}{aside}{psos}{view_at}",
             segment("video memory", self.local, Kind::Video),
             segment("non-local", self.non_local, Kind::NonLocal))
     }
@@ -302,57 +333,86 @@ fn snapshot_for_device(raw: *mut std::ffi::c_void) -> Snapshot {
     let (arenas, arena_slack) = super::vram::arena_active_and_slack_bytes_for(device);
     let target_pools_retired = super::vram::retiring_pool_bytes_for(device);
     let (pools, mapped, retired, sparse_commit, sparse_non_local, empty_sparse) = super::sparse::memory_bytes_for(device);
-    let committed_textures = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::TrackedSampledTexture)
-        .saturating_add(super::vram::deferred_small_committed_bytes_for(device));
-    let two_pass = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::TwoPass);
-    let split_scratch = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::SplitScratch);
-    let small_tex_heaps = super::small_tex::heap_bytes_for(device);
+    let add_stats = |a: (u64, u64), b: (u64, u64)| (a.0.saturating_add(b.0), a.1.saturating_add(b.1));
+    let committed_textures = add_stats(
+        super::real::committed_default_stats_for(device, super::real::CommittedOwner::TrackedSampledTexture),
+        super::vram::deferred_small_committed_stats_for(device),
+    );
+    let deferred_fallback = super::vram::deferred_fallback_committed_stats_for(device);
+    let two_pass = super::real::committed_default_stats_for(device, super::real::CommittedOwner::TwoPass);
+    let split_scratch = super::real::committed_default_stats_for(device, super::real::CommittedOwner::SplitScratch);
+    let small_tex_l1 = super::small_tex::l1_heap_stats_for(device);
+    let small_tex_l0 = super::small_tex::l0_heap_stats_for(device);
+    let small_tex_zero_default = super::small_tex::zero_state_stats_for(device);
     let depth_twins = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::DepthTwin)
         .saturating_add(super::depth_uav::lazy_backing_bytes_for(device));
     let late_release = super::late_release::held_bytes_for(device)
+        .saturating_add(super::vram::retiring_deferred_fallback_bytes_for(device))
         .saturating_add(super::real::committed_default_bytes_for(device, super::real::CommittedOwner::LetGo));
-    let other_committed_default = super::real::committed_default_bytes_for(device, super::real::CommittedOwner::Other);
+    let (title_heaps_video, title_heaps_nl) = super::real::title_heap_stats_for(device);
+    let mut helper_heaps = super::vram::helper_heap_stats_for(device);
+    helper_heaps = add_stats(helper_heaps, super::vram::castable_placeholder_heap_stats_for(device));
+    helper_heaps = add_stats(helper_heaps, super::sparse::helper_heap_stats_for(device));
+    helper_heaps = add_stats(helper_heaps, super::present::last_frame_copy_stats_for(device));
+    helper_heaps = add_stats(helper_heaps, small_tex_zero_default);
+    let internal_default = super::real::committed_default_stats_for(device, super::real::CommittedOwner::InternalHelper);
+    let other_committed_default = super::real::committed_default_stats_for(device, super::real::CommittedOwner::Other);
+    let non_default_committed = super::real::committed_non_default_stats_for(device);
+    let aligned_cbv = super::real::aligned_cbv_ring_stats_for(device);
     let l0_spilled_textures = super::vram::live_l0_bytes();
     let texture_upload_staging = super::texture_upload::free_bytes_for(device)
         .saturating_add(super::title_textures::in_flight_upload_bytes());
     let aside_allocators = Some(super::alloc_pool::aside_count());
+    let live_psos = {
+        let st = super::real::live_native_pso_stats();
+        Some((st.total_count(), st.total_dxil_bytes()))
+    };
     let view_at_textures = super::real::view_at_live_bytes_for(device);
     let (local, non_local) = video_memory(raw);
+    let staging_kind = staging_kind_for(non_local);
     let uma = crate::gpu::uma::existing().map_or(0, |u| u64::try_from(u.size()).unwrap_or(u64::MAX));
     let (uma_non_local, uma_local) = super::real::uma_dxgi_bytes_for(device);
     let b = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let mut parts = vec![
-        Part { owner: "UMA window", kind: Kind::Commit, bytes: uma },
-        Part { owner: "sparse CPU copy", kind: Kind::Commit, bytes: b(sparse_commit) },
-        Part { owner: "D3D12 heaps", kind: Kind::Commit, bytes: heap_charge(local, non_local, uma_non_local, uma_local) },
-        Part { owner: "target pages", kind: Kind::Video, bytes: b(pages) },
-        Part { owner: "target pools empty", kind: Kind::Video, bytes: b(empty_targets) },
-        Part { owner: "target slack incl cooling", kind: Kind::Video, bytes: b(page_pools.saturating_sub(pages).saturating_sub(empty_targets)) },
-        Part { owner: "target pools retired", kind: Kind::Video, bytes: target_pools_retired },
-        Part { owner: "arenas", kind: Kind::Video, bytes: arenas },
-        Part { owner: "arena slack", kind: Kind::Video, bytes: arena_slack },
-        Part { owner: "sparse tiles", kind: Kind::Video, bytes: b(mapped) },
-        Part { owner: "sparse pools empty", kind: Kind::Video, bytes: b(empty_sparse) },
-        Part { owner: "sparse pool fragments", kind: Kind::Video, bytes: b(pools.saturating_sub(mapped).saturating_sub(empty_sparse)) },
-        Part { owner: "sparse pools retired", kind: Kind::Video, bytes: b(retired) },
-        Part { owner: "tracked committed sampled textures", kind: Kind::Video, bytes: committed_textures },
-        Part { owner: "two-pass buffers", kind: Kind::Video, bytes: two_pass },
-        Part { owner: "split scratch", kind: Kind::Video, bytes: split_scratch },
-        Part { owner: "small-texture heaps", kind: Kind::Video, bytes: small_tex_heaps },
-        Part { owner: "depth twins", kind: Kind::Video, bytes: depth_twins },
-        Part { owner: "late_release", kind: Kind::Video, bytes: late_release },
-        Part { owner: "other committed DEFAULT", kind: Kind::Video, bytes: other_committed_default },
-        Part { owner: "L0 spilled textures", kind: Kind::NonLocal, bytes: l0_spilled_textures },
-        Part { owner: "texture upload staging", kind: Kind::NonLocal, bytes: texture_upload_staging },
-        Part { owner: "sparse staging/readback", kind: Kind::NonLocal, bytes: b(sparse_non_local) },
+        Part::new("UMA window", Kind::Commit, uma),
+        Part::new("sparse CPU copy", Kind::Commit, b(sparse_commit)),
+        Part::new("D3D12 heaps", Kind::Commit, heap_charge(local, non_local, uma_non_local, uma_local)),
+        Part::new("target pages", Kind::Video, b(pages)),
+        Part::new("target pools empty", Kind::Video, b(empty_targets)),
+        Part::new("target slack incl cooling", Kind::Video, b(page_pools.saturating_sub(pages).saturating_sub(empty_targets))),
+        Part::new("target pools retired", Kind::Video, target_pools_retired),
+        Part::new("arenas", Kind::Video, arenas),
+        Part::new("arena slack", Kind::Video, arena_slack),
+        Part::new("sparse tiles", Kind::Video, b(mapped)),
+        Part::new("sparse pools empty", Kind::Video, b(empty_sparse)),
+        Part::new("sparse pool fragments", Kind::Video, b(pools.saturating_sub(mapped).saturating_sub(empty_sparse))),
+        Part::new("sparse pools retired", Kind::Video, b(retired)),
+        Part::counted("tracked committed sampled textures", Kind::Video, committed_textures.0, committed_textures.1),
+        Part::counted("deferred fallback committed", Kind::Video, deferred_fallback.0, deferred_fallback.1),
+        Part::counted("two-pass buffers", Kind::Video, two_pass.0, two_pass.1),
+        Part::counted("split scratch", Kind::Video, split_scratch.0, split_scratch.1),
+        Part::counted("small-texture heaps", Kind::Video, small_tex_l1.0, small_tex_l1.1),
+        Part::new("depth twins", Kind::Video, depth_twins),
+        Part::new("late_release", Kind::Video, late_release),
+        Part::counted("title heaps", Kind::Video, title_heaps_video.0, title_heaps_video.1),
+        Part::counted("internal helper heaps", Kind::Video, helper_heaps.0, helper_heaps.1),
+        Part::counted("internal committed DEFAULT", Kind::Video, internal_default.0, internal_default.1),
+        Part::counted("other committed DEFAULT", Kind::Video, other_committed_default.0, other_committed_default.1),
+        Part::new("L0 spilled textures", staging_kind, l0_spilled_textures),
+        Part::counted("small-texture L0 heaps", staging_kind, small_tex_l0.0, small_tex_l0.1),
+        Part::new("texture upload staging", staging_kind, texture_upload_staging),
+        Part::new("sparse staging/readback", staging_kind, b(sparse_non_local)),
+        Part::counted("title non-DEFAULT heaps", staging_kind, title_heaps_nl.0, title_heaps_nl.1),
+        Part::counted("non-DEFAULT committed", staging_kind, non_default_committed.0, non_default_committed.1),
+        Part::counted("aligned CBV ring", staging_kind, aligned_cbv.0, aligned_cbv.1),
     ];
     if uma_non_local > 0 {
-        parts.push(Part { owner: "UMA window", kind: Kind::NonLocal, bytes: uma_non_local });
+        parts.push(Part::new("UMA window", Kind::NonLocal, uma_non_local));
     }
     if uma_local > 0 {
-        parts.push(Part { owner: "UMA window (local)", kind: Kind::Video, bytes: uma_local });
+        parts.push(Part::new("UMA window (local)", Kind::Video, uma_local));
     }
-    Snapshot { commit: process_commit(), local, non_local, parts, aside_allocators, view_at_textures }
+    Snapshot { commit: process_commit(), local, non_local, parts, aside_allocators, live_psos, view_at_textures }
 }
 
 pub mod va_sweep;

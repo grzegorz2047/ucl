@@ -3739,6 +3739,26 @@ pub(in crate::hle::d3d12x) fn page_bytes_for(device: usize) -> (usize, usize, us
     (pages, pools_pages.saturating_mul(PAGE), empty_pages.saturating_mul(PAGE))
 }
 
+/// Live `(bytes, count)` of internal helper heaps (`zero_heap`, plus `placeholder_heap` only when
+/// it is a distinct `ID3D12Heap`) owned by `Pages` on `device`.
+pub(in crate::hle::d3d12x) fn helper_heap_stats_for(device: usize) -> (u64, u64) {
+    let g = PAGES.lock().unwrap();
+    let Some(Some(p)) = g.get(&device) else { return (0, 0) };
+    let (mut bytes, mut count) = (0u64, 0u64);
+    let zero_raw = p.zero_heap.as_ref().map(|(h, tiles)| {
+        bytes = bytes.saturating_add((*tiles as u64).saturating_mul(PAGE as u64));
+        count = count.saturating_add(1);
+        h.as_raw()
+    });
+    if let Some((ph, ph_bytes)) = p.placeholder_heap.as_ref() {
+        if zero_raw != Some(ph.as_raw()) {
+            bytes = bytes.saturating_add(*ph_bytes);
+            count = count.saturating_add(1);
+        }
+    }
+    (bytes, count)
+}
+
 #[cfg(test)]
 pub(super) fn held_unmaps_for(device: usize) -> usize {
     let g = PAGES.lock().unwrap();

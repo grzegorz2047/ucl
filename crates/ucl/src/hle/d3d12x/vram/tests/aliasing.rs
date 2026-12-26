@@ -719,6 +719,9 @@ fn texture_is_known_unaliased_handles_castable_primary_exclusive_arena_and_mater
         touch_mask: 0,
         min_srv_mip: None,
         whole_upload_due: false,
+        fallback_reason: None,
+        fallback_uploaded: false,
+        fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
     };
     unsafe {
         let _pages_guard = register_test_page_target_for_unaliased(real_raw, def_va, 1);

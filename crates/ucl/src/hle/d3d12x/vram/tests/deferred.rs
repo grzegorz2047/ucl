@@ -234,6 +234,9 @@ fn flush_deferred_srv_rewrites_zero_wait_defers_while_busy_and_rewrites_when_qui
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -458,6 +461,9 @@ fn deferred_lazy_tracking_tracks_unmaterialized_deferred_only_when_evict_off() {
             touch_mask: 0,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         },
     );
     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -541,6 +547,9 @@ fn deferred_barrier_reasons_and_untracked_descriptor_copies() {
             touch_mask: 0,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         },
     );
     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -674,6 +683,9 @@ fn deferred_small_threshold_eligibility_and_telemetry() {
             touch_mask: 0,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         },
     );
     DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -799,6 +811,9 @@ fn materialized_shared_deferred_copies_skips_slot_whose_words_changed() {
             touch_mask: 0,
             min_srv_mip: None,
             whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
         },
     );
     DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::SeqCst);
@@ -1004,6 +1019,9 @@ fn flush_deferred_srv_rewrites_escalated_wait_drains_when_receipt_completes_mid_
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1219,6 +1237,9 @@ fn present_drain_backoff_and_prune_untracked_pending_rewrites() {
         touch_mask: 0,
         min_srv_mip: None,
         whole_upload_due: false,
+        fallback_reason: None,
+        fallback_uploaded: false,
+        fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
     };
     {
         let mut d = DEFERRED.lock().unwrap();
@@ -1351,6 +1372,9 @@ fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1395,6 +1419,7 @@ fn flush_deferred_srv_rewrites_timeout_retains_placed_non_deferred_textures() {
 #[test]
 fn defer_small_tex_skips_overlap_scan_and_tracks_oom_and_ended_separately() {
     use std::sync::atomic::Ordering;
+    let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let key_stx = 0x7E57_5710usize;
     let key_norm = 0x7E57_5711usize;
     let dev_key = 0x7E57_5700usize;
@@ -1424,6 +1449,9 @@ fn defer_small_tex_skips_overlap_scan_and_tracks_oom_and_ended_separately() {
         touch_mask: 0,
         min_srv_mip: None,
         whole_upload_due: false,
+        fallback_reason: None,
+        fallback_uploaded: false,
+        fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
     };
     {
         let mut d = DEFERRED.lock().unwrap();
@@ -1431,6 +1459,7 @@ fn defer_small_tex_skips_overlap_scan_and_tracks_oom_and_ended_separately() {
         m.insert(key_stx, make_e(0x4000_0000, true));
         m.insert(key_norm, make_e(0x4000_0000, false));
         DEFERRED_LIVE_COUNT.fetch_add(2, Ordering::Relaxed);
+        DEFERRED_STATS[0].fetch_add(1, Ordering::Relaxed);
     }
     let targets = HashSet::from([0x4000_0000usize]);
     let hits = overlapping_deferred_placeholders(dev_key, &targets);
@@ -1504,11 +1533,16 @@ fn q8_target_placement_skips_prefer_small_tex_in_overlap_and_retires_in_title_te
         touch_mask: 0,
         min_srv_mip: None,
         whole_upload_due: false,
+        fallback_reason: None,
+        fallback_uploaded: false,
+        fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
     };
     {
         let mut d = DEFERRED.lock().unwrap();
         d.get_or_insert_with(HashMap::new).insert(key_stx, e);
         DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DEFERRED_SMALL_TEX_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        DEFERRED_SMALL_TEX_STATS[1].fetch_add(PAGE as u64, std::sync::atomic::Ordering::Relaxed);
     }
     let targets = HashSet::from([va]);
     assert!(
@@ -1661,6 +1695,9 @@ fn present_srv_rewrite_with_never_completing_armed_wait_and_old_texture_returns_
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1774,6 +1811,9 @@ fn present_srv_rewrite_prunes_already_completed_armed_wait_and_rewrites_texture(
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1881,6 +1921,9 @@ fn new_srv_after_end_returns_need_materialize_and_revives_to_real_resource() {
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -1907,4 +1950,47 @@ fn new_srv_after_end_returns_need_materialize_and_revives_to_real_resource() {
     assert_eq!(after, before + 1);
     assert_eq!(after_retry, after, "retry check must not double-count ended SRV");
     assert!(matches!(action_mat, DeferredSrvAction::Materialized(r) if r.as_raw() == real.as_raw()));
+}
+
+#[test]
+fn deferred_fallback_table_reports_title_mapped_and_per_mip_bytes() {
+    let runs = [(0u64, 2 << 20), (4 << 20, 6 << 20)];
+    assert_eq!(overlap_bytes_with_runs(&runs, 0, 8 << 20), 4 << 20);
+    assert_eq!(overlap_bytes_with_runs(&runs, 1 << 20, 4 << 20), 2 << 20);
+    assert_eq!(overlap_bytes_with_runs(&runs, 2 << 20, 2 << 20), 0);
+
+    let key = FallbackGroupKey {
+        reason: "ReservedCreateRefused(0x80070057)".to_string(),
+        layers: 6,
+        levels: 10,
+        format_class: "BC6H".to_string(),
+    };
+    let mut acc = FallbackGroupAcc {
+        count: 5,
+        bytes: 20 << 20,
+        uploaded: 4,
+        req_levels_sum: 50,
+        coh_count: 1,
+        coh_bytes: 4 << 20,
+        shadowed_count: 1,
+        shadowed_bytes: 4 << 20,
+        no_layout_count: 1,
+        no_layout_bytes: 4 << 20,
+        title_mapped: 3 << 20,
+        title_total: 8 << 20,
+        mip_mapped: [0; 16],
+        mip_total: [0; 16],
+    };
+    acc.mip_total[0] = 4 << 20;
+    acc.mip_mapped[0] = 1 << 20;
+    acc.mip_total[1] = 2 << 20;
+    acc.mip_mapped[1] = 1 << 20;
+    acc.mip_total[2] = 1 << 20;
+    acc.mip_mapped[2] = 1 << 20;
+    acc.mip_total[3] = 1 << 20;
+    acc.mip_mapped[3] = 0;
+    let line = format_deferred_fallback_table(&[(key, acc)], 12).expect("table line");
+    assert!(line.contains("TOTAL n=5 20 MB uploaded=4/5 req_mips_avg=10.0 title_map=3/8 MB by_mip(map/tot MB): m0=1/4 m1=1/2 m2=1/1 m3=0/1 coh=1/4MB sh=1/4MB no_lay=1/4MB;"), "{line}");
+    assert!(line.contains("title_map=3/8MB mips=m0:1/4,m1:1/2,m2:1/1,m3+:0/1 coh=1/4MB sh=1/4MB no_lay=1/4MB"), "{line}");
+    assert!(line.ends_with("(counted in 12 ms)"), "{line}");
 }

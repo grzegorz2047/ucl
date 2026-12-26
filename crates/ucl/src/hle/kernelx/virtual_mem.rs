@@ -128,6 +128,16 @@ pub(super) fn title_coherent_ranges() -> Vec<(usize, usize)> {
     merge_ranges(&g.iter().filter(|(_, m)| !m.noaccess_only).map(|(&b, m)| (b, m.size)).collect::<Vec<_>>())
 }
 
+/// All live title allocations inside the coherent UMA windows `(base, size)` (including
+/// `noaccess_only` allocations), for `va_sweep` attribution.
+pub(crate) fn title_coherent_all_ranges() -> Vec<(usize, usize)> {
+    let g = TITLE_COHERENT_ALLOCS.lock().unwrap_or_else(|e| e.into_inner());
+    g.iter()
+        .filter(|&(&b, m)| b != 0 && m.size > 0)
+        .map(|(&b, m)| (b, m.size))
+        .collect()
+}
+
 pub(super) fn is_readable_protect(protect: u32) -> bool {
     if protect == 0 || protect & (mem::PAGE_NOACCESS | mem::PAGE_GUARD) != 0 {
         return false;

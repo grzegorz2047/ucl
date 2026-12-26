@@ -1028,6 +1028,19 @@ unsafe fn castable_placeholder_heap(dev: &ID3D12Device, dev_key: usize) -> Optio
     Some(winner)
 }
 
+/// Live `(bytes, count)` of the device-lifetime castable-alias placeholder heap on `device`.
+pub(in crate::hle::d3d12x) fn placeholder_heap_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 {
+        return (0, 0);
+    }
+    let present = CASTABLE_PLACEHOLDER_HEAPS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|m| m.contains_key(&device));
+    if present { (PAGE as u64, 1) } else { (0, 0) }
+}
+
 fn log_castable_alias_once(
     va: usize,
     primary_fmt: DXGI_FORMAT,
@@ -1182,6 +1195,9 @@ pub(in crate::hle::d3d12x) unsafe fn place_as_castable_alias(
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
     DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -2858,6 +2874,9 @@ pub(in crate::hle::d3d12x) unsafe fn register_test_castable_alias(
                 touch_mask: 0,
                 min_srv_mip: None,
                 whole_upload_due: false,
+                fallback_reason: None,
+                fallback_uploaded: false,
+                fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
             },
         );
     DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);

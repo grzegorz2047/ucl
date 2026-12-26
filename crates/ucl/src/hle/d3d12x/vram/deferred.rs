@@ -63,6 +63,171 @@ pub(super) struct DeferredEntry {
     /// hold another texture's bytes, so its next upload must be of all of it even when only a few
     /// of its pages were written (`deferred_upload_whole`).
     pub(super) whole_upload_due: bool,
+    /// Why a large deferred texture fell back to committed/L0 instead of staying reserved.
+    pub(super) fallback_reason: Option<DeferredFallbackReason>,
+    /// True once a large deferred fallback received an upload (`Upload` materialize or `deferred_uploaded_whole`).
+    pub(super) fallback_uploaded: bool,
+    /// Bitmask of mip levels requested by SRVs on this entry (for fallback diagnostics; clamped to 0..32).
+    pub(super) fallback_srv_mip_mask: std::sync::atomic::AtomicU32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DeferredFallbackReason {
+    ReservedCreateRefused(i32),
+    BindFailed,
+    BudgetRefusedBind,
+    SoftL0Spill,
+    Other,
+}
+
+impl DeferredFallbackReason {
+    fn label(self) -> String {
+        match self {
+            Self::ReservedCreateRefused(hr) => format!("ReservedCreateRefused({:#x})", hr as u32),
+            Self::BindFailed => "BindFailed".to_string(),
+            Self::BudgetRefusedBind => "BudgetRefusedBind".to_string(),
+            Self::SoftL0Spill => "SoftL0Spill".to_string(),
+            Self::Other => "Other".to_string(),
+        }
+    }
+}
+
+/// Report-only tracker for retiring large deferred fallback textures handed to `late_release`.
+/// Kept strictly separate from `late_release::held_bytes_for` so `let_go_with_bytes`'s 128 MiB cap
+/// behavior stays identical to before even when the periodic report is off.
+static DEFERRED_FALLBACK_RETIRING: Mutex<Option<std::collections::HashMap<usize, (usize, u64)>>> = Mutex::new(None);
+static DEFERRED_FALLBACK_RETIRING_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(in crate::hle::d3d12x) fn forget_retiring_deferred_fallback(real_raw: usize) {
+    if real_raw == 0 || !DEFERRED_FALLBACK_RETIRING_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let mut g = DEFERRED_FALLBACK_RETIRING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(m) = g.as_mut() {
+        m.remove(&real_raw);
+        if m.is_empty() {
+            DEFERRED_FALLBACK_RETIRING_ACTIVE.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+pub(in crate::hle::d3d12x) fn retiring_deferred_fallback_bytes_for(device: usize) -> u64 {
+    if device == 0 || !DEFERRED_FALLBACK_RETIRING_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return 0;
+    }
+    DEFERRED_FALLBACK_RETIRING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map_or(0, |m| {
+            m.values()
+                .filter(|&&(d, _)| d == device)
+                .fold(0u64, |acc, &(_, b)| acc.saturating_add(b))
+        })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FORCE_RESERVED_REFUSE_HR: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) struct ForceReservedRefuseGuard(Option<i32>);
+
+#[cfg(test)]
+impl ForceReservedRefuseGuard {
+    pub(in crate::hle::d3d12x) fn enter(hr: i32) -> Self {
+        Self(TEST_FORCE_RESERVED_REFUSE_HR.with(|c| c.replace(Some(hr))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for ForceReservedRefuseGuard {
+    fn drop(&mut self) {
+        TEST_FORCE_RESERVED_REFUSE_HR.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn srv_mip_mask_for_desc_for_test(
+    tex_mips: u16,
+    desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>,
+) -> u32 {
+    srv_mip_mask_for_desc(tex_mips, desc)
+}
+
+fn srv_mip_mask_for_desc(tex_mips: u16, desc: Option<&D3D12_SHADER_RESOURCE_VIEW_DESC>) -> u32 {
+    let total = (tex_mips.max(1) as u32).min(32);
+    let full = if total >= 32 { u32::MAX } else { (1u32 << total) - 1 };
+    let Some(v) = desc else { return full };
+    let (first, count, min_lod_clamp) = unsafe {
+        match v.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => (
+                v.Anonymous.Texture2D.MostDetailedMip,
+                v.Anonymous.Texture2D.MipLevels,
+                v.Anonymous.Texture2D.ResourceMinLODClamp,
+            ),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => (
+                v.Anonymous.Texture2DArray.MostDetailedMip,
+                v.Anonymous.Texture2DArray.MipLevels,
+                v.Anonymous.Texture2DArray.ResourceMinLODClamp,
+            ),
+            D3D12_SRV_DIMENSION_TEXTURECUBE => (
+                v.Anonymous.TextureCube.MostDetailedMip,
+                v.Anonymous.TextureCube.MipLevels,
+                v.Anonymous.TextureCube.ResourceMinLODClamp,
+            ),
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => (
+                v.Anonymous.TextureCubeArray.MostDetailedMip,
+                v.Anonymous.TextureCubeArray.MipLevels,
+                v.Anonymous.TextureCubeArray.ResourceMinLODClamp,
+            ),
+            _ => (0, total, 0.0),
+        }
+    };
+    if first >= total {
+        return 0;
+    }
+    let avail = total - first;
+    let len = if count == u32::MAX || count == 0 { avail } else { count.min(avail) };
+    let end = first.saturating_add(len).min(total);
+    let clamp_mip = if min_lod_clamp.is_finite() && min_lod_clamp > 0.0 {
+        min_lod_clamp.floor().min(total as f32) as u32
+    } else {
+        0
+    };
+    let eff_first = first.max(clamp_mip);
+    if eff_first >= end {
+        return 0;
+    }
+    let eff_len = end - eff_first;
+    let bits = if eff_len >= 32 { u32::MAX } else { (1u32 << eff_len) - 1 };
+    bits.checked_shl(eff_first).unwrap_or(0) & full
+}
+
+fn format_class(fmt: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT) -> String {
+    match fmt.0 {
+        70..=72 => "BC1".to_string(),
+        73..=75 => "BC2".to_string(),
+        76..=78 => "BC3".to_string(),
+        79..=81 => "BC4".to_string(),
+        82..=84 => "BC5".to_string(),
+        94..=96 => "BC6H".to_string(),
+        97..=99 => "BC7".to_string(),
+        27..=32 => "RGBA8".to_string(),
+        87..=93 => "BGRA8".to_string(),
+        10..=14 => "RGBA16".to_string(),
+        26 => "R11G11B10F".to_string(),
+        2..=5 => "RGBA32".to_string(),
+        16..=18 => "RG32".to_string(),
+        34..=38 => "RG16".to_string(),
+        39..=43 => "R32".to_string(),
+        48..=52 => "RG8".to_string(),
+        53..=59 => "R16".to_string(),
+        60..=65 => "R8".to_string(),
+        19..=20 | 44..=47 => "DS".to_string(),
+        other => format!("fmt({other})"),
+    }
 }
 
 unsafe impl Send for DeferredEntry {}
@@ -1853,17 +2018,43 @@ pub(in crate::hle::d3d12x) fn target_pages_bytes_of(resource: usize) -> Option<u
     target_mapped_bytes_in_pages(resource)
 }
 
+/// Committed bytes and count of the live small deferred textures of `device` that got their real
+/// resource (for `memory_report`'s "tracked committed sampled textures").
+pub(in crate::hle::d3d12x) fn deferred_small_committed_stats_for(device: usize) -> (u64, u64) {
+    if !any_deferred() {
+        return (0, 0);
+    }
+    DEFERRED.lock().unwrap().as_ref().map_or((0, 0), |m| {
+        m.values()
+            .filter(|e| e.dev_key == device && e.prefer_committed && !e.prefer_small_tex && e.materialized.is_some() && !e.materialized_reserved && !e.materialized_l0)
+            .fold((0u64, 0u64), |(bytes, count), e| (bytes.saturating_add(e.committed_bytes), count.saturating_add(1)))
+    })
+}
+
 /// Committed bytes of the live small deferred textures of `device` that got their real resource
 /// (for `memory_report`'s "tracked committed sampled textures").
 pub(in crate::hle::d3d12x) fn deferred_small_committed_bytes_for(device: usize) -> u64 {
+    deferred_small_committed_stats_for(device).0
+}
+
+/// Committed bytes and count of live large deferred fallback textures on `device` (materialized
+/// as non-L0 committed DEFAULT resources instead of reserved tiled resources).
+pub(in crate::hle::d3d12x) fn deferred_fallback_committed_stats_for(device: usize) -> (u64, u64) {
     if !any_deferred() {
-        return 0;
+        return (0, 0);
     }
-    DEFERRED.lock().unwrap().as_ref().map_or(0, |m| {
+    DEFERRED.lock().unwrap().as_ref().map_or((0, 0), |m| {
         m.values()
-            .filter(|e| e.dev_key == device && e.prefer_committed && !e.prefer_small_tex && e.materialized.is_some() && !e.materialized_l0)
-            .map(|e| e.committed_bytes)
-            .sum()
+            .filter(|e| {
+                e.dev_key == device
+                    && !e.prefer_committed
+                    && !e.prefer_small_tex
+                    && !e.is_castable_alias
+                    && e.materialized.is_some()
+                    && !e.materialized_reserved
+                    && !e.materialized_l0
+            })
+            .fold((0u64, 0u64), |(bytes, count), e| (bytes.saturating_add(e.committed_bytes), count.saturating_add(1)))
     })
 }
 
@@ -1933,6 +2124,7 @@ pub(in crate::hle::d3d12x) fn deferred_uploaded_whole(resource: usize) {
     }
     if let Some(e) = lock_deferred().as_mut().and_then(|m| m.get_mut(&resource)) {
         e.whole_upload_due = false;
+        e.fallback_uploaded = true;
     }
 }
 
@@ -2175,6 +2367,10 @@ pub(in crate::hle::d3d12x) fn resolve_deferred_for_srv_counting(
     let Some(entry) = g.as_ref().and_then(|m| m.get(&resource)) else {
         return DeferredSrvAction::NotDeferred;
     };
+    let mip_mask = srv_mip_mask_for_desc(entry.desc.MipLevels, desc);
+    if mip_mask != 0 {
+        entry.fallback_srv_mip_mask.fetch_or(mip_mask, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(real_res) = &entry.materialized {
         return DeferredSrvAction::Materialized(real_res.clone());
     }
@@ -2284,6 +2480,49 @@ pub(in crate::hle::d3d12x) fn force_small_tex_oom_backoff_for_test(placeholder_r
 }
 
 #[cfg(test)]
+pub(in crate::hle::d3d12x) fn register_deferred_for_test(
+    placeholder_raw: usize,
+    dev_key: usize,
+    va: usize,
+    desc: D3D12_RESOURCE_DESC,
+    initial_state: u32,
+    deferred_bytes: u64,
+) {
+    let mut d = DEFERRED.lock().unwrap();
+    d.get_or_insert_with(HashMap::new).insert(
+        placeholder_raw,
+        DeferredEntry {
+            dev_key,
+            va,
+            desc,
+            initial_state,
+            console_bytes: Some(deferred_bytes),
+            placeholder_array: if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { desc.DepthOrArraySize.max(1) },
+            prefer_committed: false,
+            prefer_small_tex: false,
+            is_castable_alias: false,
+            ever_materialized: false,
+            ended_saved_bytes: 0,
+            oom_retry_after: None,
+            deferred_bytes,
+            committed_bytes: 0,
+            materialized: None,
+            materialized_reserved: false,
+            materialized_l0: false,
+            texels: None,
+            touch_mask: 0,
+            min_srv_mip: None,
+            whole_upload_due: false,
+            fallback_reason: None,
+            fallback_uploaded: false,
+            fallback_srv_mip_mask: std::sync::atomic::AtomicU32::new(0),
+        },
+    );
+    DEFERRED_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    DEFERRED_LIVE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
 pub(in crate::hle::d3d12x) fn clear_small_tex_oom_backoff_for_test(placeholder_raw: usize) {
     if let Some(entry) = lock_deferred().as_mut().and_then(|m| m.get_mut(&placeholder_raw)) {
         entry.oom_retry_after = None;
@@ -2385,14 +2624,29 @@ unsafe fn materialize_deferred_inner(
     if soft_l0_spill && local_budget::local_pressure_active() {
         local_budget::request_async_reclaim(dev, est, false);
     }
+    let mut fallback_reason: Option<DeferredFallbackReason> = if soft_l0_spill {
+        Some(DeferredFallbackReason::SoftL0Spill)
+    } else {
+        None
+    };
     if !soft_l0_spill && ((!prefer_committed && !prefer_small_tex) || aliases_existing) {
         let tiled = D3D12_RESOURCE_DESC { Layout: D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, ..desc };
-        let mut res_attempt = within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
+        let try_create_reserved = || -> Result<ID3D12Resource, i32> {
+            #[cfg(test)]
+            if let Some(hr) = TEST_FORCE_RESERVED_REFUSE_HR.with(|c| c.get()) {
+                return Err(hr);
+            }
+            super::super::real::native_create_reserved_resource(dev, &tiled, initial_state)
+        };
+        let mut res_attempt = within(Part::Driver, try_create_reserved);
         if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
-            let again = || within(Part::Driver, || super::super::real::native_create_reserved_resource(dev, &tiled, initial_state));
+            let again = || within(Part::Driver, try_create_reserved);
             if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
                 res_attempt = r;
             }
+        }
+        if let Err(hr) = &res_attempt {
+            fallback_reason = Some(DeferredFallbackReason::ReservedCreateRefused(*hr));
         }
         if let Ok(real_res) = res_attempt {
             let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { real_res.GetDesc().MipLevels.max(1) as u32 };
@@ -2500,6 +2754,10 @@ unsafe fn materialize_deferred_inner(
                 created_reserved = Some(real_res);
                 reserved_lazy_levels = bound_lazy;
                 materialized_ranges = ranges;
+            } else if budget_refused_bind {
+                fallback_reason = Some(DeferredFallbackReason::BudgetRefusedBind);
+            } else {
+                fallback_reason = Some(DeferredFallbackReason::BindFailed);
             }
         }
     }
@@ -2641,9 +2899,13 @@ unsafe fn materialize_deferred_inner(
     };
 
     let candidate_raw = candidate_res.as_raw() as usize;
-    let pc_committed_bytes = if prefer_committed && !is_reserved {
-        let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
-        if info != 0 && info != u64::MAX { info } else { deferred_bytes }
+    let pc_committed_bytes = if !is_reserved && !prefer_small_tex {
+        if let Some(fb) = fallback_committed_bytes {
+            fb
+        } else {
+            let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
+            if info != 0 && info != u64::MAX { info } else { deferred_bytes }
+        }
     } else {
         0
     };
@@ -2739,6 +3001,15 @@ unsafe fn materialize_deferred_inner(
                 DEFERRED_SMALL_STATS[6].fetch_add(pc_committed_bytes, std::sync::atomic::Ordering::Relaxed);
                 MATERIALIZE_WHY[1][why as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             } else {
+                entry.committed_bytes = if is_reserved { 0 } else { pc_committed_bytes };
+                if is_reserved {
+                    entry.fallback_reason = None;
+                } else {
+                    entry.fallback_reason = Some(fallback_reason.unwrap_or(DeferredFallbackReason::Other));
+                    if why == MaterializeWhy::Upload {
+                        entry.fallback_uploaded = true;
+                    }
+                }
                 DEFERRED_STATS[0].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_STATS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 DEFERRED_STATS[3].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3928,6 +4199,16 @@ pub(in crate::hle::d3d12x) fn forget_deferred_with_bytes(resource: usize) -> Opt
                 entry.committed_bytes
             } else {
                 DEFERRED_STATS[1].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                // Keep returning 0 to `late_release::hold_resource_with_backing` so
+                // `let_go_with_bytes`'s 128 MiB cap stays unchanged; track retiring fallback bytes
+                // only for `memory_report`.
+                if !entry.materialized_reserved && !entry.materialized_l0 && entry.committed_bytes > 0 {
+                    let real_raw = real_res.as_raw() as usize;
+                    let mut g = DEFERRED_FALLBACK_RETIRING.lock().unwrap_or_else(|e| e.into_inner());
+                    g.get_or_insert_with(std::collections::HashMap::new)
+                        .insert(real_raw, (entry.dev_key, entry.committed_bytes));
+                    DEFERRED_FALLBACK_RETIRING_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+                }
                 0
             };
             let real_raw = real_res.as_raw() as usize;
@@ -4018,6 +4299,312 @@ pub fn deferred_materialized_va_line() -> Option<String> {
             .collect()
     };
     Some(materialized_va_report(&tiles, small_committed, fallback_committed))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct FallbackGroupKey {
+    pub(super) reason: String,
+    pub(super) layers: u16,
+    pub(super) levels: u16,
+    pub(super) format_class: String,
+}
+
+#[derive(Default)]
+pub(super) struct FallbackGroupAcc {
+    pub(super) count: u64,
+    pub(super) bytes: u64,
+    pub(super) uploaded: u64,
+    pub(super) req_levels_sum: u64,
+    pub(super) coh_count: u64,
+    pub(super) coh_bytes: u64,
+    pub(super) shadowed_count: u64,
+    pub(super) shadowed_bytes: u64,
+    pub(super) no_layout_count: u64,
+    pub(super) no_layout_bytes: u64,
+    pub(super) title_mapped: u64,
+    pub(super) title_total: u64,
+    pub(super) mip_mapped: [u64; 16],
+    pub(super) mip_total: [u64; 16],
+}
+
+/// Collect committed relative `(start, end)` runs in `[base, base + len)` with ONE `VirtualQuery` walk.
+fn committed_runs_at(base: usize, len: usize) -> Vec<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    if base == 0 || len == 0 {
+        return runs;
+    }
+    let (end, mut p) = (base.saturating_add(len), base);
+    while p < end {
+        // SAFETY: VirtualQuery accepts any address and writes only `m`.
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(p as *const _, &mut m, std::mem::size_of_val(&m)) } == 0 {
+            break;
+        }
+        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize).min(end);
+        if next <= p {
+            break;
+        }
+        if m.State == MEM_COMMIT {
+            let rel_s = (p - base) as u64;
+            let rel_e = (next - base) as u64;
+            if let Some(last) = runs.last_mut().filter(|r| r.1 == rel_s) {
+                last.1 = rel_e;
+            } else {
+                runs.push((rel_s, rel_e));
+            }
+        }
+        p = next;
+    }
+    runs
+}
+
+/// Collect mapped relative `(start, end)` runs in `[base, base + len)` with ONE `shown_pages_at` query.
+/// Matches `mirrors::unmapped_pages` semantics: pages absent from `shown` or with `phys != 0` stay mapped.
+fn paged_mapped_runs_at(base: usize, len: usize) -> Vec<(u64, u64)> {
+    const MIRROR_PAGE: usize = 0x1_0000;
+    if base == 0 || len == 0 {
+        return Vec::new();
+    }
+    let end = base.saturating_add(len);
+    let first = base & !(MIRROR_PAGE - 1);
+    let last = end.saturating_sub(1) & !(MIRROR_PAGE - 1);
+    let count = (last - first) / MIRROR_PAGE + 1;
+    let shown = crate::hle::kernelx::mirrors::shown_pages_at(first, count);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut cur_start: u64 = 0;
+    for (idx, phys) in shown {
+        if phys != 0 {
+            continue;
+        }
+        let page_s = first.saturating_add(idx.saturating_mul(MIRROR_PAGE));
+        let page_e = page_s.saturating_add(MIRROR_PAGE);
+        let rel_s = page_s.max(base).saturating_sub(base) as u64;
+        let rel_e = page_e.min(end).saturating_sub(base) as u64;
+        if rel_s > cur_start {
+            if let Some(last_r) = runs.last_mut().filter(|r| r.1 == cur_start) {
+                last_r.1 = rel_s;
+            } else {
+                runs.push((cur_start, rel_s));
+            }
+        }
+        if rel_e > cur_start {
+            cur_start = rel_e;
+        }
+    }
+    let len_u = len as u64;
+    if cur_start < len_u {
+        if let Some(last_r) = runs.last_mut().filter(|r| r.1 == cur_start) {
+            last_r.1 = len_u;
+        } else {
+            runs.push((cur_start, len_u));
+        }
+    }
+    runs
+}
+
+/// Byte overlap of `[off, off + len)` against sorted disjoint `runs`.
+pub(super) fn overlap_bytes_with_runs(runs: &[(u64, u64)], off: u64, len: u64) -> u64 {
+    if len == 0 || runs.is_empty() {
+        return 0;
+    }
+    let end = off.saturating_add(len);
+    let mut idx = runs.partition_point(|&(_, r_end)| r_end <= off);
+    let mut sum = 0u64;
+    while let Some(&(r_start, r_end)) = runs.get(idx) {
+        if r_start >= end {
+            break;
+        }
+        let lo = r_start.max(off);
+        let hi = r_end.min(end);
+        if hi > lo {
+            sum = sum.saturating_add(hi - lo);
+        }
+        idx += 1;
+    }
+    sum
+}
+
+fn format_mip_buckets(mip_mapped: &[u64; 16], mip_total: &[u64; 16]) -> String {
+    let mb = |b: u64| b >> 20;
+    let m3_map: u64 = mip_mapped[3..].iter().copied().sum();
+    let m3_tot: u64 = mip_total[3..].iter().copied().sum();
+    let mut parts = Vec::with_capacity(4);
+    for m in 0..3 {
+        if mip_total[m] > 0 {
+            parts.push(format!("m{m}:{}/{}", mb(mip_mapped[m]), mb(mip_total[m])));
+        }
+    }
+    if m3_tot > 0 {
+        parts.push(format!("m3+:{}/{}", mb(m3_map), mb(m3_tot)));
+    }
+    parts.join(",")
+}
+
+pub(super) fn format_deferred_fallback_table(rows: &[(FallbackGroupKey, FallbackGroupAcc)], elapsed_ms: u128) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut sorted: Vec<_> = rows.iter().collect();
+    sorted.sort_by(|a, b| b.1.bytes.cmp(&a.1.bytes).then_with(|| b.1.count.cmp(&a.1.count)).then_with(|| a.0.cmp(&b.0)));
+    let (mut tot_n, mut tot_b, mut tot_up, mut tot_req) = (0u64, 0u64, 0u64, 0u64);
+    let (mut tot_coh_n, mut tot_coh_b) = (0u64, 0u64);
+    let (mut tot_sh_n, mut tot_sh_b) = (0u64, 0u64);
+    let (mut tot_nl_n, mut tot_nl_b) = (0u64, 0u64);
+    let (mut tot_tmap, mut tot_ttot) = (0u64, 0u64);
+    let mut tot_mip_map = [0u64; 16];
+    let mut tot_mip_tot = [0u64; 16];
+    let mut parts = Vec::with_capacity(sorted.len().min(12));
+    for (k, a) in &sorted {
+        tot_n += a.count;
+        tot_b = tot_b.saturating_add(a.bytes);
+        tot_up += a.uploaded;
+        tot_req += a.req_levels_sum;
+        tot_coh_n += a.coh_count;
+        tot_coh_b = tot_coh_b.saturating_add(a.coh_bytes);
+        tot_sh_n += a.shadowed_count;
+        tot_sh_b = tot_sh_b.saturating_add(a.shadowed_bytes);
+        tot_nl_n += a.no_layout_count;
+        tot_nl_b = tot_nl_b.saturating_add(a.no_layout_bytes);
+        tot_tmap = tot_tmap.saturating_add(a.title_mapped);
+        tot_ttot = tot_ttot.saturating_add(a.title_total);
+        for m in 0..16 {
+            tot_mip_map[m] = tot_mip_map[m].saturating_add(a.mip_mapped[m]);
+            tot_mip_tot[m] = tot_mip_tot[m].saturating_add(a.mip_total[m]);
+        }
+        if parts.len() < 12 {
+            let avg = if a.count > 0 { a.req_levels_sum as f64 / a.count as f64 } else { 0.0 };
+            let mip_str = format_mip_buckets(&a.mip_mapped, &a.mip_total);
+            let title_part = if a.title_total > 0 {
+                format!(" title_map={}/{}MB mips={mip_str}", a.title_mapped >> 20, a.title_total >> 20)
+            } else {
+                String::new()
+            };
+            let mut cols = String::new();
+            if a.coh_count > 0 {
+                cols.push_str(&format!(" coh={}/{}MB", a.coh_count, a.coh_bytes >> 20));
+            }
+            if a.shadowed_count > 0 {
+                cols.push_str(&format!(" sh={}/{}MB", a.shadowed_count, a.shadowed_bytes >> 20));
+            }
+            if a.no_layout_count > 0 {
+                cols.push_str(&format!(" no_lay={}/{}MB", a.no_layout_count, a.no_layout_bytes >> 20));
+            }
+            parts.push(format!(
+                "{} layers={} mips={} fmt={}: n={} {} MB uploaded={}/{} req_mips_avg={avg:.1}{title_part}{cols}",
+                k.reason,
+                k.layers,
+                k.levels,
+                k.format_class,
+                a.count,
+                a.bytes >> 20,
+                a.uploaded,
+                a.count
+            ));
+        }
+    }
+    let tot_avg = if tot_n > 0 { tot_req as f64 / tot_n as f64 } else { 0.0 };
+    let extra = if sorted.len() > 12 { format!(" (+{} more groups)", sorted.len() - 12) } else { String::new() };
+    let tot_mip_parts: Vec<String> = (0..16)
+        .filter(|&m| tot_mip_tot[m] > 0)
+        .map(|m| format!("m{m}={}/{}", tot_mip_map[m] >> 20, tot_mip_tot[m] >> 20))
+        .collect();
+    let tot_title_part = if tot_ttot > 0 {
+        format!(" title_map={}/{} MB by_mip(map/tot MB): {}", tot_tmap >> 20, tot_ttot >> 20, tot_mip_parts.join(" "))
+    } else {
+        String::new()
+    };
+    let tot_cols = format!(
+        " coh={tot_coh_n}/{}MB sh={tot_sh_n}/{}MB no_lay={tot_nl_n}/{}MB",
+        tot_coh_b >> 20,
+        tot_sh_b >> 20,
+        tot_nl_b >> 20
+    );
+    Some(format!(
+        "deferred fallback table: TOTAL n={tot_n} {} MB uploaded={tot_up}/{tot_n} req_mips_avg={tot_avg:.1}{tot_title_part}{tot_cols}; {}{extra} (counted in {elapsed_ms} ms)",
+        tot_b >> 20,
+        parts.join(" | "),
+    ))
+}
+
+/// Periodic log-only breakdown table of live large deferred fallback textures (reason, layers,
+/// levels, format class, bytes, uploaded count, SRV-requested mip levels, committed/mapped
+/// title memory across active non-coherent textures using one query per texture, and separate
+/// columns for coherent-window, shadowed, and missing-layout entries).
+pub fn deferred_fallback_table_line() -> Option<String> {
+    if !any_deferred() {
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let mut items: Vec<(FallbackGroupKey, [usize; 2], u64, bool, u64)> = Vec::new();
+    {
+        let g = DEFERRED.lock().unwrap();
+        let m = g.as_ref()?;
+        for (&placeholder, e) in m {
+            if e.prefer_committed || e.prefer_small_tex || e.is_castable_alias || e.materialized_reserved {
+                continue;
+            }
+            let Some(real) = e.materialized.as_ref() else { continue };
+            let key = FallbackGroupKey {
+                reason: e.fallback_reason.unwrap_or(DeferredFallbackReason::Other).label(),
+                layers: if e.desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { e.desc.DepthOrArraySize.max(1) },
+                levels: e.desc.MipLevels.max(1),
+                format_class: format_class(e.desc.Format),
+            };
+            let req = e.fallback_srv_mip_mask.load(std::sync::atomic::Ordering::Relaxed).count_ones() as u64;
+            items.push((key, [placeholder, real.as_raw() as usize], e.committed_bytes, e.fallback_uploaded, req));
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let names: Vec<[usize; 2]> = items.iter().map(|it| it.1).collect();
+    let layouts = super::super::title_textures::fallback_title_layouts(&names);
+    let uma = crate::gpu::uma::existing();
+    let mut groups: std::collections::BTreeMap<FallbackGroupKey, FallbackGroupAcc> = std::collections::BTreeMap::new();
+    for ((key, _, committed_bytes, uploaded, req), layout) in items.into_iter().zip(layouts) {
+        let acc = groups.entry(key).or_default();
+        acc.count += 1;
+        acc.bytes = acc.bytes.saturating_add(committed_bytes);
+        if uploaded {
+            acc.uploaded += 1;
+        }
+        acc.req_levels_sum += req;
+        match layout {
+            super::super::title_textures::FallbackTitleLayout::Active { base, paged, tex } => {
+                let tex_size = tex.size();
+                if !paged && uma.is_some_and(|u| u.is_committed(base)) {
+                    acc.coh_count += 1;
+                    acc.coh_bytes = acc.coh_bytes.saturating_add(tex_size);
+                } else if tex_size > 0 {
+                    let runs = if paged {
+                        paged_mapped_runs_at(base, tex_size as usize)
+                    } else {
+                        committed_runs_at(base, tex_size as usize)
+                    };
+                    acc.title_total = acc.title_total.saturating_add(tex_size);
+                    acc.title_mapped = acc.title_mapped.saturating_add(overlap_bytes_with_runs(&runs, 0, tex_size));
+                    let n_mips = (tex.mips as usize).min(16);
+                    for mip in 0..n_mips {
+                        for (off, len) in tex.mip_byte_ranges(mip) {
+                            acc.mip_total[mip] = acc.mip_total[mip].saturating_add(len);
+                            acc.mip_mapped[mip] = acc.mip_mapped[mip].saturating_add(overlap_bytes_with_runs(&runs, off, len));
+                        }
+                    }
+                }
+            }
+            super::super::title_textures::FallbackTitleLayout::Shadowed { tex_bytes } => {
+                acc.shadowed_count += 1;
+                acc.shadowed_bytes = acc.shadowed_bytes.saturating_add(tex_bytes);
+            }
+            super::super::title_textures::FallbackTitleLayout::Missing => {
+                acc.no_layout_count += 1;
+                acc.no_layout_bytes = acc.no_layout_bytes.saturating_add(committed_bytes);
+            }
+        }
+    }
+    let rows: Vec<_> = groups.into_iter().collect();
+    format_deferred_fallback_table(&rows, started.elapsed().as_millis())
 }
 
 /// How much video memory the materialized deferred textures hold whose memory the title no longer
@@ -4240,6 +4827,7 @@ pub fn deferred_lazy_summary() -> Option<String> {
         let ss = dead_textures::small_live_srv_stats();
         let sc = dead_textures::small_cover_diag_stats();
         let (gc, gb, ec, eb, h_bytes, h_us) = dead_textures::small_evidence_gauges();
+        let (nk, nb, nw, pc, pb) = dead_textures::small_nolc_and_part_gauges();
         let (mk_m, mk_c, mk_gc) = dead_textures::marker_stats();
         let markers_part = if dead_textures::markers_enabled() || mk_m > 0 || mk_c > 0 || mk_gc > 0 {
             format!("; markers(mag2d={mk_m} cyan={mk_c} gone_cp={mk_gc})")
@@ -4249,7 +4837,7 @@ pub fn deferred_lazy_summary() -> Option<String> {
         let ro = super::super::small_tex::reuse_owner_stats();
         let heap_mb = super::super::small_tex::heap_bytes_total() >> 20;
         format!(
-            "; small->small_tex: live {} never-mat ({} MB) + {} ended ({} MB) + {} placed ({} MB) heap={}MB (total: {} created, {} placed, {} oom-stay; zero-reuse: {} [{} MB, {} subs, {} us, {} waits]{ezf_part}; reuse-owner: checked={} shared_real={} shared_ph={} tracked={} staging={} lists={} skipped={}; small_srv: with_srv={} slots={} nulled_tex={} back={}; small_cover(w_yes/no): eq={}/{} cont={}/{} part={}/{} unk={}; small_ev_ended(ch={}/{}M az={}/{}M) small_ev_live(same={}/{}M part={}/{}M unk_no={}/{}M unk_pk={}/{}M unk_gw={}/{}M nolc={}/{}M hash={}M/{}ms){markers_part}; dead-q: {dq} (stale: g={} r={} p={} st={} ne={}); eager-1d3d: {} live [{} MB, {} total]; placed by: {})",
+            "; small->small_tex: live {} never-mat ({} MB) + {} ended ({} MB) + {} placed ({} MB) heap={}MB (total: {} created, {} placed, {} oom-stay; zero-reuse: {} [{} MB, {} subs, {} us, {} waits]{ezf_part}; reuse-owner: checked={} shared_real={} shared_ph={} tracked={} staging={} lists={} skipped={}; small_srv: with_srv={} slots={} nulled_tex={} back={}; small_cover(w_yes/no): eq={}/{} cont={}/{} part={}/{} unk={}; small_ev_ended(ch={}/{}M az={}/{}M) small_ev_live(same={}/{}M part={}/{}M unk_no={}/{}M unk_pk={}/{}M unk_gw={}/{}M nolc={}/{}M hash={}M/{}ms); nolc_kind(twin={}/{}M sh_only={}/{}M none={}/{}M sw={}/{}M); part_share(<25={}/{}M 25-75={}/{}M >75={}/{}M){markers_part}; dead-q: {dq} (stale: g={} r={} p={} st={} ne={}); eager-1d3d: {} live [{} MB, {} total]; placed by: {})",
             stx(0),
             stx(1) >> 20,
             stx(2),
@@ -4293,6 +4881,13 @@ pub fn deferred_lazy_summary() -> Option<String> {
             gc[5], gb[5] >> 20,
             h_bytes >> 20,
             h_us / 1000,
+            nk[0], nb[0] >> 20,
+            nk[1], nb[1] >> 20,
+            nk[2], nb[2] >> 20,
+            nw[0], nw[1] >> 20,
+            pc[0], pb[0] >> 20,
+            pc[1], pb[1] >> 20,
+            pc[2], pb[2] >> 20,
             ds[0],
             ds[1],
             ds[2],

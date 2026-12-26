@@ -165,11 +165,13 @@ pub(super) use tracked_views::{is_srv_tracked_for_test, tracked_srv_count_for_te
 
 mod deferred;
 use deferred::*;
-pub use deferred::{deferred_materialized_va_line, deferred_memory_census, deferred_lazy_summary, small_committed_gauge_line};
+pub use deferred::{deferred_materialized_va_line, deferred_fallback_table_line, deferred_memory_census, deferred_lazy_summary, small_committed_gauge_line};
 pub(super) use deferred::{
     MaterializeWhy, any_deferred, is_deferred, deferred_state_name, is_small_deferred, is_small_tex_deferred, pages_exclusive_and_unique_bytes,
     check_deferred_placeholder_enabled, check_pc_resource_not_placeholder,
     deferred_materialized_backing_of, target_pages_bytes_of, deferred_small_committed_bytes_for,
+    deferred_small_committed_stats_for, deferred_fallback_committed_stats_for,
+    forget_retiring_deferred_fallback, retiring_deferred_fallback_bytes_for,
     deferred_small_committed_entries_for,
     DEFERRED_WRITE_STATES, barrier_why, deferred_desc, deferred_upload_whole,
     deferred_uploaded_whole, deferred_needs_own_queue_upload, desc_subresource_count,
@@ -189,6 +191,7 @@ pub(super) use deferred::{
 };
 #[cfg(test)]
 pub(super) use deferred::{
+    ForceReservedRefuseGuard, register_deferred_for_test, srv_mip_mask_for_desc_for_test,
     clear_small_tex_oom_backoff_for_test, force_small_tex_oom_backoff_for_test,
     materialized_is_reserved, lazy_level_live_count, owed_init_stats, owed_residual_stats_for_test, owed_dropped_unpaid_for_test, should_requeue_materialized,
 };
@@ -213,7 +216,8 @@ pub(super) use castable_alias::{
     note_castable_primary_subresource_state, note_same_batch_uav_srv_conflict,
     place_as_castable_alias, prepare_castable_submit_batch,
     reconcile_castable_transition_expanded_with_target, register_castable_primary_with_override,
-    relaxed_format_casting_supported, CastableBarrierExpandedAction, CastableBarrierInfo,
+    relaxed_format_casting_supported, placeholder_heap_stats_for as castable_placeholder_heap_stats_for,
+    CastableBarrierExpandedAction, CastableBarrierInfo,
     CastableListTransition, CastableSplitState, CastableSubmitBatch,
 };
 #[cfg(test)]
@@ -267,7 +271,7 @@ pub(super) use levels::{
 mod pages;
 use pages::*;
 pub use pages::{page_owners, lazy_texture_breakdown, page_bytes};
-pub(super) use pages::{map_dedicated_reserved_resource, page_bytes_for};
+pub(super) use pages::{helper_heap_stats_for, map_dedicated_reserved_resource, page_bytes_for};
 #[cfg(test)]
 pub(super) use pages::{
     create_mapping_queue_for_test, drain_empty_pools_for_test, set_test_force_pool_refusal,

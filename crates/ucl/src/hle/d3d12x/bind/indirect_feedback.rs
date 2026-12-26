@@ -509,6 +509,7 @@ unsafe fn feedback_buffer(
 impl IndirectFeedback {
     pub(super) unsafe fn new(dev: &ID3D12Device) -> Result<Self, String> {
         let gpu = feedback_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)?;
+        super::super::real::claim_committed_default(gpu.as_raw() as usize, super::super::real::CommittedOwner::InternalHelper);
         let gpu_va = gpu.GetGPUVirtualAddress();
         let readback = feedback_buffer(dev, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE)?;
         let zero_upload = feedback_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE)?;

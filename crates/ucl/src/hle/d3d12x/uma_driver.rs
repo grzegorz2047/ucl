@@ -208,7 +208,7 @@ unsafe fn remake_with_after_release(
         let flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH;
         let desc = D3D12_HEAP_DESC { SizeInBytes: size as u64, Properties: properties, Alignment: 0x1_0000, Flags: flags };
         let mut heap: Option<ID3D12Heap> = None;
-        device.CreateHeap(&desc, &mut heap).map_err(|e| format!("CreateHeap (write-watched): {e}"))?;
+        super::title_textures::own_work(|| device.CreateHeap(&desc, &mut heap)).map_err(|e| format!("CreateHeap (write-watched): {e}"))?;
         let heap = heap.ok_or("CreateHeap")?;
         let buf_desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -353,7 +353,7 @@ unsafe fn mapped_segment(device: &ID3D12Device, size: usize, upload: bool, watch
     let flags = if watch { D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | D3D12_HEAP_FLAG_ALLOW_WRITE_WATCH } else { D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS };
     let desc = D3D12_HEAP_DESC { SizeInBytes: size as u64, Properties: heap_props(upload), Alignment: 0x1_0000, Flags: flags };
     let mut heap: Option<ID3D12Heap> = None;
-    device.CreateHeap(&desc, &mut heap).map_err(|e| format!("CreateHeap{}: {e}", if watch { " (write-watched)" } else { "" }))?;
+    super::title_textures::own_work(|| device.CreateHeap(&desc, &mut heap)).map_err(|e| format!("CreateHeap{}: {e}", if watch { " (write-watched)" } else { "" }))?;
     let heap = heap.ok_or("CreateHeap")?;
     if upload && upload_priority_wanted() {
         // (a process over its video memory budget has heaps demoted to system memory: not this one,

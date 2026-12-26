@@ -3017,6 +3017,23 @@ struct LastFrameCopy {
     last_used: Instant,
 }
 
+static LAST_FRAME_COPY_DEV: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static LAST_FRAME_COPY_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Live `(bytes, count)` of the presenter's `last_frame_copy` DEFAULT texture on `device`.
+pub(super) fn last_frame_copy_stats_for(device: usize) -> (u64, u64) {
+    if device == 0 || LAST_FRAME_COPY_DEV.load(std::sync::atomic::Ordering::Acquire) != device {
+        return (0, 0);
+    }
+    let bytes = LAST_FRAME_COPY_BYTES.load(std::sync::atomic::Ordering::Acquire);
+    if bytes > 0 { (bytes, 1) } else { (0, 0) }
+}
+
+fn clear_last_frame_copy_stats() {
+    LAST_FRAME_COPY_BYTES.store(0, std::sync::atomic::Ordering::Release);
+    LAST_FRAME_COPY_DEV.store(0, std::sync::atomic::Ordering::Release);
+}
+
 /// Exclusive serialization gate for `IDXGISwapChain3` and `Presenter` pipeline operations
 /// (`rotate_pipelined_slot` fence waits, `ResizeBuffers`, `CreateSwapChainForHwnd`,
 /// `GetCurrentBackBufferIndex`, `sc.Present`, `Presenter::drop`), strictly ordered OUTSIDE
@@ -3431,6 +3448,7 @@ unsafe fn ensure_swapchain(p: &mut Presenter, hwnd: HWND, w: u32, h: u32, fmt: D
             p.h = h;
             p.fmt = fmt;
             p.last_frame_copy = None;
+            clear_last_frame_copy_stats();
             crate::xlog_info!("present: swap chain {w}x{h} {:?} (allow_tearing={})", fmt, p.allow_tearing);
             return true;
         }
@@ -3810,14 +3828,23 @@ unsafe fn present_now(
                 let ok = super::title_textures::own_work(|| {
                     p.dev.CreateCommittedResource(&props, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut tex)
                 });
-                p.last_frame_copy = ok.ok().and(tex).map(|tex| LastFrameCopy {
-                    tex,
-                    w,
-                    h,
-                    fmt,
-                    valid: false,
-                    last_used: Instant::now(),
+                p.last_frame_copy = ok.ok().and(tex).map(|tex| {
+                    let info = p.dev.GetResourceAllocationInfo(0, &[desc]).SizeInBytes;
+                    let bytes = if info != 0 && info != u64::MAX { info } else { 0 };
+                    LAST_FRAME_COPY_DEV.store(p.dev.as_raw() as usize, std::sync::atomic::Ordering::Release);
+                    LAST_FRAME_COPY_BYTES.store(bytes, std::sync::atomic::Ordering::Release);
+                    LastFrameCopy {
+                        tex,
+                        w,
+                        h,
+                        fmt,
+                        valid: false,
+                        last_used: Instant::now(),
+                    }
                 });
+                if p.last_frame_copy.is_none() {
+                    clear_last_frame_copy_stats();
+                }
             }
             p.last_frame_copy.as_ref().map(|s| s.tex.clone())
         }
@@ -3829,6 +3856,7 @@ unsafe fn present_now(
         }
         LastFrameCopyAction::SkipAndDrop => {
             p.last_frame_copy = None;
+            clear_last_frame_copy_stats();
             None
         }
     };
@@ -4773,6 +4801,9 @@ unsafe fn write_frame(rb: &ID3D12Resource, fp: &D3D12_PLACED_SUBRESOURCE_FOOTPRI
 
 impl Drop for Presenter {
     fn drop(&mut self) {
+        if self.last_frame_copy.take().is_some() {
+            clear_last_frame_copy_stats();
+        }
         unsafe {
             if !self.disabled && self.value > 0 {
                 let _ = fence::wait(&self.fence, self.value, &self.dev, Some(self.event), 1000);

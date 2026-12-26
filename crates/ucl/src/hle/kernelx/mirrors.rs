@@ -644,6 +644,47 @@ pub fn unmapped_pages(va: usize, len: usize) -> (usize, usize) {
     (gone, (last - first) / PAGE + 1)
 }
 
+/// Relative sorted disjoint mapped `(start, end)` byte runs inside `[va, va + len)` using ONE
+/// `shown` range scan (`e.at == 0` marks a gone/unmapped page, matching `unmapped_pages`, even
+/// when `place_gone` kept `e.page` non-zero).
+pub fn shown_mapped_runs(va: usize, len: usize) -> Vec<(u64, u64)> {
+    if va == 0 || len == 0 {
+        return Vec::new();
+    }
+    let end = va.saturating_add(len);
+    let (first, last) = span(va, len);
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut cur_start: u64 = 0;
+    let p = read_pages();
+    for (&addr, e) in p.shown.range(first..=last) {
+        if e.at != 0 {
+            continue;
+        }
+        let page_e = addr.saturating_add(PAGE);
+        let rel_s = addr.max(va).saturating_sub(va) as u64;
+        let rel_e = page_e.min(end).saturating_sub(va) as u64;
+        if rel_s > cur_start {
+            if let Some(last_r) = runs.last_mut().filter(|r| r.1 == cur_start) {
+                last_r.1 = rel_s;
+            } else {
+                runs.push((cur_start, rel_s));
+            }
+        }
+        if rel_e > cur_start {
+            cur_start = rel_e;
+        }
+    }
+    let len_u = len as u64;
+    if cur_start < len_u {
+        if let Some(last_r) = runs.last_mut().filter(|r| r.1 == cur_start) {
+            last_r.1 = len_u;
+        } else {
+            runs.push((cur_start, len_u));
+        }
+    }
+    runs
+}
+
 /// Whether the page-mapping method named a page of `[va, va + len)`.
 pub fn touched(va: usize, len: usize) -> bool {
     if MAPPED.load(Ordering::Acquire) == 0 {
@@ -1198,5 +1239,33 @@ mod shown_pages_tests {
         }
         assert!(same_backing(gpu, cpu, 2 * PAGE));
         assert!(same_backing(gpu, gpu2, 2 * PAGE));
+    }
+
+    #[test]
+    fn shown_mapped_runs_treats_place_gone_page_as_unmapped() {
+        let gpu = 0x7100_0000_0000usize;
+        let pool = 0x6200_0000_0000usize;
+        let total = 2 * PAGE;
+        {
+            let mut p = write_pages();
+            assert!(p.set(gpu, 11, pool, false, 1));
+            assert!(p.set(gpu + PAGE, 12, pool + PAGE, false, 2));
+        }
+        let before = shown_mapped_runs(gpu, total);
+        let bytes_before: u64 = before.iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(bytes_before, total as u64);
+
+        // `place_gone` clears `at` to 0 while keeping `page` non-zero (matching `unmapped_pages`).
+        let _ = place_gone(pool, PAGE);
+        let (gone, all) = unmapped_pages(gpu, total);
+        assert_eq!((gone, all), (1, 2));
+        let after = shown_mapped_runs(gpu, total);
+        let bytes_after: u64 = after.iter().map(|&(s, e)| e - s).sum();
+        assert_eq!(after, vec![(PAGE as u64, total as u64)]);
+        assert_eq!(bytes_after, PAGE as u64, "place_gone on 1 of 2 pages must leave half of bytes mapped");
+
+        let mut p = write_pages();
+        p.unset(gpu);
+        p.unset(gpu + PAGE);
     }
 }

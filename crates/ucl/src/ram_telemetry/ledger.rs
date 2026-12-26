@@ -559,21 +559,29 @@ impl D3d12TrackedHeaps {
                 (
                     Kind::Video,
                     "tracked committed sampled textures"
+                    | "deferred fallback committed"
                     | "two-pass buffers"
                     | "split scratch"
                     | "small-texture heaps"
                     | "depth twins"
                     | "late_release"
+                    | "title heaps"
+                    | "internal helper heaps"
+                    | "internal committed DEFAULT"
                     | "other committed DEFAULT",
                 ) => {
                     out.placed_and_committed_bytes =
                         out.placed_and_committed_bytes.saturating_add(p.bytes);
                 }
                 (
-                    Kind::NonLocal,
+                    Kind::NonLocal | Kind::Video,
                     "L0 spilled textures"
+                    | "small-texture L0 heaps"
                     | "texture upload staging"
-                    | "sparse staging/readback",
+                    | "sparse staging/readback"
+                    | "title non-DEFAULT heaps"
+                    | "non-DEFAULT committed"
+                    | "aligned CBV ring",
                 ) => {
                     out.non_local_fallback_bytes =
                         out.non_local_fallback_bytes.saturating_add(p.bytes);

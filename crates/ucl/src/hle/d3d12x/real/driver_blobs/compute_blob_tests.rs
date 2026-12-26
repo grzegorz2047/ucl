@@ -292,6 +292,21 @@ fn driver_blob_reclaim_preserves_owners_and_rejects_stale_generations() {
     cache.finish(1, None, 4096, false);
 }
 
+#[test]
+fn expired_shader_blobs_are_swept_without_pressure_when_enabled() {
+    use super::super::owned_desc::{has_shader_blob_key_for_test, insert_expired_shader_blob_for_test};
+    let unique = b"rev4375-option-a-expired-shader-blob-test-payload";
+    let key = insert_expired_shader_blob_for_test(unique);
+    assert!(has_shader_blob_key_for_test(key));
+    // With sweep OFF and no pressure, expired entry stays.
+    super::reclaim_idle_driver_blobs_with(false, false, false);
+    assert!(has_shader_blob_key_for_test(key));
+    // Option A (`rev#4375`): with sweep ON and pressure=false, expired entry is removed.
+    // (Under the old `if sweep && pressure` condition this assertion fails.)
+    super::reclaim_idle_driver_blobs_with(true, false, false);
+    assert!(!has_shader_blob_key_for_test(key));
+}
+
 /// Run in an isolated process. Exercise the low-RAM caps with real touched
 /// allocations but synthetic bytes. OS counters are diagnostics, not pass criteria.
 #[test]

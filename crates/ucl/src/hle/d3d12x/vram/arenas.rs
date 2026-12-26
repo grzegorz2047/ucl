@@ -399,7 +399,7 @@ pub(super) unsafe fn arena_heap_with_budget(
         Flags: D3D12_HEAP_FLAG_NONE,
     };
     let mut heap: Option<ID3D12Heap> = None;
-    if let Err(e) = within(Part::Driver, || dev.CreateHeap(&desc, &mut heap)) {
+    if let Err(e) = within(Part::Driver, || super::super::title_textures::own_work(|| dev.CreateHeap(&desc, &mut heap))) {
         crate::xlog_warn!("D3D12.X: video-memory arena for {va:#x}: CreateHeap: {e}");
         return ArenaHeapOutcome::Failed;
     }
