@@ -1061,3 +1061,17 @@ pub(super) unsafe fn register_test_page_target_for_unaliased(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(in crate::hle::d3d12x) static DIAG_KEYS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(in crate::hle::d3d12x) fn diag(key: usize, what: &str) {
+    if !DIAG_KEYS.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture().to_string();
+    let who: Vec<&str> = bt.lines().map(str::trim).filter(|l| l.contains("ucl::") && !l.contains("diag")).take(9)
+        .map(|l| l.rsplit_once("d3d12x::").map_or(l, |x| x.1)).collect();
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    println!("[diag] {:.3} ms {:?} {key:#x}: {what} <- {}", T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64() * 1e3, std::thread::current().id(), who.join(" < "));
+}

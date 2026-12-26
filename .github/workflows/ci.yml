@@ -33,10 +33,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: full a, kind: full }
-          - { name: full b, kind: full }
-          - { name: full c, kind: full }
-          - { name: full d, kind: full }
+          - { name: full a, kind: lib }
+          - { name: full b, kind: lib }
+          - { name: full c, kind: lib }
+          - { name: full d, kind: tex }
+          - { name: full e, kind: title }
+          - { name: full f, kind: title }
     env:
       CARGO_TERM_COLOR: never
       CARGO_INCREMENTAL: 0
@@ -67,14 +69,16 @@ jobs:
           cargo test -p ucl --lib -- --nocapture --test-threads=1 vram::tests::
           exit 0
       - name: Full
-        if: matrix.kind == 'full'
         shell: pwsh
         run: |
-          $a = '--nocapture', '--test-threads=4', '--skip', 'test_title_runs_and_game_folder_is_untouched', '--skip', 'test_title_runs_in_the_launchers_process', '--skip', 'zz_proof'
+          $sk = '--skip', 'zz_proof'
+          cargo test -p ucl --lib --no-run
           $bad = 0
-          cargo build --workspace
-          cargo test --workspace --no-fail-fast -- $a
-          if ($LASTEXITCODE) { $bad++ }
-          foreach ($i in 1..9) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- $a; if ($LASTEXITCODE) { $bad++ } }
+          if ('${{ matrix.kind }}' -eq 'lib') { foreach ($i in 1..12) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 $sk; if ($LASTEXITCODE) { $bad++ } } }
+          if ('${{ matrix.kind }}' -eq 'tex') { foreach ($i in 1..60) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 $sk title_textures:: kernelx:: ; if ($LASTEXITCODE) { $bad++ } } }
+          if ('${{ matrix.kind }}' -eq 'title') {
+            1..3 | ForEach-Object { Start-Job { while ($true) { } } | Out-Null }
+            foreach ($i in 1..40) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 a_small_title_in_two_windows; if ($LASTEXITCODE) { $bad++ } }
+          }
           Write-Host "#### runs that failed: $bad"
           exit $bad

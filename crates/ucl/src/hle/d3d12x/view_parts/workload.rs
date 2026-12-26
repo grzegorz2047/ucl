@@ -359,6 +359,8 @@ unsafe fn title(mode: &str) {
             sparse::refuse_recheck_until(began);
             list_x::RAN.lock().unwrap().clear();
             *list_x::WATCHED.lock().unwrap() = moved.to_vec();
+            *vram::DIAG_KEYS.lock().unwrap() = moved.to_vec();
+            println!("[diag] kick {kick}: kicked, timed, shaded, before = {moved:x?}");
             let page = std::thread::scope(|s| {
                 let meanwhile = s.spawn(move || {
                     let there = |what: &str, is: &dyn Fn() -> bool| {
@@ -383,7 +385,7 @@ unsafe fn title(mode: &str) {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     there("compaction cannot start", &|| sparse::rechecks_refused() > 0 && real::handoffs_free());
-                    let new = moved.map(|tile| show_another(tile, old));
+                    let new = moved.map(|tile| { vram::diag(tile, "to show another"); let n = show_another(tile, old); vram::diag(tile, "shows another"); n });
                     vram::mapping_made_for_test();
                     sparse::refuse_recheck_until(Instant::now());
                     new[0]

@@ -943,6 +943,21 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
             assert!(e.cpu_backed && e.target && !e.gpu_written && e.placed);
         }
 
+        super::super::super::vram::DIAG_KEYS.lock().unwrap().push(uav_raw);
+        let look = |at: &str, want: &[u8], dev_key: usize, holder: usize| {
+            let got = read_sub(&uav_res, 0);
+            if got == want { return; }
+            let zeros = got.iter().filter(|&&b| b == 0).count();
+            println!("[diag] MISMATCH {at}: {zeros} of {} zero; tiles {:?} holder {:?}; queue waited {} of {}; memory {:x?}", got.len(),
+                super::super::super::vram::mapped_tiles_for(dev_key, uav_raw), super::super::super::vram::mapped_tiles_for(dev_key, holder),
+                super::super::super::vram::waited_for_test(dev_key, queue.as_raw() as usize), super::super::super::vram::mapping_value_for_test(dev_key),
+                std::slice::from_raw_parts(base as *const u8, 16));
+            for n in 1..=10 {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                let g = read_sub(&uav_res, 0);
+                println!("[diag] again after {} ms: {} holder zeros {}", n * 50, if g == want { "RIGHT" } else { "wrong" }, 0);
+            }
+        };
         // Initial CPU upload: 0x11.
         write_tiled(base, &uav_desc, 0x11);
         refresh_held(&queue);
@@ -1017,6 +1032,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending);
         assert!(!pending_after_remap, "remap without skipped CPU upload must not overwrite e.target");
         refresh_held(&queue);
+        look("magenta", &want_magenta, dev_key, holder_res.as_raw() as usize);
         assert_eq!(
             read_sub(&uav_res, 0),
             want_magenta,
@@ -1038,6 +1054,8 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
             "remap after skipped CPU upload must re-upload e.target"
         );
         refresh_held(&queue);
+        look("5a", &want_5a, dev_key, holder_res.as_raw() as usize);
+        super::super::super::vram::DIAG_KEYS.lock().unwrap().clear();
         assert_eq!(read_sub(&uav_res, 0), want_5a);
 
         super::super::super::placements::unregister_for_test(uav_raw, existed);

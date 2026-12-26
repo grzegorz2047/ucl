@@ -2903,6 +2903,8 @@ impl Pages {
         if total == 0 {
             return false;
         }
+        #[cfg(test)]
+        super::diag(res.as_raw() as usize, &format!("unmapped (value {})", self.value + 1));
         let _tiles = part(Part::Tiles);
         let coord = D3D12_TILED_RESOURCE_COORDINATE { Subresource: sub, ..Default::default() };
         let region = D3D12_TILE_REGION_SIZE { NumTiles: total, UseBox: false.into(), ..Default::default() };
@@ -3261,6 +3263,8 @@ impl Pages {
         if total == 0 {
             return BindOutcome::Failed;
         }
+        #[cfg(test)]
+        super::diag(res.as_raw() as usize, &format!("bound {range:?} (value {})", self.value));
         let (first, own, raw_first) = if private_extra {
             (0usize, 0usize, 0usize)
         } else {

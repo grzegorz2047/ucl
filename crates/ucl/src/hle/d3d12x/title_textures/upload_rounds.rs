@@ -1456,6 +1456,8 @@ pub(super) unsafe fn upload_all_with_scanned(
             // Atomically check `target.mapped` AND pin `real_key` under `PAGES` (lock order
             // `PAGES -> PINS`). If unmapped, mark `known` unknown and skip without pushing to
             // `RETRY` — `vram::remap_if_unmapped_inner` re-queues a whole upload on remap.
+            #[cfg(test)]
+            super::super::vram::diag(real_key, "upload looks");
             let Some(item_pin) = super::super::vram::pin_upload_if_mapped(real_key) else {
                 texture_upload::unknown(&d.known);
                 continue;

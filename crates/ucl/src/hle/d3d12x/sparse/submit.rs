@@ -273,6 +273,8 @@ impl State {
         for &(w, gen) in &staged.newly_pinned {
             mgw.pinned_staged.remove(&w);
             mgw.pinned_committed.insert(w, gen);
+            #[cfg(test)]
+            super::super::vram::diag(w, &format!("pinned (gen {gen})"));
         }
         mgw.uav_tiles_requested = mgw.uav_tiles_requested.saturating_add(staged.uav_req_delta);
         mgw.uav_tiles_mapped = mgw.uav_tiles_mapped.saturating_add(staged.uav_map_delta);
@@ -471,6 +473,8 @@ impl State {
                     e.last_used_submit = s.diag.submits;
                     if !e.gpu_written {
                         e.gpu_written = true;
+                        #[cfg(test)]
+                        super::super::vram::diag(t, &format!("marked (gen {}, uav {}, tracked {})", e.gen, uav_write_tiles.contains(&t), tracked_write_tiles.contains(&t)));
                         staged.newly_marked_entry.push(t);
                     }
                     if e.src != 0
