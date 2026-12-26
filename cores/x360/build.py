@@ -19,6 +19,8 @@ ROOT = HERE.parent.parent
 
 # Changed by both Xenia Canary and its netplay branch in the same place. The branch has all of the former.
 NETPLAY_OWN = "src/xenia/kernel/xam/xam_net.cc"
+# Of third_party, what only builds or tests it.
+NOT_IN_THE_DLL = {"binutils", "catch", "clang-format", "cpplint", "renderdoc"}
 
 
 def run(*args, cwd=None):
@@ -95,6 +97,26 @@ def write_version(build, rev):
         path.write_text(text, encoding="utf-8")
 
 
+def licences(tree):
+    """Xenia's licence and those of the libraries in it, for the copies of the DLL."""
+    files = [tree / "LICENSE"]
+    for folder in sorted((tree / "third_party").iterdir()):
+        if folder.name not in NOT_IN_THE_DLL:
+            files += sorted(
+                path
+                for path in (*folder.glob("*"), *folder.glob("*/*"))
+                if re.match(r"(licen[sc]e|copying|copyright|notice)", path.name, re.I)
+                and path.suffix.lower() in ("", ".txt", ".md", ".lib", ".1")
+                and path.is_file()
+            )
+    return "\n".join(
+        f"{'=' * 80}\n{path.relative_to(tree).as_posix()}\n{'=' * 80}\n"
+        + path.read_text(encoding="utf-8", errors="replace").strip()
+        + "\n"
+        for path in files
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--work", type=Path, default=ROOT / "target" / "cores" / "x360")
@@ -117,7 +139,7 @@ def main():
     run("cmake", "--build", build, "--config", "Release", "--target", "ucl_x360", "--parallel", str(os.cpu_count()))
     out.mkdir(parents=True, exist_ok=True)
     shutil.copy2(build / "bin" / "Windows" / "Release" / "ucl_x360.dll", out)
-    shutil.copy2(tree / "LICENSE", out / "ucl_x360.LICENSE.txt")
+    (out / "ucl_x360.LICENSE.txt").write_text(licences(tree), encoding="utf-8")
     print(f"built {out / 'ucl_x360.dll'}")
     return 0
 
