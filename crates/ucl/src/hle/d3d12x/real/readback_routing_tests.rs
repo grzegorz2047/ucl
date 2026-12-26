@@ -160,6 +160,11 @@ fn copy_descriptors_remaps_xbox_extra_cbv_srv_uav_to_pc_enum() {
     ) {
         RANGE_TYPES.with(|v| v.borrow_mut().push(ty));
     }
+    // Asked by the RTV bookkeeping of a copy. 0: no handles to follow (and, unlike a made-up
+    // size, not kept as the increment of the process's real device).
+    unsafe extern "system" fn fake_increment(_this: *mut c_void, _ty: u32) -> u32 {
+        0
+    }
 
     #[repr(C)]
     struct FakeDev {
@@ -167,6 +172,7 @@ fn copy_descriptors_remaps_xbox_extra_cbv_srv_uav_to_pc_enum() {
     }
 
     let mut orig_vt = [0usize; 32];
+    orig_vt[15] = fake_increment as usize;
     orig_vt[23] = fake_copy_ranges as usize;
     orig_vt[24] = fake_copy_simple as usize;
     let ext_vt = [orig_vt.as_ptr() as usize, 0usize];
