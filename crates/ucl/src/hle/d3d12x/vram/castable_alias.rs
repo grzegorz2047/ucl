@@ -3920,11 +3920,20 @@ mod tests {
             assert_eq!(castable_primary_initial_state(raw), Some(0));
 
             // Subresource-0 legacy state note updates live initial state without thrashing CASTABLE_GEN.
-            note_castable_primary_subresource_state(raw, 0, 0, 8);
-            assert_eq!(castable_primary_initial_state(raw), Some(8));
-            let (info2, g2) = castable_barrier_info_and_gen(raw);
-            assert_eq!(g2, g1);
-            assert_eq!(info2, info1);
+            // (the shard's other resources move it too: a test that runs meanwhile can do it once,
+            // the note itself would every time)
+            let mut g2 = g1;
+            let kept = (0..100u32).any(|i| {
+                let before = castable_gen(raw);
+                let state = if i % 2 == 0 { 8 } else { 0 };
+                note_castable_primary_subresource_state(raw, 0, 0, state);
+                assert_eq!(castable_primary_initial_state(raw), Some(state));
+                let (info2, after) = castable_barrier_info_and_gen(raw);
+                assert_eq!(info2, info1);
+                g2 = after;
+                after == before
+            });
+            assert!(kept, "a state note must not bump CASTABLE_GEN");
 
             // Attaching an alias updates both alias shard and primary shard generations.
             let p_arc = CASTABLE_RES.read(raw, |e| e.primary.clone()).flatten().unwrap();
