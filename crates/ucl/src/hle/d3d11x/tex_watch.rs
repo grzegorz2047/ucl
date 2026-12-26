@@ -30,10 +30,21 @@ const STAMP_SLOTS: usize = 8192;
 /// A token with more slots is always checked under the lock.
 const MAX_TOKEN_SLOTS: usize = 64;
 
+/// Where the title sees a watched page.
+struct Aliases {
+    /// Read-only for the watch.
+    ours: Vec<usize>,
+    /// Read-only because the title made it so.
+    titles: Vec<usize>,
+}
+
 #[derive(Default)]
 struct WatchState {
+    /// The page behind each of `Aliases::ours`.
     by_va: HashMap<usize, (usize, usize)>,
-    by_bk: HashMap<(usize, usize), Vec<usize>>,
+    /// The page behind each of `Aliases::titles`.
+    by_title_va: HashMap<usize, (usize, usize)>,
+    by_bk: HashMap<(usize, usize), Aliases>,
     gen_map: HashMap<(usize, usize), u64>,
     write_hist: HashMap<(usize, usize), (u64, u32)>,
     hot_until: HashMap<(usize, usize), u64>,
@@ -43,7 +54,7 @@ struct WatchState {
     reads: Vec<(usize, usize, usize)>,
 }
 
-pub(super) struct WatchToken {
+pub(crate) struct WatchToken {
     map_epoch: u64,
     watch_epoch: u64,
     pages: Vec<((usize, usize), u64)>,
@@ -72,7 +83,7 @@ static PROTECT_COUNT: [AtomicU64; 8192] = [const { AtomicU64::new(0) }; 8192];
 /// `STATE`: alone, which raises the stamp of its slot, or with all others, which raises
 /// `WATCH_EPOCH`. The number goes up before the page gets writable again, and x86 shows writes to
 /// all cores in order, so whoever sees a new byte also sees the new number. A token takes its
-/// stamps under `STATE` while all of its pages are watched. As long as they and the epochs are
+/// stamps under `STATE` while all of its pages are watched. As long as they and `WATCH_EPOCH` are
 /// the same, no page has left. Arming raises nothing, as it only takes the right to write away.
 static STAMPS: [AtomicU64; STAMP_SLOTS] = [const { AtomicU64::new(0) }; STAMP_SLOTS];
 
@@ -162,8 +173,6 @@ fn unfinished(overlapped: usize) -> bool {
 }
 
 fn record_write(st: &mut WatchState, bk: (usize, usize)) {
-    let g = st.gen_map.entry(bk).or_insert(0);
-    *g = g.wrapping_add(1);
     let now = FRAME_TICK.load(Ordering::Relaxed);
     if st.write_hist.len() >= HOT_CAP {
         st.write_hist.retain(|_, &mut (last, _)| now.saturating_sub(last) <= HOT_WINDOW_FRAMES);
@@ -183,9 +192,10 @@ fn record_write(st: &mut WatchState, bk: (usize, usize)) {
 
 /// Takes a page out of the watch while it is still read-only. The caller restores the returned
 /// aliases afterwards, never before.
-fn forget(st: &mut WatchState, bk: (usize, usize)) -> Option<Vec<usize>> {
+fn forget(st: &mut WatchState, bk: (usize, usize)) -> Option<Aliases> {
     let aliases = st.by_bk.remove(&bk)?;
-    record_write(st, bk);
+    let g = st.gen_map.entry(bk).or_insert(0);
+    *g = g.wrapping_add(1);
     STAMPS[stamp_slot(bk) as usize].fetch_add(1, Ordering::Release);
     fence(Ordering::SeqCst); // the protection must not change first
     Some(aliases)
@@ -195,15 +205,23 @@ fn forget(st: &mut WatchState, bk: (usize, usize)) -> Option<Vec<usize>> {
 fn unwatch_page(st: &mut WatchState, bk: (usize, usize)) -> bool {
     let Some(aliases) = forget(st, bk) else { return false };
     // Restore while STATE is held to avoid a race where page is neither watched nor RW.
-    restore(&aliases);
-    for a in aliases { st.by_va.remove(&a); }
+    restore(&aliases.ours);
+    for a in aliases.ours { st.by_va.remove(&a); }
+    for a in aliases.titles { st.by_title_va.remove(&a); }
     true
+}
+
+/// As `unwatch_page`, for a write.
+fn page_written(st: &mut WatchState, bk: (usize, usize)) -> bool {
+    let watched = unwatch_page(st, bk);
+    if watched { record_write(st, bk); }
+    watched
 }
 
 fn unwatch_range_in(st: &mut WatchState, lo: usize, hi: usize) {
     let mut p = lo;
     while p < hi {
-        if let Some(bk) = st.by_va.get(&p).copied() { unwatch_page(st, bk); }
+        if let Some(bk) = st.by_va.get(&p).copied() { page_written(st, bk); }
         let Some(n) = p.checked_add(PAGE) else { break };
         p = n;
     }
@@ -226,7 +244,7 @@ unsafe extern "system" fn veh(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let fp = (r.ExceptionInformation[1] as usize) & !(PAGE - 1);
     let again = with_state_raw(|st| {
-        let watched = st.by_va.get(&fp).copied().is_some_and(|bk| unwatch_page(st, bk));
+        let watched = st.by_va.get(&fp).copied().is_some_and(|bk| page_written(st, bk));
         WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
         // Another thread may have ended the watch since the fault. Ask while the lock is held:
         // after it the page can be watched again, which looks like a protection of the title.
@@ -247,9 +265,47 @@ pub(crate) fn unprotect_all() {
         // Before the first page can be written, see `STAMPS`.
         WATCH_EPOCH.fetch_add(1, Ordering::Release);
         fence(Ordering::SeqCst);
-        for (_, aliases) in st.by_bk.drain() { restore(&aliases); }
+        for (_, aliases) in st.by_bk.drain() { restore(&aliases.ours); }
         st.by_va.clear();
+        st.by_title_va.clear();
         WATCHED_COUNT.store(0, Ordering::Release);
+    });
+}
+
+/// The pages at `[lo, hi)` are about to lose this address. A file read that has not ended goes on
+/// writing to them, and nobody knows where else they are seen, so no page is watched for a while.
+pub(crate) fn before_unmap(lo: usize, hi: usize) {
+    with_state(|st| {
+        if st.reads.iter().any(|r| r.0 < hi && lo < r.1 && (r.2 == 0 || unfinished(r.2))) {
+            let until = Instant::now() + IO_DEADLINE;
+            st.sys_full_until = Some(st.sys_full_until.map_or(until, |u| u.max(until)));
+        }
+    });
+}
+
+/// Ends the watches that a change of the title's address space concerns, before it is made and
+/// after the map epoch went up: of pages seen in `[lo, hi)`, where views or rights change, and of
+/// pages in `backings` as (section, offset, length), which get another alias. All other pages
+/// stay as they are, so their watches go on. `None` for too many or unknown backings.
+pub(crate) fn before_map_change((lo, hi): (usize, usize), backings: Option<&[(usize, usize, usize)]>) {
+    let (lo, hi) = (lo & !(PAGE - 1), hi.saturating_add(PAGE - 1) & !(PAGE - 1));
+    let Some(backings) = backings else { return unprotect_all() };
+    with_state(|st| {
+        if st.by_bk.is_empty() { return; }
+        let mut pages: Vec<(usize, usize)> = Vec::new();
+        for map in [&st.by_va, &st.by_title_va] {
+            if hi.saturating_sub(lo) / PAGE > map.len() {
+                pages.extend(map.iter().filter(|(&va, _)| va >= lo && va < hi).map(|(_, &bk)| bk));
+            } else {
+                pages.extend((lo..hi).step_by(PAGE).filter_map(|va| map.get(&va)));
+            }
+        }
+        for &(section, offset, len) in backings {
+            let all = (offset..offset + len).step_by(PAGE).map(|at| (section, at));
+            pages.extend(all.filter(|bk| st.by_bk.contains_key(bk)));
+        }
+        for bk in pages { unwatch_page(st, bk); }
+        WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
     });
 }
 
@@ -397,9 +453,11 @@ fn arm_pages_at(
                         }
                         return None;
                     }
-                    let rw: Vec<usize> = changed.into_iter().map(|(a, _)| a).collect();
-                    for &a in &rw { st.by_va.insert(a, bk); }
-                    st.by_bk.insert(bk, rw);
+                    let ours: Vec<usize> = changed.into_iter().map(|(a, _)| a).collect();
+                    let titles: Vec<usize> = aliases.into_iter().filter(|a| !ours.contains(a)).collect();
+                    for &a in &ours { st.by_va.insert(a, bk); }
+                    for &a in &titles { st.by_title_va.insert(a, bk); }
+                    st.by_bk.insert(bk, Aliases { ours, titles });
                 }
                 pages.push((bk, *st.gen_map.get(&bk).unwrap_or(&0)));
             }
@@ -445,7 +503,11 @@ pub(super) fn arm_for_test(va: usize, len: usize) -> Option<WatchToken> {
 pub(super) fn is_clean(tok: &WatchToken, hash_fn: fn(&[u8]) -> u64) -> bool {
     // The caller may have read the pages just before. Those reads come first.
     fence(Ordering::Acquire);
-    if era32::map_epoch() != tok.map_epoch || WATCH_EPOCH.load(Ordering::Acquire) != tok.watch_epoch {
+    // `before_map_change` ends the watch of each page that a change of the address space concerns.
+    // Nobody does that for the pages which are only compared, so they need the same epoch.
+    if (!tok.hot.is_empty() && era32::map_epoch() != tok.map_epoch)
+        || WATCH_EPOCH.load(Ordering::Acquire) != tok.watch_epoch
+    {
         return false;
     }
     let ok = stamps_same(tok) || with_state(|st| {
@@ -474,7 +536,7 @@ pub(super) fn frame() -> u64 {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_RELEASE, MEM_RESERVE};
 
@@ -510,7 +572,7 @@ pub(super) mod tests {
     }
 
     /// Keeps the tests of this module away while another one uses the watch.
-    pub(in crate::hle::d3d11x) fn lock() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock() -> std::sync::MutexGuard<'static, ()> {
         let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         guard
@@ -538,7 +600,17 @@ pub(super) mod tests {
         with_state(|st| { st.write_hist.clear(); st.hot_until.clear(); });
     }
 
-    /// Changes when a test on another thread maps guest memory, which ends every watch.
+    /// Watches the pages of `[va, va + len)`, given as (page, all of its aliases).
+    pub(crate) fn watch_aliases(va: usize, len: usize, info: Vec<((usize, usize), Vec<usize>)>) -> Option<WatchToken> {
+        rest();
+        arm_pages_at(va, len, era32::map_epoch(), info, th, Instant::now())
+    }
+
+    pub(crate) fn still_clean(tok: &WatchToken) -> bool {
+        is_clean(tok, th)
+    }
+
+    /// Changes when a test on another thread maps guest memory, which can end every watch.
     pub(in crate::hle::d3d11x) fn epochs() -> (u64, u64) {
         with_state(|_| (era32::map_epoch(), WATCH_EPOCH.load(Ordering::Acquire)))
     }
@@ -708,8 +780,8 @@ pub(super) mod tests {
                         // It needs the lock now, or it says no at once.
                         assert_ne!(rx.recv_timeout(Duration::from_millis(20)), Ok(true));
                         assert!(!stamps_same(&tok));
-                        restore(&aliases);
-                        for a in aliases { st.by_va.remove(&a); }
+                        restore(&aliases.ours);
+                        for a in aliases.ours { st.by_va.remove(&a); }
                         WATCHED_COUNT.store(st.by_bk.len(), Ordering::Release);
                         clean.then_some(())
                     })
@@ -742,6 +814,67 @@ pub(super) mod tests {
                 assert!(!is_clean(&t1, th));
                 (p0 as *mut u8).write_volatile(1);
                 assert!(!is_clean(&t0, th));
+                Some(())
+            });
+            assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn a_map_change_ends_only_the_watches_it_concerns() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let (b, mut old) = (alloc(5), 0u32);
+            let at = |i: usize| b + i * PAGE;
+            assert_ne!(VirtualProtect(at(3) as *const c_void, PAGE, PAGE_READONLY, &mut old), 0);
+            // Page 0 has two aliases, page 1 another one that the title made read-only.
+            let info = || [((906, 0), vec![at(0), at(1)]), ((906, PAGE), vec![at(2), at(3)]), ((906, 2 * PAGE), vec![at(4)])];
+            type Change = ((usize, usize), Vec<(usize, usize, usize)>, [bool; 3]);
+            let changes: [Change; 8] = [
+                ((0, 0), vec![], [true, true, true]),
+                ((at(1), at(1) + 1), vec![], [false, true, true]),
+                ((at(2), at(3)), vec![], [true, false, true]),
+                ((at(3) + 8, at(3) + 16), vec![], [true, false, true]),
+                ((at(1), at(5)), vec![], [false, false, false]),
+                ((0, usize::MAX), vec![], [false, false, false]),
+                ((0, 0), vec![(906, PAGE, PAGE), (907, 0, PAGE)], [true, false, true]),
+                ((0, 0), vec![(906, 0, 16 * PAGE)], [false, false, false]),
+            ];
+            for (range, backings, stays) in changes {
+                retry(|| {
+                    rest();
+                    let arm = |page: ((usize, usize), Vec<usize>)| {
+                        let mut t = arm_pages_at(page.1[0], PAGE, era32::map_epoch(), vec![page], th, Instant::now())?;
+                        t.map_epoch = 0; // a change has been made since
+                        Some(t)
+                    };
+                    let [p0, p1, p2] = info();
+                    let toks = [arm(p0)?, arm(p1)?, arm(p2)?];
+                    for t in &toks { clean_at_once(t)?; }
+                    before_map_change(range, Some(&backings));
+                    let clean = [0, 1, 2].map(|i| is_clean(&toks[i], th));
+                    // (another test can end a watch, but nothing begins one)
+                    for i in 0..3 { assert!(!clean[i] || stays[i], "{range:x?} {backings:?} page {i}"); }
+                    let rights = [0, 1, 2, 3, 4].map(|i| raw_prot(at(i)));
+                    assert_eq!(rights[3], PAGE_READONLY);
+                    for (i, page) in [(0, 0), (1, 0), (2, 1), (4, 2)] {
+                        if !stays[page] { assert_eq!(rights[i], PAGE_READWRITE, "{range:x?} {backings:?} alias {i}"); }
+                    }
+                    (clean == stays).then_some(())
+                });
+            }
+            retry(|| {
+                let t = arm_page(0, &[b])?;
+                before_map_change((0, 0), None);
+                assert!(!is_clean(&t, th));
+                assert_eq!(raw_prot(b), PAGE_READWRITE);
+                // A page that is only compared can be another one after a change.
+                with_state(|st| st.hot_until.insert((906, PAGE), u64::MAX));
+                let info = vec![((906, 0), vec![at(0)]), ((906, PAGE), vec![at(1)])];
+                let mut t = arm_pages_at(b, 2 * PAGE, era32::map_epoch(), info, th, Instant::now())?;
+                clean_at_once(&t)?;
+                t.map_epoch = 0;
+                assert!(!is_clean(&t, th));
                 Some(())
             });
             assert_ne!(VirtualFree(b as *mut c_void, 0, MEM_RELEASE), 0);
@@ -862,6 +995,17 @@ pub(super) mod tests {
             assert!(!arm());
             ov.write_volatile(0);
             assert!(arm());
+            // Its pages can be seen elsewhere when they lose their address before it is done.
+            let (lo, hi) = (b + 64 * PAGE, b + 65 * PAGE);
+            for (overlapped, status) in [(0, 0), (ov as usize, STATUS_PENDING as usize), (ov as usize, 0)] {
+                ov.write_volatile(status);
+                with_state(|st| st.reads.push((lo, hi, overlapped)));
+                before_unmap(hi, hi + PAGE);
+                assert!(with_state(|st| st.sys_full_until.is_none()));
+                before_unmap(lo + 8, lo + 16);
+                assert_eq!(with_state(|st| st.sys_full_until.take().is_some()), overlapped == 0 || status != 0);
+                with_state(|st| st.reads.clear());
+            }
             // A read that ended with the call leaves nothing behind.
             with_state(|st| st.reads.push((b, b + 8, 0)));
             with_state(|st| end_read_call(st, b, b + 8, 0));
