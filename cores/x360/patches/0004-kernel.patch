@@ -11,7 +11,7 @@ Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), i
 148e and 276 (BSD-3-Clause; the packages after Xenia Canary pull request 1276).
 
 diff --git a/src/xenia/kernel/xam/content_manager.cc b/src/xenia/kernel/xam/content_manager.cc
-index b790d9a..45d2158 100644
+index b790d9ac..45d21585 100644
 --- a/src/xenia/kernel/xam/content_manager.cc
 +++ b/src/xenia/kernel/xam/content_manager.cc
 @@ -580,6 +580,64 @@ X_RESULT ContentManager::OpenContent(const std::string_view root_name,
@@ -80,7 +80,7 @@ index b790d9a..45d2158 100644
    auto global_lock = global_critical_region_.Acquire();
  
 diff --git a/src/xenia/kernel/xam/content_manager.h b/src/xenia/kernel/xam/content_manager.h
-index 260c15d..46a7f77 100644
+index 260c15d4..46a7f77c 100644
 --- a/src/xenia/kernel/xam/content_manager.h
 +++ b/src/xenia/kernel/xam/content_manager.h
 @@ -98,6 +98,11 @@ class ContentManager {
@@ -96,7 +96,7 @@ index 260c15d..46a7f77 100644
    X_RESULT CloseContentByDeviceName(const std::string_view device_name);
    // Closes every package opened for the title, including the one it was
 diff --git a/src/xenia/kernel/xam/xam_content.cc b/src/xenia/kernel/xam/xam_content.cc
-index bfc8114..3204bd9 100644
+index b53759f3..2981bf74 100644
 --- a/src/xenia/kernel/xam/xam_content.cc
 +++ b/src/xenia/kernel/xam/xam_content.cc
 @@ -375,6 +375,13 @@ dword_result_t xeXamContentCreate(dword_t user_index, lpstring_t root_name,
@@ -144,10 +144,10 @@ index bfc8114..3204bd9 100644
        result = content_manager->OpenContent(root_name, xuid, content_data,
                                              content_license);
 diff --git a/src/xenia/kernel/xam/xam_info.cc b/src/xenia/kernel/xam/xam_info.cc
-index a1e7922..b458eb7 100644
+index e3932f7a..306ea4e9 100644
 --- a/src/xenia/kernel/xam/xam_info.cc
 +++ b/src/xenia/kernel/xam/xam_info.cc
-@@ -458,7 +458,7 @@ DECLARE_XAM_EXPORT1(XamLoaderGetLaunchData, kNone, kSketchy);
+@@ -502,7 +502,7 @@ DECLARE_XAM_EXPORT1(XamLoaderGetLaunchData, kNone, kSketchy);
  
  // There is no dashboard, the title is terminated and Xenia stays open so that
  // another title can be launched from the window.
@@ -157,7 +157,7 @@ index a1e7922..b458eb7 100644
        Emulator::TitleExitRequest::kDashboard);
  
 diff --git a/src/xenia/kernel/xam/xam_module.h b/src/xenia/kernel/xam/xam_module.h
-index 9887174..ba1bfc1 100644
+index 98871745..ba1bfc14 100644
 --- a/src/xenia/kernel/xam/xam_module.h
 +++ b/src/xenia/kernel/xam/xam_module.h
 @@ -23,6 +23,9 @@ namespace xam {
@@ -171,7 +171,7 @@ index 9887174..ba1bfc1 100644
   public:
    XamModule(Emulator* emulator, KernelState* kernel_state);
 diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package.cc b/src/xenia/kernel/xam/xcontent/xcontent_package.cc
-index e7e379a..9c1cb01 100644
+index e7e379a4..9c1cb015 100644
 --- a/src/xenia/kernel/xam/xcontent/xcontent_package.cc
 +++ b/src/xenia/kernel/xam/xcontent/xcontent_package.cc
 @@ -117,7 +117,7 @@ bool ContentPackage::RegisterRootName(string_key_insensitive root_name) {
@@ -184,7 +184,7 @@ index e7e379a..9c1cb01 100644
    metadata.content_type = header_.content_metadata.content_type;
    metadata.content_size = header_.content_metadata.content_size;
 diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package.h b/src/xenia/kernel/xam/xcontent/xcontent_package.h
-index 066be50..ed20cb5 100644
+index 066be509..ed20cb56 100644
 --- a/src/xenia/kernel/xam/xcontent/xcontent_package.h
 +++ b/src/xenia/kernel/xam/xcontent/xcontent_package.h
 @@ -98,6 +98,7 @@ class ContentPackage {
@@ -196,7 +196,7 @@ index 066be50..ed20cb5 100644
    void ComputePackageLicenseMask();
  
 diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc b/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
-index ff3f47e..db7bd86 100644
+index ff3f47ef..db7bd86e 100644
 --- a/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
 +++ b/src/xenia/kernel/xam/xcontent/xcontent_package_container.cc
 @@ -49,6 +49,30 @@ ContentPackageContainer::ContentPackageContainer(
@@ -242,7 +242,7 @@ index ff3f47e..db7bd86 100644
    if (header_.content_metadata.volume_type == XContentVolumeType::kSvod) {
      size_t size = std::filesystem::file_size(GetPackageHostPath());
 diff --git a/src/xenia/kernel/xam/xcontent/xcontent_package_container.h b/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
-index 5531961..8040957 100644
+index 55319610..8040957b 100644
 --- a/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
 +++ b/src/xenia/kernel/xam/xcontent/xcontent_package_container.h
 @@ -33,6 +33,11 @@ class ContentPackageContainer final : public ContentPackage {
@@ -258,7 +258,7 @@ index 5531961..8040957 100644
    ContentPackageContainer(vfs::VirtualFileSystem* file_system,
                            const std::string_view device_path,
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
-index be26f03..070e5d8 100644
+index be26f031..070e5d84 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
 +++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_hal.cc
 @@ -9,6 +9,7 @@
@@ -281,19 +281,18 @@ index be26f03..070e5d8 100644
  DECLARE_XBOXKRNL_EXPORT2(HalReturnToFirmware, kNone, kStub, kImportant);
  
 diff --git a/src/xenia/kernel/xenumerator.cc b/src/xenia/kernel/xenumerator.cc
-index 940988d..80e655f 100644
+index 8a924fda..9bf8416f 100644
 --- a/src/xenia/kernel/xenumerator.cc
 +++ b/src/xenia/kernel/xenumerator.cc
-@@ -9,6 +9,8 @@
+@@ -11,6 +11,7 @@
  
- #include "xenia/kernel/xenumerator.h"
- 
+ #include <algorithm>
+ #include <span>
 +#include <unordered_map>
-+
- namespace xe {
- namespace kernel {
  
-@@ -18,7 +20,26 @@ XEnumerator::XEnumerator(KernelState* kernel_state, size_t items_per_enumerate,
+ #include "xenia/kernel/util/guest_string_writer.h"
+ #include "xenia/memory.h"
+@@ -24,7 +25,26 @@ XEnumerator::XEnumerator(KernelState* kernel_state, size_t items_per_enumerate,
        items_per_enumerate_(items_per_enumerate),
        item_size_(item_size) {}
  
@@ -321,7 +320,7 @@ index 940988d..80e655f 100644
  
  X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
                                   uint32_t open_message, uint32_t close_message,
-@@ -42,6 +63,8 @@ X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
+@@ -48,6 +68,8 @@ X_STATUS XEnumerator::Initialize(uint32_t user_index, uint32_t app_id,
    }
  
    extra_size_ = extra_size;
@@ -331,10 +330,10 @@ index 940988d..80e655f 100644
  }
  
 diff --git a/src/xenia/kernel/xenumerator.h b/src/xenia/kernel/xenumerator.h
-index 7a1a9d0..5fdf20e 100644
+index 2042dfe9..9fa91f50 100644
 --- a/src/xenia/kernel/xenumerator.h
 +++ b/src/xenia/kernel/xenumerator.h
-@@ -89,6 +89,10 @@ class XEnumerator : public XObject {
+@@ -94,6 +94,10 @@ class XEnumerator : public XObject {
    virtual uint32_t WriteItems(uint8_t* buffer_data, uint32_t buffer_size,
                                uint32_t* written_count) = 0;
  
@@ -346,7 +345,7 @@ index 7a1a9d0..5fdf20e 100644
    size_t items_per_enumerate() const { return items_per_enumerate_; }
    size_t extra_size() const { return extra_size_; }
 diff --git a/src/xenia/kernel/xobject.cc b/src/xenia/kernel/xobject.cc
-index 9a60605..82cb8ec 100644
+index 9a60605f..82cb8ec4 100644
 --- a/src/xenia/kernel/xobject.cc
 +++ b/src/xenia/kernel/xobject.cc
 @@ -557,6 +557,15 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
@@ -366,7 +365,7 @@ index 9a60605..82cb8ec 100644
  
    auto header = reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr);
 diff --git a/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc b/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
-index da7e698..60a51a3 100644
+index da7e698a..60a51a3a 100644
 --- a/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
 +++ b/src/xenia/vfs/devices/xcontent_devices/stfs_container_device.cc
 @@ -42,6 +42,16 @@ XContentContainerDevice::Result StfsContainerDevice::LoadHostFiles(

@@ -65,7 +65,7 @@ int32_t Run(const UclStart& start) {
       "--hid=ucl",
       "--discord=false",
       "--fullscreen=false",
-      "--logged_profile_slot_0_xuid=B13EBABEBABEBABE",  // (made at the first start)
+      "--auto_check_updates=false",  // (of Xenia)
       "--target=" + std::string(start.title_path),
   };
   std::vector<char*> argv;

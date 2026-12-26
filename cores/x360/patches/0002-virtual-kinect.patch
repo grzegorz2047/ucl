@@ -6,7 +6,7 @@ the camera's tilt status from Xenia Canary pull request 1277 and KeInitializeMut
 pull request 2366 (all BSD-3-Clause). Kinect titles need those mutants to start.
 
 diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
-index d4a5586..aecebf1 100644
+index fb70341c..a4b87c05 100644
 --- a/src/xenia/kernel/kernel_state.cc
 +++ b/src/xenia/kernel/kernel_state.cc
 @@ -11,6 +11,7 @@
@@ -17,7 +17,7 @@ index d4a5586..aecebf1 100644
  #include "xenia/apu/audio_system.h"
  #include "xenia/apu/xma_decoder.h"
  #include "xenia/base/byte_stream.h"
-@@ -967,6 +968,7 @@ void KernelState::TerminateTitle() {
+@@ -997,6 +998,7 @@ void KernelState::TerminateTitle() {
    xmp_volume_patch_.reset();
  
    // Stop host systems from calling into title code before it is unloaded.
@@ -25,16 +25,16 @@ index d4a5586..aecebf1 100644
    if (auto graphics_system = emulator_->graphics_system()) {
      graphics_system->DetachTitle();
    }
-@@ -1024,6 +1026,7 @@ void KernelState::TerminateTitle() {
+@@ -1054,6 +1056,7 @@ void KernelState::TerminateTitle() {
    // On POSIX terminated threads unwind from the safe point they were suspended
    // at rather than being killed, they may need the global lock on the way.
    WaitForTerminatedThreads(terminated_threads);
 +  ucl::kinect::ForgetTitle();
  
-   // XMA contexts reference title buffers, release them once nothing can use
-   // them anymore.
+   xam::ResetXNetState();
+   xam_state_->OnTitleTerminated();
 diff --git a/src/xenia/kernel/nui.cc b/src/xenia/kernel/nui.cc
-index ecfb8a5..5730409 100644
+index ecfb8a50..5730409a 100644
 --- a/src/xenia/kernel/nui.cc
 +++ b/src/xenia/kernel/nui.cc
 @@ -8,6 +8,7 @@
@@ -56,7 +56,7 @@ index ecfb8a5..5730409 100644
    }
    if (tracking_id) {
 diff --git a/src/xenia/kernel/xam/apps/xam_app.cc b/src/xenia/kernel/xam/apps/xam_app.cc
-index 7847e7b..046bcd9 100644
+index ea036f49..43696353 100644
 --- a/src/xenia/kernel/xam/apps/xam_app.cc
 +++ b/src/xenia/kernel/xam/apps/xam_app.cc
 @@ -8,6 +8,7 @@
@@ -67,7 +67,7 @@ index 7847e7b..046bcd9 100644
  
  #include "xenia/base/logging.h"
  #include "xenia/kernel/kernel_state.h"
-@@ -151,6 +152,21 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -152,6 +153,21 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
               data->deployment_type_ptr.get(), data->overlapped_ptr.get());
        return X_E_SUCCESS;
      }
@@ -89,7 +89,7 @@ index 7847e7b..046bcd9 100644
      case 0x0002B001: {
        // Games used in:
        // 42560819, 373307D9
-@@ -163,6 +179,7 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -164,6 +180,7 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
        // Games used in:
        // 4D5309C9
        // It only receives buffer
@@ -97,7 +97,7 @@ index 7847e7b..046bcd9 100644
        X_NUI_TITLE_INITIALIZE_DATA* args =
            reinterpret_cast<X_NUI_TITLE_INITIALIZE_DATA*>(buffer);
        XELOGD("XNuiTitleInitialize({:016X}, {:016X}, flags: 0x{:08X}), Stubbed",
-@@ -208,6 +225,10 @@ X_HRESULT XamApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+@@ -209,6 +226,10 @@ X_HRESULT XamApp::ExecuteDispatchMessage(uint32_t message, uint32_t buffer_ptr,
        }
        XELOGD("XamApp: Kinect identity callback {:08X}",
               xe::load_and_swap<uint32_t>(buffer));
@@ -109,7 +109,7 @@ index 7847e7b..046bcd9 100644
      }
      // Causes dashboard to correctly process language/region change. It does not
 diff --git a/src/xenia/kernel/xam/xam_nui.cc b/src/xenia/kernel/xam/xam_nui.cc
-index 8455f1c..8e31d2c 100644
+index 8455f1cc..8e31d2cd 100644
 --- a/src/xenia/kernel/xam/xam_nui.cc
 +++ b/src/xenia/kernel/xam/xam_nui.cc
 @@ -7,6 +7,7 @@
@@ -280,7 +280,7 @@ index 8455f1c..8e31d2c 100644
  }
  DECLARE_XAM_EXPORT1(XamUserNuiEnableBiometric, kNone, kStub);
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
-index 32e991c..01388d6 100644
+index 32e991cd..01388d61 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
 +++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_module_export_groups.inc
 @@ -25,6 +25,7 @@ XE_MODULE_EXPORT_GROUP(xboxkrnl, Memory)
@@ -292,7 +292,7 @@ index 32e991c..01388d6 100644
  XE_MODULE_EXPORT_GROUP(xboxkrnl, String)
  XE_MODULE_EXPORT_GROUP(xboxkrnl, Threading)
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
-index 664a83b..3a9add6 100644
+index 664a83b5..3a9add6c 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
 +++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
 @@ -890,6 +890,26 @@ dword_result_t NtReleaseMutant_entry(dword_t mutant_handle,
@@ -323,7 +323,7 @@ index 664a83b..3a9add6 100644
      lpdword_t handle_ptr, pointer_t<X_OBJECT_ATTRIBUTES> obj_attributes_ptr,
      dword_t timer_type) {
 diff --git a/src/xenia/kernel/xmutant.cc b/src/xenia/kernel/xmutant.cc
-index ba2dc86..ea02a17 100644
+index ba2dc861..ea02a176 100644
 --- a/src/xenia/kernel/xmutant.cc
 +++ b/src/xenia/kernel/xmutant.cc
 @@ -35,8 +35,13 @@ void XMutant::InitializeNative(void* native_ptr,

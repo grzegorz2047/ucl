@@ -50,6 +50,13 @@ void ApplySettings();
 void SetCompanions(const UclStart& start);
 // Installs the packages that are not yet, before the title starts. Not on the window's thread.
 void InstallPackages(xe::Emulator* emulator);
+// Signs in a player for each controller, now and when another one comes (players.cc). On the window's
+// thread, like the next.
+void StartPlayers(xe::Emulator* emulator);
+// Makes the accounts of the players ones that can play online, if that is turned on.
+void GoLive();
+// The online XUID of the player with this offline one; 0: not a player of this computer.
+uint64_t OnlineXuid(uint64_t xuid);
 // The name of the update to use; empty: any that is installed.
 const std::string& ChosenUpdate();
 // From 1. Empty: not known.

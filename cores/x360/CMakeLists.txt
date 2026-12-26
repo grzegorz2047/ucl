@@ -24,5 +24,6 @@ target_sources(xenia-kernel PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src/kinect/camera.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/src/kinect/microphone.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/src/titles/companions.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/titles/players.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/src/titles/xam_fitness.cc
 )

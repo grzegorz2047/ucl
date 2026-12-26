@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 284a2a1..56556cb 100644
+index ca3acfaa..b0dd659f 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -344,6 +344,9 @@ endif()
+@@ -345,6 +345,9 @@ endif()
  # ==============================================================================
  set_property(GLOBAL PROPERTY USE_FOLDERS ON)
  
@@ -12,7 +12,7 @@ index 284a2a1..56556cb 100644
  # Third-party libraries first (no -Werror applied to these)
  set(CMAKE_FOLDER "third_party")
  add_subdirectory(third_party)
-@@ -351,6 +354,7 @@ add_subdirectory(third_party)
+@@ -352,6 +355,7 @@ add_subdirectory(third_party)
  # Xenia source modules (xe_target_defaults applies -Werror)
  set(CMAKE_FOLDER "src")
  add_subdirectory(src/xenia)
@@ -21,7 +21,7 @@ index 284a2a1..56556cb 100644
  set(CMAKE_FOLDER "")
  
 diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
-index 71856ce..05c6eb9 100644
+index 784c78be..c404ebc2 100644
 --- a/src/xenia/app/emulator_window.cc
 +++ b/src/xenia/app/emulator_window.cc
 @@ -9,6 +9,7 @@
@@ -32,7 +32,7 @@ index 71856ce..05c6eb9 100644
  #include <regex>
  
  #include "third_party/imgui/imgui.h"
-@@ -278,6 +279,13 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
+@@ -293,6 +294,13 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
  }
  
  void EmulatorWindow::OnEmulatorInitialized() {
@@ -47,7 +47,7 @@ index 71856ce..05c6eb9 100644
             ->xam_state()
             ->profile_manager()
 diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
-index 666e2c0..2096ff9 100644
+index 9af3bc8a..c3e657d7 100644
 --- a/src/xenia/app/xenia_main.cc
 +++ b/src/xenia/app/xenia_main.cc
 @@ -14,6 +14,8 @@
@@ -56,10 +56,10 @@ index 666e2c0..2096ff9 100644
  
 +#include "ucl_embed.h"
 +
- #include "xenia/app/discord/discord_presence.h"
- #include "xenia/app/emulator_window.h"
- #include "xenia/base/assert.h"
-@@ -461,6 +463,7 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
+ #include "third_party/fmt/include/fmt/format.h"
+ 
+ // clang-format off
+@@ -474,6 +476,7 @@ std::vector<std::unique_ptr<hid::InputDriver>> EmulatorApp::CreateInputDrivers(
  #endif  // XE_PLATFORM_WIN32
  #if !XE_PLATFORM_ANDROID
      factory.Add("sdl", xe::hid::sdl::Create);
@@ -67,7 +67,7 @@ index 666e2c0..2096ff9 100644
  #endif  // !XE_PLATFORM_ANDROID
  #if XE_PLATFORM_LINUX
      factory.Add("keyboard", xe::hid::keyboard::Create);
-@@ -605,6 +608,12 @@ void EmulatorApp::OnDestroy() {
+@@ -641,6 +644,12 @@ void EmulatorApp::OnDestroy() {
    // Write all cvar overrides to the config.
    config::SaveConfig();
  
@@ -80,7 +80,7 @@ index 666e2c0..2096ff9 100644
    // TODO(DrChat): Remove this code and do a proper exit.
    XELOGI("Cheap-skate exit!");
  
-@@ -812,9 +821,18 @@ void EmulatorApp::EmulatorThread() {
+@@ -915,9 +924,18 @@ void EmulatorApp::EmulatorThread() {
      switch (emulator_->ConsumeTitleExitRequest()) {
        case Emulator::TitleExitRequest::kLaunchNext:
          app_context().CallInUIThread(
@@ -101,7 +101,7 @@ index 666e2c0..2096ff9 100644
              [this]() { emulator_window_->ExitToDashboard(); });
          break;
 diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
-index b478f10..ca4be37 100644
+index b478f100..ca4be378 100644
 --- a/src/xenia/gpu/command_processor.h
 +++ b/src/xenia/gpu/command_processor.h
 @@ -20,6 +20,7 @@
@@ -113,7 +113,7 @@ index b478f10..ca4be37 100644
  #include "xenia/base/ring_buffer.h"
  #include "xenia/gpu/register_file.h"
 diff --git a/src/xenia/gpu/pm4_command_processor_implement.h b/src/xenia/gpu/pm4_command_processor_implement.h
-index 0405b10..7256cc9 100644
+index 0405b10d..7256cc9f 100644
 --- a/src/xenia/gpu/pm4_command_processor_implement.h
 +++ b/src/xenia/gpu/pm4_command_processor_implement.h
 @@ -691,6 +691,7 @@ bool COMMAND_PROCESSOR::ExecutePacketType3_XE_SWAP(uint32_t packet,
@@ -125,7 +125,7 @@ index 0405b10..7256cc9 100644
    ++counter_;
    return true;
 diff --git a/src/xenia/ui/window_win.cc b/src/xenia/ui/window_win.cc
-index 34d70be..07387f2 100644
+index 34d70be4..07387f21 100644
 --- a/src/xenia/ui/window_win.cc
 +++ b/src/xenia/ui/window_win.cc
 @@ -9,6 +9,7 @@

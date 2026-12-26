@@ -16,6 +16,7 @@
 #include "titles/harmonix_keys.h"
 #include "titles/image_headers.h"
 #include "titles/keyboard.h"
+#include "titles/player_ids.h"
 #include "titles/settings.h"
 #include "titles/title_keys.h"
 #include "titles/xam_blocks.h"
@@ -33,6 +34,28 @@ int g_failed = 0, g_checks = 0;
       std::printf("%s:%d: failed: %s\n", __FILE__, __LINE__, #what); \
     }                                                             \
   } while (0)
+
+void Players() {
+  uint64_t next = 0;
+  const auto counter = [&] { return next++ / 2 | 0xABCD000000000000; };  // each number twice
+  const PlayerIds made = CompletePlayerIds({}, counter);
+  for (uint32_t n = 0; n < kPlayers; ++n) {
+    CHECK(IsOfflineId(made.offline[n]) && IsOnlineId(made.online[n]));
+    CHECK(made.Find(made.offline[n]) == n);  // none is there twice
+  }
+  CHECK(made.Find(0xB13EBABEBABEBABE) == kPlayers);
+  const std::string text = FormatPlayerIds(made);
+  CHECK(text.size() == 4 * 34 && ParsePlayerIds(text) == made);
+  CHECK(CompletePlayerIds(made, counter) == made);
+  // What a user's editor makes of it, and a file that is cut short.
+  const PlayerIds edited = ParsePlayerIds("  e000000000000001   0009000000000002\r\nplayer two\n"
+                                          "E000000000000001 1\n\nE000000000000009 0009000000000009");
+  CHECK(edited.offline[0] == 0xE000000000000001 && edited.online[0] == 0x0009000000000002);
+  CHECK(!edited.offline[1] && !edited.online[1] && !edited.online[2] && !edited.offline[3]);
+  const PlayerIds complete = CompletePlayerIds(edited, counter);
+  CHECK(complete.offline[0] == edited.offline[0] && complete.offline[2] != edited.offline[2]);
+  CHECK(ParsePlayerIds("") == PlayerIds{} && ParsePlayerIds("E0") == PlayerIds{});
+}
 
 void Avatars() {
   std::vector<uint8_t> set(kAvatarAssetsBytes, 0xCC);
@@ -358,6 +381,7 @@ void Keyboard() {
 int main() {
   Keyboard();
   Avatars();
+  Players();
   Fitness();
   ExceptionLoops();
   ImageHeaders();

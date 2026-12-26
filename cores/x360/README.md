@@ -1,7 +1,8 @@
 # `ucl_x360.dll`: the Xbox 360 core
 
 [Xenia Canary](https://github.com/xenia-canary/xenia-canary) (BSD-3-Clause) at the revision in
-`pins.env`, with `patches/` applied and the entry point in `src/` in place of its own. The interface
+`pins.env`, with the network of its [netplay branch](https://github.com/AdrianCassar/xenia-canary)
+(BSD-3-Clause), `patches/` applied and the entry point in `src/` in place of its own. The interface
 to UCL is [`../ucl_core.h`](../ucl_core.h). UCL itself builds and runs without it; only Xbox 360
 titles need it, as `cores\ucl_x360.dll` next to `ucl.exe`.
 
@@ -24,7 +25,9 @@ The first build takes long (Xenia with link-time optimisation).
 
 - UCL owns the window; Xenia draws to a child window in it. F11 or Alt+Enter: full screen.
 - UCL reads the controllers. Xenia's keyboard mapping works besides.
-- Saves and the player's profile are in the title's data folder (`…\X360-<title ID>\pls`), Xenia's
+- Each controller gets a player of its own, signed in when it is connected: `Player`, `Player 2` and so on.
+  Xenia's menu Profile has more, such as other names.
+- Saves and the players' profiles are in the title's data folder (`…\X360-<title ID>\pls`), Xenia's
   settings in `xenia-canary.config.toml` and its log in `logs\xenia.log` there.
 - The first time, Xenia shows its disclaimer in a box of its own and waits for an answer: once for each
   Windows user, not for each title.
@@ -101,6 +104,22 @@ its own (`src/titles/game_patches.h`). To turn single ones on or off by name, pu
 enabled_patches = "60 FPS (Unlock Framerate); Disable Bloom & Glare"
 disabled_patches = ""
 ```
+
+## System Link and online play
+
+Experimental, and off until you turn it on for a title: Netplay > Settings > Network Modes, in the menu of the
+title's window (or `network_mode` under `[Live]` in its `xenia-canary.config.toml`: 0 offline, 1 System Link,
+2 online).
+
+- `Systemlink` finds consoles in the same local network, `Xbox Live` plays over the internet. Both need the
+  server of Xenia's netplay, `https://openxbl.org/` or another one that you add there; it gets the
+  player's name, the IDs below and your address, and online the other players get that too. Nothing is sent to it while
+  the mode is `Offline`.
+- The accounts are Xenia's own. They have nothing to do with Microsoft's Xbox Live and do not work there.
+- `%LOCALAPPDATA%\UCL\x360-players.txt` has the IDs that others know your players by, the same in all titles.
+  Two computers must not have the same file. Friends and names are kept for each title by itself.
+- `upnp = true` under `[Live]` lets Xenia open the ports in your router; otherwise forward those that
+  `logs\xenia.log` names.
 
 ## Speed
 

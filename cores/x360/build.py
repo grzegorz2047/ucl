@@ -17,9 +17,18 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 
 
+# Changed by both Xenia Canary and its netplay branch in the same place. The branch has all of the former.
+NETPLAY_OWN = "src/xenia/kernel/xam/xam_net.cc"
+
+
 def run(*args, cwd=None):
     print("+", *args, flush=True)
     subprocess.run([str(a) for a in args], cwd=cwd, check=True)
+
+
+def git(tree, *args, **kwargs):
+    """What git prints."""
+    return subprocess.run(["git", *args], cwd=tree, check=True, stdout=subprocess.PIPE, **kwargs).stdout
 
 
 def pins():
@@ -30,11 +39,32 @@ def pins():
 def submodules(tree):
     """Every submodule but those only other systems need."""
     paths = re.findall(r"^\s*path = (.+)$", (tree / ".gitmodules").read_text(encoding="utf-8"), re.M)
-    return [p for p in paths if not p.endswith("xbyak_aarch64")]
+    return [p for p in paths if not p.endswith(("xbyak_aarch64", "wolfssl"))]
+
+
+def fetch(tree, url, rev):
+    if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], cwd=tree, stderr=subprocess.DEVNULL).returncode:
+        run("git", "fetch", "-q", "--depth", "1", url, rev, cwd=tree)
+
+
+def netplay(tree, pin):
+    """The commit that has both the pinned revision and the netplay branch."""
+    rev, branch, base = pin["XENIA_REV"], pin["NETPLAY_REV"], pin["NETPLAY_BASE"]
+    fetch(tree, pin["XENIA_URL"], base)
+    fetch(tree, pin["NETPLAY_URL"], branch)
+    change = git(tree, "diff", "--binary", "--full-index", base, branch, "--", ".", ":!" + NETPLAY_OWN)
+    print("+ the change from", base[:9], "to", branch[:9], flush=True)
+    git(tree, "read-tree", rev)
+    git(tree, "apply", "--cached", "--3way", "--whitespace=nowarn", input=change, stderr=subprocess.DEVNULL)
+    blob = git(tree, "rev-parse", f"{branch}:{NETPLAY_OWN}").decode().strip()
+    git(tree, "update-index", "--cacheinfo", f"100644,{blob},{NETPLAY_OWN}")
+    whole = git(tree, "write-tree").decode().strip()
+    who = ("-c", "user.name=build.py", "-c", "user.email=build.py")
+    return git(tree, *who, "commit-tree", whole, "-p", rev, "-m", "Xenia Canary with netplay").decode().strip()
 
 
 def prepare(tree):
-    """A clean checkout of the pinned revision with the patches on top."""
+    """A clean checkout of the pinned revisions with the patches on top."""
     pin = pins()
     rev = pin["XENIA_REV"]
     if not (tree / ".git").exists():
@@ -42,9 +72,9 @@ def prepare(tree):
         run("git", "init", "-q", cwd=tree)
         run("git", "config", "core.autocrlf", "false", cwd=tree)
         run("git", "remote", "add", "origin", pin["XENIA_URL"], cwd=tree)
-    if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], cwd=tree, stderr=subprocess.DEVNULL).returncode:
-        run("git", "fetch", "-q", "--depth", "1", "origin", rev, cwd=tree)
-    run("git", "checkout", "-q", "--force", rev, cwd=tree)
+    fetch(tree, pin["XENIA_URL"], rev)
+    run("git", "checkout", "-q", "--force", netplay(tree, pin), cwd=tree)
+    run("git", "clean", "-q", "-f", "-d", "src", cwd=tree)  # files that a patch added
     run("git", "submodule", "update", "--init", "--depth", "1", "--jobs", "8", *submodules(tree), cwd=tree)
     for patch in sorted((HERE / "patches").glob("*.patch")):
         run("git", "apply", "--whitespace=nowarn", patch, cwd=tree)
