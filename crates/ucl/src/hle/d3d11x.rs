@@ -175,6 +175,18 @@ fn is_dxgi_zero_shift() -> bool {
 static STAT_DRAW: AtomicU64 = AtomicU64::new(0);
 static STAT_DRAW_IDX: AtomicU64 = AtomicU64::new(0);
 static STAT_DRAW_IDX_INST: AtomicU64 = AtomicU64::new(0);
+static STAT_DRAW_OTHER: AtomicU64 = AtomicU64::new(0);
+static STAT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+
+/// `(draws, dispatches, dirty_exports)` for stall diagnostics.
+pub fn stall_activity() -> (u64, u64, usize) {
+    let draws = STAT_DRAW
+        .load(Ordering::Relaxed)
+        .saturating_add(STAT_DRAW_IDX.load(Ordering::Relaxed))
+        .saturating_add(STAT_DRAW_IDX_INST.load(Ordering::Relaxed))
+        .saturating_add(STAT_DRAW_OTHER.load(Ordering::Relaxed));
+    (draws, STAT_DISPATCH.load(Ordering::Relaxed), memexport::dirty_count())
+}
 static STAT_FAST_CB: AtomicU64 = AtomicU64::new(0);
 static STAT_FAST_VB: AtomicU64 = AtomicU64::new(0);
 static STAT_VS: AtomicU64 = AtomicU64::new(0);
@@ -11884,6 +11896,7 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_v2(
     memexport::finish(this, inner, exports, [index_count, instance_count, start_index, base_vertex as u32]);
 }
 unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, start_v_and_i: u64, inst_count: u32) {
+    STAT_DRAW_OTHER.fetch_add(1, Ordering::Relaxed);
     let start_v = (start_v_and_i & 0xFFFF_FFFF) as u32;
     let start_i = (start_v_and_i >> 32) as u32;
     ctx_sync_v2_topology(this);
@@ -11915,6 +11928,7 @@ unsafe extern "system" fn ctx_draw_instanced(this: *mut c_void, v_count: u32, st
     memexport::finish(this, inner, exports, [v_count, inst_count, start_v, start_i]);
 }
 unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
+    STAT_DRAW_OTHER.fetch_add(1, Ordering::Relaxed);
     ctx_sync_v2_topology(this);
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
@@ -11938,6 +11952,7 @@ unsafe extern "system" fn ctx_draw_auto(this: *mut c_void) {
     memexport::finish(this, inner, exports, [0; 4]);
 }
 unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    STAT_DRAW_OTHER.fetch_add(1, Ordering::Relaxed);
     ctx_sync_v2_topology(this);
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
@@ -11964,6 +11979,7 @@ unsafe extern "system" fn ctx_draw_indexed_instanced_indirect(this: *mut c_void,
     memexport::finish(this, inner, exports, [aligned_off, 0, 0, 0]);
 }
 unsafe extern "system" fn ctx_draw_instanced_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    STAT_DRAW_OTHER.fetch_add(1, Ordering::Relaxed);
     ctx_sync_v2_topology(this);
     v2_flush_pending_cbs(this);
     ctx_sync_pending_indirect(this);
@@ -12035,6 +12051,7 @@ unsafe fn restore_om_after_dispatch(inner: *mut c_void, rtvs: &[*mut c_void; 8],
 }
 
 unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32) {
+    STAT_DISPATCH.fetch_add(1, Ordering::Relaxed);
     if ctx_recorder(this).is_some() {
         ctx_drain_ce_ring(this);
         v2_flush_pending_cbs(this);
@@ -12062,6 +12079,7 @@ unsafe extern "system" fn ctx_dispatch(this: *mut c_void, x: u32, y: u32, z: u32
     restore_om_after_dispatch(inner, &saved_rtvs, saved_dsv, had_om);
 }
 unsafe extern "system" fn ctx_dispatch_indirect(this: *mut c_void, buf: *mut c_void, aligned_off: u32) {
+    STAT_DISPATCH.fetch_add(1, Ordering::Relaxed);
     if ctx_recorder(this).is_some() {
         ctx_drain_ce_ring(this);
         v2_flush_pending_cbs(this);

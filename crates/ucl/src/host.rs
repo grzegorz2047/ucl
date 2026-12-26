@@ -301,7 +301,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
         if is_early_era_d3d11 {
             crate::xlog_info!("early Xbox One ERA d3d11.dll PE detected: routing d3d11.dll to HLE D3D11X (std ABI) and disabling unused D3D12.X/UMA");
         } else if is_era_d3d11x {
-            crate::xlog_info!("Xbox One ERA D3D11X PE detected: disabling unused D3D12.X, UMA and PresentX stall watchdog");
+            crate::xlog_info!("Xbox One ERA D3D11X PE detected: disabling unused D3D12.X and UMA");
         } else if kernel_worker {
             crate::xlog_info!("ERA package worker: disabling unused D3D12.X and UMA");
         } else {
@@ -795,108 +795,12 @@ pub fn host_main(boot_path: &Path) -> i32 {
         });
     }
     // Automatic 0-FPS loading / rendering stall watchdog (disable with UCL_NO_STALL_WATCH=1).
-    // Captures GPU/DirectStorage/VRAM counters + thread dump once per stall so black-screen
-    // bug reports always contain actionable diagnostics.
-    if has_console_imports && !is_era_d3d11x && !kernel_worker && std::env::var_os("UCL_NO_STALL_WATCH").is_none() {
-        let _ = std::thread::Builder::new().name("ucl-stall-watch".into()).spawn(|| {
-            const INITIAL_STALL_SECS: u64 = 30;
-            const RUNTIME_STALL_SECS: u64 = 15;
-            let ps5_root = std::path::Path::new("Z:\\data\\homebrew\\PPSA83601");
-            let hud_path = ps5_root.join("hud_stats.txt");
-            let req_path = ps5_root.join("dump_diag.req");
-            let diag_path = ps5_root.join("diag_dump.log");
-            let mut last_presents = crate::hle::d3d12x::present::activity().0;
-            let mut last_fps_presents = last_presents;
-            let mut last_fps_at = std::time::Instant::now();
-            let mut last_progress = std::time::Instant::now();
-            let mut reported_stall = false;
-            let mut tick: u64 = 0;
-
-            let format_telemetry = |phase: &str, elapsed_s: u64| -> String {
-                let (presents, submits) = crate::hle::d3d12x::present::activity();
-                let (draws, dispatches) = crate::hle::d3d12x::bind::activity();
-                let f = crate::hle::d3d12x::frame::activity();
-                let (ds_req, ds_bytes, ds_fail) = crate::hle::dstorage::counters();
-                let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
-                let (arenas, arenas_made) = crate::hle::d3d12x::vram::arena_bytes();
-                let (pools, pools_mapped) = crate::hle::d3d12x::sparse::pool_bytes();
-                format!(
-                    "phase={phase}, idle={elapsed_s}s, presents={presents}, submits={submits}, draws={draws}, dispatches={dispatches}, frame_waits={}/{} timeouts, DirectStorage={ds_req} req/{} MiB/{ds_fail} fail, VRAM={} MiB local/{} MiB non-local, arenas={}/{} MiB, sparse={}/{} MiB",
-                    f[0],
-                    f[1],
-                    ds_bytes >> 20,
-                    local >> 20,
-                    non_local >> 20,
-                    arenas >> 20,
-                    arenas_made >> 20,
-                    pools >> 20,
-                    pools_mapped >> 20
-                )
-            };
-
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                tick = tick.wrapping_add(1);
-
-                // Manual diagnostic dump triggered from the PS5 Touchpad Quick Menu
-                if req_path.is_file() {
-                    let _ = std::fs::remove_file(&req_path);
-                    let summary = format_telemetry("manual-dump", last_progress.elapsed().as_secs());
-                    crate::xlog_warn!("TOUCHPAD DIAG DUMP: {summary}");
-                    crate::eh::dump_threads();
-                    crate::log::flush();
-                    let _ = std::fs::write(&diag_path, format!("TrinityXSX Touchpad Diagnostic Dump\n{summary}\n"));
-                }
-
-                let menu_open = crate::hle::d3d12x::present::title_menu_open();
-                let (presents, _) = crate::hle::d3d12x::present::activity();
-
-                // Update compact 1-line HUD telemetry every ~1s while game is running (not paused in menu)
-                if !menu_open && tick.is_multiple_of(2) && ps5_root.is_dir() {
-                    let dt = last_fps_at.elapsed().as_secs_f64();
-                    if dt >= 0.9 {
-                        let df = presents.saturating_sub(last_fps_presents) as f64;
-                        let fps = df / dt;
-                        let ms = if fps > 0.05 { 1000.0 / fps } else { 0.0 };
-                        let (local, non_local, _) = crate::hle::d3d12x::real::video_memory().unwrap_or((0, 0, 0));
-                        let line = if presents == 0 {
-                            format!("LOADING  |  VRAM {}+{} MB  |  FRAME 0\n", local >> 20, non_local >> 20)
-                        } else if fps < 0.05 {
-                            format!("0.0 FPS (STALLED)  |  VRAM {}+{} MB  |  FRAME {}\n", local >> 20, non_local >> 20, presents)
-                        } else {
-                            format!("{fps:.1} FPS  |  {ms:.1} MS  |  VRAM {}+{} MB  |  FRAME {presents}\n", local >> 20, non_local >> 20)
-                        };
-                        let _ = std::fs::write(&hud_path, line);
-                        last_fps_presents = presents;
-                        last_fps_at = std::time::Instant::now();
-                    }
-                }
-
-                if menu_open {
-                    last_progress = std::time::Instant::now();
-                    last_fps_presents = presents;
-                    last_fps_at = std::time::Instant::now();
-                    continue;
-                }
-                if presents != last_presents {
-                    if reported_stall {
-                        crate::xlog_info!("STALL: rendering resumed (presents={presents})");
-                        reported_stall = false;
-                    }
-                    last_presents = presents;
-                    last_progress = std::time::Instant::now();
-                    continue;
-                }
-                let threshold = if presents == 0 { INITIAL_STALL_SECS } else { RUNTIME_STALL_SECS };
-                if !reported_stall && last_progress.elapsed().as_secs() >= threshold {
-                    reported_stall = true;
-                    let phase = if presents == 0 { "initial-loading" } else { "in-game" };
-                    let summary = format_telemetry(phase, last_progress.elapsed().as_secs());
-                    crate::xlog_warn!("STALL: no new frame ({summary})");
-                    crate::eh::dump_threads();
-                    crate::log::flush();
-                }
-            }
+    // Captures GPU counters + thread dump once per stall so black-screen reports carry diagnostics.
+    if has_console_imports && !kernel_worker {
+        crate::stall_watch::start(if is_era_d3d11x {
+            crate::stall_watch::Api::D3D11
+        } else {
+            crate::stall_watch::Api::D3D12
         });
     }
     crate::stubs::init_db(&boot.config.stub_returns);

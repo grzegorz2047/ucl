@@ -275,6 +275,10 @@ pub(super) fn note_present() {
     PRESENTED.fetch_add(1, Ordering::Relaxed);
 }
 
+pub fn presented() -> u64 {
+    PRESENTED.load(Ordering::Relaxed)
+}
+
 fn era_caption(rate: &mut FrameRate, now: Instant, presented: u64) -> String {
     let fps = rate.sample(now, presented);
     format!("{ERA_TITLE} | {fps:.1} FPS")
