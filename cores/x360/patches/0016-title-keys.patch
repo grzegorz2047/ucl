@@ -1,42 +1,96 @@
 Kernel: keys that a title brings itself
 
 XeKeysSetKey and XeKeysAesCbc were missing. They work with the key the title sets, of which UCL has none.
-Dance Central 3 calls them for its songs. It still does not get past "Loading": the console takes another
-key for the one the title sets, and how is not known.
+Dance Central 3 calls them for its songs and stays on "Loading" when they do not load. For its keys the
+console takes others that only its hypervisor has; the player can put those into harmonix-keys.txt in the
+title's data folder (src/titles/harmonix_keys.h).
 
-Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 147b (MIT; Xenia
-BSD-3-Clause).
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 147b and 147c
+(MIT; Xenia BSD-3-Clause).
 
 diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
-index 1cd2a7a..7030ae5 100644
+index 1cd2a7a..d2c2992 100644
 --- a/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
 +++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_crypt.cc
-@@ -14,6 +14,7 @@
+@@ -8,14 +8,22 @@
+ */
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <bit>
++#include <fstream>
++#include <optional>
+ #include <random>
+ #include <vector>
  
  #include "xenia/kernel/xboxkrnl/xboxkrnl_crypt.h"
  
++#include "titles/harmonix_keys.h"
 +#include "titles/title_keys.h"
++#include "ucl_embed.h"
  #include "xenia/base/logging.h"
  #include "xenia/base/platform.h"
++#include "xenia/base/string_util.h"
++#include "xenia/emulator.h"
  #include "xenia/kernel/kernel_state.h"
-@@ -1384,6 +1385,36 @@ dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
+ #include "xenia/kernel/util/shim_utils.h"
+ #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
+@@ -1384,6 +1392,74 @@ dword_result_t XeKeysGetKey_entry(word_t key, lpvoid_t key_buffer,
  }
  DECLARE_XBOXKRNL_EXPORT1(XeKeysGetKey, kNone, kSketchy);
  
 +// UCL: keys that the title brings itself (titles/title_keys.h).
 +static ucl::titles::TitleKeys title_keys;
 +
++// The key that the console uses for one of Harmonix's, if the player has it
++// (titles/harmonix_keys.h).
++static std::optional<ucl::titles::TitleKey> HarmonixKeyFor(const uint8_t* set,
++                                                           uint32_t size) {
++  const auto sha256 = [](const void* data, size_t length) {
++    return ::sha256::SHA256()(data, length);
++  };
++  const auto* known = ucl::titles::FindHarmonixKey(set, size, sha256);
++  if (!known) {
++    return std::nullopt;
++  }
++  const auto path = kernel_state()->emulator()->storage_root() /
++                    ucl::titles::kHarmonixFile;
++  std::string text(64 * 1024, '\0');
++  std::ifstream file(path, std::ios::binary);
++  file.read(text.data(), text.size());
++  text.resize(static_cast<size_t>(file.gcount()));
++  const auto key = ucl::titles::FindKey(ucl::titles::ListedBytes(text),
++                                        known->used, sha256);
++  static std::atomic<const void*> last_said{nullptr};
++  if (last_said.exchange(known) != known) {
++    const std::string said = fmt::format(
++        "the songs of this title need key {} of Harmonix's: {} {}",
++        known - ucl::titles::kHarmonixKeys,
++        key ? "found in" : "they will not load, as it is not in",
++        xe::path_to_utf8(path));
++    XELOGI("{}", said);
++    if (const UclHost* host = ucl::embed::host) {
++      host->log(host->user, key ? UCL_LOG_INFO : UCL_LOG_WARN, said.c_str());
++    }
++  }
++  return key;
++}
++
 +dword_result_t XeKeysSetKey_entry(dword_t key_num, lpvoid_t key,
 +                                  dword_t key_size) {
-+  return title_keys.Set(key_num, key ? key.as<const uint8_t*>() : nullptr,
-+                        key_size)
-+             ? X_STATUS_SUCCESS
-+             : X_STATUS_ACCESS_DENIED;
++  const uint8_t* used = key ? key.as<const uint8_t*>() : nullptr;
++  const auto harmonix = HarmonixKeyFor(used, key_size);
++  if (harmonix) {
++    used = harmonix->data();
++  }
++  return title_keys.Set(key_num, used, key_size) ? X_STATUS_SUCCESS
++                                                 : X_STATUS_ACCESS_DENIED;
 +}
 +DECLARE_XBOXKRNL_EXPORT1(XeKeysSetKey, kNone, kSketchy);
 +
 +// The console is said to use another key than the one that was set, which it
-+// derives in a way that is not known; this uses the one that was set.
++// derives in a way that is not known; but for Harmonix's, this uses the one
++// that was set.
 +dword_result_t XeKeysAesCbc_entry(dword_t key_num, lpvoid_t inp_ptr,
 +                                  dword_t inp_size, lpvoid_t out_ptr,
 +                                  lpvoid_t feed_ptr, dword_t encrypt) {

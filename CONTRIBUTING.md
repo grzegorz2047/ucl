@@ -168,7 +168,9 @@ UCL is **GPL-3.0-or-later**.
   its licence in its first lines. No console key goes into this repository, not in a patch either.
 - Generated files (`*_spec.rs`, tables) come with the script in `scripts/` that generates them, and
   the PR says how they were generated. Do not edit them by hand.
-- Nothing for decrypting or getting around DRM.
+- Nothing for decrypting or getting around DRM. The one exception is the maintainer's: the Xbox 360 core
+  reads the player's own keys for the songs of Harmonix's titles from a file (`cores/x360/README.md`).
+  The keys themselves stay out, and so does where to get them.
 
 ## Docs
 

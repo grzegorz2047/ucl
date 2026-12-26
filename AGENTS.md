@@ -102,7 +102,8 @@ test counts by hand.
 
 ### Never
 - Commit game data, game dumps, console SDK headers or binaries, keys, or anything for getting
-  around DRM.
+  around DRM (one exception, which the maintainer made: see "Nothing for decrypting" in
+  `CONTRIBUTING.md`).
 - Port code from WinDurango (LGPL-3.0, reference only) or add a dependency that is not
   GPL-3.0-compatible.
 - Edit generated files (`*_spec.rs`, generated tables) by hand: change the generator in `scripts/` and
