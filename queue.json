@@ -1,11 +1,11 @@
 {
   "schema_version": 1,
   "repo": "grzegorz2047/ucl",
-  "generated_at": "2026-12-26T10:55:40Z",
+  "generated_at": "2026-12-26T11:26:17Z",
   "counts": {
-    "total_open_scanned": 4,
-    "gate_passing_candidates": 4,
-    "needing_tests": 4,
+    "total_open_scanned": 2,
+    "gate_passing_candidates": 2,
+    "needing_tests": 2,
     "ready_to_merge": 0,
     "llm_cached": 0,
     "llm_calls_this_run": 0
@@ -49,66 +49,6 @@
       "base": "main",
       "head_sha": "c2d0b7167b90d27fe7787c83220a3babe28f9ebf",
       "updated_at": "2026-12-26T10:31:30Z",
-      "goal": false,
-      "gpu_targets": [
-        "nvidia",
-        "amd"
-      ],
-      "needs_nvidia": true,
-      "needs_amd": true,
-      "test_tier": 2,
-      "areas": [
-        "area:d3d12",
-        "area:hle",
-        "area:memory",
-        "area:tests"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, memory; NVIDIA/AMD]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    },
-    {
-      "number": 166,
-      "title": "stall_watch: watch D3D11 titles too",
-      "url": "https://github.com/grzegorz2047/ucl/pull/166",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "73dc77af368fe7053986c9326a5fa2fc81735aa7",
-      "updated_at": "2026-12-26T10:31:28Z",
-      "goal": false,
-      "gpu_targets": [
-        "nvidia",
-        "amd"
-      ],
-      "needs_nvidia": true,
-      "needs_amd": true,
-      "test_tier": 2,
-      "areas": [
-        "area:d3d12",
-        "area:hle",
-        "area:memory",
-        "area:tests"
-      ],
-      "safe_checks": 0,
-      "not_yet_checks": 0,
-      "checked_by": [],
-      "disagrees": false,
-      "testing_hint": "Tier 2: full cargo test suite + 60s scripts/smoke.ps1 main-vs-PR [d3d12, hle, memory; NVIDIA/AMD]",
-      "red_flags": [],
-      "triaged_by": "deterministic"
-    },
-    {
-      "number": 165,
-      "title": "priority: help the owner of an assignment an interrupt thread waits for",
-      "url": "https://github.com/grzegorz2047/ucl/pull/165",
-      "author": "grzegorz2047",
-      "base": "main",
-      "head_sha": "450899ba7fed1750ca68b98a7ad985422c9cc243",
-      "updated_at": "2026-12-26T10:31:26Z",
       "goal": false,
       "gpu_targets": [
         "nvidia",
