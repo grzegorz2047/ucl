@@ -33,6 +33,7 @@ jobs:
         run: python3 cores/xbox/build.py --host
       - name: Test on Linux
         run: |
+          target/cores/xbox/build-host/kernel_test
           python3 cores/xbox/test/title_test.py --make title
           python3 cores/xbox/test/title_test.py target/cores/xbox/build-host/xbox_run title "$RUNNER_TEMP/run"
       - name: Build for Windows
@@ -46,7 +47,7 @@ jobs:
       - name: The Windows test
         run: |
           mkdir test
-          cp -r title target/cores/xbox/build/xbox_run.exe cores/xbox/test/title_test.py test
+          cp -r title target/cores/xbox/build/xbox_run.exe target/cores/xbox/build/kernel_test.exe cores/xbox/test/title_test.py test
       - uses: actions/upload-artifact@v4
         with:
           name: xbox-test
@@ -86,5 +87,7 @@ jobs:
           core.ucl_core_name.restype = ctypes.c_char_p
           print(core.ucl_core_abi(), core.ucl_core_name().decode())
           assert core.ucl_core_abi() == 1
+      - name: The kernel's functions
+        run: .\kernel_test.exe
       - name: Test
         run: python title_test.py xbox_run.exe title run

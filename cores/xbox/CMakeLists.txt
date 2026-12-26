@@ -57,6 +57,7 @@ add_library(ucl_xbox_objects OBJECT
   "${HAKUX_DEPS}/volk/volk.c"
   "${HAKUX_DEPS}/spirv_reflect/spirv_reflect.c"
   src/fault.c
+  src/kernel_more.c
   src/log.c
   src/no_net.c
   src/not_ps5.c
@@ -113,3 +114,7 @@ target_link_libraries(ucl_xbox PRIVATE ucl_xbox_core)
 # Runs a title without UCL and saves pictures of it.
 add_executable(xbox_run EXCLUDE_FROM_ALL test/run.c "${_native}/run/capture.c")
 target_link_libraries(xbox_run PRIVATE ucl_xbox_core)
+
+# The functions of src/kernel_more.c, one by one.
+add_executable(kernel_test EXCLUDE_FROM_ALL test/kernel_test.c)
+target_link_libraries(kernel_test PRIVATE ucl_xbox_core)

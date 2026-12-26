@@ -86,7 +86,7 @@ def main():
     if not args.host and sys.platform != "win32":
         configure.append(f"-DCMAKE_TOOLCHAIN_FILE={(HERE / 'win' / 'mingw.cmake').as_posix()}")
     run("cmake", "-S", HERE, "-B", build, "-G", "Ninja", *configure)
-    targets = ["xbox_run"] if args.host else ["ucl_xbox", "xbox_run"]
+    targets = ["xbox_run", "kernel_test"] if args.host else ["ucl_xbox", "xbox_run", "kernel_test"]
     run("cmake", "--build", build, "--target", *targets, "--parallel", str(os.cpu_count()))
     if args.host:
         print(f"built {build / 'xbox_run'}")

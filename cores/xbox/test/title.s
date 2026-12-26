@@ -69,6 +69,7 @@ MmAllocateContiguousMemoryEx: .long 0x80000000 + 166
 NtClose:                      .long 0x80000000 + 187
 NtCreateFile:                 .long 0x80000000 + 190
 NtWriteFile:                  .long 0x80000000 + 236
+NtWriteFileGather:            .long 0x80000000 + 237
 PsCreateSystemThreadEx:       .long 0x80000000 + 255
 PsTerminateSystemThread:      .long 0x80000000 + 258
         .long 0
@@ -182,9 +183,37 @@ entry:
         push [file_handle]
         call [NtWriteFile]
         mov esi, eax
+        say "file %x (0), written %x (0), %d bytes (5)", ebx, esi, [file_status+4]
+
+        # behind it, two pages from wherever they are: the second, and 5 bytes of the first
+        push 4
+        push 0
+        push 0x3FFFFFF
+        push 0
+        push 0x2000
+        call [MmAllocateContiguousMemoryEx]
+        mov [segments+4], eax
+        mov edi, eax
+        mov ecx, 0x1000
+        mov al, 'a'
+        rep stosb
+        mov [segments], edi
+        mov ecx, 0x1000
+        mov al, 'b'
+        rep stosb
+        push 0
+        push 0x1005
+        push offset segments
+        push offset file_status
+        push 0
+        push 0
+        push 0
+        push [file_handle]
+        call [NtWriteFileGather]
+        mov esi, eax
         push [file_handle]
         call [NtClose]
-        say "file %x (0), written %x (0), %d bytes (5)", ebx, esi, [file_status+4]
+        say "gathered %x (0), %d bytes (4101)", esi, [file_status+4]
 
         # the picture's memory: write combined, a multiple of 64 KiB
         push 0x404
@@ -389,6 +418,7 @@ thread_got: .long 0
 thread_handle: .long 0
 file_handle: .long 0
 file_status: .long 0, 0
+segments: .long 0, 0, 0
 event:  .fill 16, 1, 0
 scratch: .fill 256, 1, 0
         .balign 0x1000
