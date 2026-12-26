@@ -4,11 +4,17 @@
 #
 # Neither encrypted nor compressed nor signed. It checks the processor and the kernel, says what it
 # found through DbgPrint ("title: ...") and shows 60 frames of a picture drawn by the processor.
+# With USER_MODE it also does what the .NET runtime of XNA titles does; Xenia translates all code of
+# such a title in another way, so this is a second one.
         .machine "ppc64"
         .machine "altivec"
         .set BASE, 0x82000000
         .set PAGE, 0x10000              # of the memory from BASE on
+        .ifdef USER_MODE
+        .set TITLE, 0x55434C03
+        .else
         .set TITLE, 0x55434C02
+        .endif
         .set WIDTH, 1280
         .set HEIGHT, 720
         .set RING_WRITTEN, 0x7FC80714   # the GPU's register: up to where its commands are written
@@ -76,6 +82,12 @@ imports_table:
         \what VdEnableRingBufferRPtrWriteBack, 0x1B6
         \what VdInitializeRingBuffer, 0x1C3
         \what VdSwap, 0x25B
+        .ifdef USER_MODE
+        \what KeCreateUserMode, 0x58
+        \what KeEnterUserMode, 0x60
+        \what KeLeaveUserMode, 0x7E
+        \what KeSweepIcacheRange, 0xAB
+        .endif
         .endm
         functions import_entries
         .long KeTimeStampBundle
@@ -307,6 +319,64 @@ entry:
         lwz 7, timer + 4 - data(31)
         say "timer %d (0), wait %x (0), its routine got %d (5678), signal %d (0)"
 
+        .ifdef USER_MODE
+        # code in physical memory, which user mode has at other addresses and a stack beside
+        li 3, 0
+        li 4, 0
+        bl KeCreateUserMode
+        mr 26, 3
+        li 3, 0
+        lis 4, 1
+        lis 5, 0x2000                   # pages of 64 KiB
+        ori 5, 5, 4
+        li 6, 0
+        li 7, -1
+        li 8, 0
+        bl MmAllocatePhysicalMemoryEx
+        mr 30, 3
+        la 6, user_code - 4
+        addi 7, 30, -4
+        li 8, (user_code_end - user_code) / 4
+        mtctr 8
+1:      lwzu 9, 4(6)
+        stwu 9, 4(7)
+        bdnz 1b
+        mr 3, 30
+        li 4, user_code_end - user_code
+        bl KeSweepIcacheRange
+        subis 29, 30, 0x8000            # where user mode has it
+        la 28, user_context
+        addi 6, 29, 0x7F00
+        stw 6, 0x24(28)                 # r1
+        addi 6, 29, user_add - user_code
+        stw 6, 0x14(28)                 # ctr
+        mr 4, 29
+        li 5, 5
+        bl enter
+        mr 25, 3
+        # on from its second system call, as it left there
+        addi 4, 29, user_on - user_code
+        li 5, 200
+        bl enter
+        mr 24, 3
+        # from the start again, with another first instruction
+        lis 6, 0x3863
+        ori 6, 6, 2                     # addi 3, 3, 2
+        stw 6, 0(30)
+        mr 3, 30
+        li 4, user_code_end - user_code
+        bl KeSweepIcacheRange
+        mr 4, 29
+        li 5, 5
+        bl enter
+        mr 7, 3
+        mr 4, 26
+        mr 5, 25
+        mr 6, 24
+        lwz 8, traps - data(31)
+        say "user mode %x (0), left with %d (120), %d (201), %d (121) after %d (5) calls"
+        .endif
+
         # the picture: red to the right, green downwards, blue in squares
         li 3, 0
         lis 4, (WIDTH * HEIGHT * 4 + 0xFFFF) >> 16
@@ -437,6 +507,42 @@ timer_routine:                          # (dpc, context, the time)
         stw 4, 0(3)
         blr
 
+        .ifdef USER_MODE
+enter:                                  # (, where, r3)
+        stw 4, 0x08(28)
+        stw 5, 0x34(28)
+        mr 3, 28
+        la 4, user_call
+        li 5, 0
+        li 6, 0
+        b KeEnterUserMode
+
+user_code:
+        addi 3, 3, 1
+        bl user_add
+        bctrl                           # it again
+        sc                              # adds 100
+        addi 3, 3, 10
+        sc                              # leaves
+user_on: addi 3, 3, 1
+        sc                              # leaves
+user_add: addi 3, 3, 2
+        blr
+user_code_end:
+
+user_call:                              # (0, the registers)
+        la 6, traps
+        lwz 7, 0(6)
+        addi 7, 7, 1
+        stw 7, 0(6)
+        lwz 3, 0x6C(4)                  # r3
+        cmpwi 3, 100
+        bge KeLeaveUserMode
+        addi 3, 3, 100
+        stw 3, 0x6C(4)
+        blr
+        .endif
+
         .balign 16
         functions import_thunks
 
@@ -479,5 +585,10 @@ file_status: .long 0, 0
 thread_handle: .long 0
 thread_got: .long 0
 scratch: .long 0
+        .ifdef USER_MODE
+traps:  .long 0
+        .balign 16
+user_context: .fill 0xA40, 1, 0
+        .endif
         .balign PAGE
 image_end:
