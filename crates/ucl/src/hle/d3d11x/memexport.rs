@@ -21,6 +21,7 @@ use super::constant_ring::vertex_registers;
 use super::*;
 use crate::hle::d3d11x_dxbc::{BYTE_SLOT, DWORD_SLOT, NOTE_SLOT};
 use crate::hle::kernelx::process::enter_no_suspend;
+use crate::hle::kernelx::{era32, memory_changes};
 use std::thread::Thread;
 use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::{
@@ -32,6 +33,7 @@ const OM_GET_TARGETS_AND_UAVS: usize = 90;
 const MAX_RANGE: usize = 32 << 20;
 /// Bytes of all remembered ranges together.
 const BUDGET: usize = 64 << 20;
+const OWN_BUDGET: usize = 32 << 20;
 /// Export draws batched before forcing a synchronous flush.
 const BATCH_LIMIT: u32 = 256;
 /// Copies of one range that can be on their way. A new one may replace the newest, never the
@@ -41,6 +43,8 @@ const MAX_SEEN: usize = 256;
 const MAX_QUEUED: usize = 1024;
 /// How long the render thread has to stay away before the helper uses its context.
 const RENDER_IDLE_US: u64 = 4000;
+/// The same while a value waits for a compute output. The title may be reading it in a loop.
+const VALUE_IDLE_US: u64 = 500;
 /// Window within which repeated title flushes without an export copy or signal are joined.
 const FLUSH_JOIN_US: u64 = 4000;
 const HELPER_STEP: Duration = Duration::from_micros(500);
@@ -52,6 +56,7 @@ struct Target { va: usize, len: usize, buf: RetainedPc }
 /// Global monotonic write generation stamped by `finish()` so distinct contexts
 /// never collide when caching GPU-forwarded spans or raw buffer SRVs.
 static WRITE_GEN: AtomicU64 = AtomicU64::new(1);
+static OWN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// A copy of a range on its way to guest memory.
 struct Readback {
@@ -115,7 +120,24 @@ impl Fence {
 
 /// Extra state for a range backed by its own host buffer instead of `u56`/`u60`.
 struct Own {
+    uav: RetainedPc,
+    stride: u32,
     aliases: Vec<usize>,
+    map_epoch: u64,
+    changes: u64,
+}
+
+impl Own {
+    fn new(uav: RetainedPc, stride: u32, aliases: Vec<usize>, map_epoch: u64, changes: u64) -> Self {
+        OWN_COUNT.fetch_add(1, Ordering::Release);
+        Self { uav, stride, aliases, map_epoch, changes }
+    }
+    #[cfg(test)]
+    fn test(aliases: Vec<usize>) -> Self { Self::new(RetainedPc(ptr::null_mut()), 4, aliases, 0, 0) }
+}
+
+impl Drop for Own {
+    fn drop(&mut self) { OWN_COUNT.fetch_sub(1, Ordering::Release); }
 }
 
 /// One exported range. `data` is what guest memory and the host view held last, in guest order.
@@ -232,8 +254,13 @@ impl Inner {
     /// True if the helper may use the context. During a draw it must not: a title that changes
     /// the range then costs `host`, and with it the result of the draw.
     fn unused(&self, now: u64) -> bool {
-        self.drawing.is_none() && (self.asked || now.saturating_sub(self.used_us) >= RENDER_IDLE_US)
+        let waits = !self.queued.is_empty() && self.ranges.iter().any(|r| r.dirty && r.own.is_some());
+        let idle = if waits { VALUE_IDLE_US } else { RENDER_IDLE_US };
+        self.drawing.is_none() && (self.asked || now.saturating_sub(self.used_us) >= idle)
     }
+
+    /// True between `begin_dispatch` and `finish_dispatch`.
+    fn dispatching(&self) -> bool { self.ranges.iter().any(|r| r.open && r.own.is_some()) }
 
     /// True if a queued value belongs into `[lo, hi)`.
     fn queued_in(&self, lo: usize, hi: usize) -> bool {
@@ -298,9 +325,13 @@ impl Inner {
     /// Whether exports before `fence` are still on their way to guest memory. Never waits for the
     /// GPU. `None`: they need a flush, as no copy that has been started holds them.
     unsafe fn poll_fence(&mut self, fence: u64) -> Option<bool> {
-        // The context must not be used here during a draw.
-        if self.drawing.is_some() || !MT_PROTECTED.load(Ordering::Acquire) { return None; }
+        if !MT_PROTECTED.load(Ordering::Acquire) { return None; }
         let before = self.fences.iter().filter(|f| f.0 <= fence).map(|f| f.1).max()?;
+        // The context must not be used here during a draw. The thread can't be suspended during such
+        // a dispatch, so that is over soon, and the next poll goes on.
+        if self.drawing.is_some() {
+            return self.dispatching().then(|| self.ranges.iter().any(|r| r.dirty && r.first_gen < before));
+        }
         let held = |g: &Inner| g.ranges.iter().any(|r| r.dirty && r.first_gen < before);
         let started = |r: &Range| r.copies.iter().any(|c| c.next_gen == 0 || c.next_gen >= before);
         // The render thread may be suspended inside a D3D11 call, which holds the lock of the
@@ -453,12 +484,16 @@ fn entry_meta(g: &mut Inner) -> (usize, u32, u64, bool, bool, Vec<(usize, usize)
                 hi = hi.max(base.saturating_add(r.data.len()));
             }
         }
-        // A read of a value that still waits has to find this context too.
-        for w in &g.queued {
-            lo = lo.min(w.dst);
-            hi = hi.max(w.dst + w.len());
-        }
         if lo < hi { spans.push((lo, hi)); }
+        // A read of a value that still waits has to find this context too.
+        let mut values: Vec<_> = g.queued.iter().map(|w| (w.dst, w.dst + w.len())).collect();
+        values.sort_unstable();
+        values.dedup_by(|next, last| {
+            let near = next.0 <= last.1.saturating_add(4096);
+            if near { last.1 = last.1.max(next.1); }
+            near
+        });
+        spans.extend(values);
         for r in &g.ranges {
             if !r.dirty || r.own.is_none() { continue; }
             for base in r.vas() {
@@ -503,7 +538,7 @@ impl State {
         g.note = RetainedPc(ptr::null_mut());
         // The title has flushed these exports and may read them after the release.
         if can_touch_inner(g.owner_tid, cur_tid()) {
-            if g.on_its_way() {
+            if g.on_its_way() || g.ranges.iter().any(|r| r.dirty && r.own.is_some()) {
                 unsafe { flush_dirty_inner(&mut g, None, None, false, false); }
             }
             if g.left_out {
@@ -834,7 +869,13 @@ unsafe fn defer(this: *mut c_void, value: Option<(usize, u64, bool)>) -> bool {
     let deferred = {
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
         // Another thread presents during a draw. `finish` still needs `drawing`, and a flush keeps it.
-        if g.drawing.is_some() && g.owner_tid != cur_tid() { return false; }
+        if g.drawing.is_some() && g.owner_tid != cur_tid() {
+            if value.is_some() || !g.dispatching() { return false; }
+            let started = fetch_dirty(&mut g, v2);
+            sync_dirty_entry(&arc, entry_meta(&mut g));
+            if started { helper.unpark(); }
+            return started;
+        }
         g.used_us = now_us();
         g.drawing = None;
         land_ready(&mut g);
@@ -878,6 +919,11 @@ pub(super) unsafe fn queued_word(this: *mut c_void, address: usize) -> Option<u3
 /// Call it when the title flushes the context or presents a frame. The exports land later.
 pub(super) unsafe fn flushed(this: *mut c_void) {
     if !defer(this, None) { flush_all(this); }
+}
+
+/// Call it before a predicate is set, as the GPU may skip a copy after that.
+pub(super) unsafe fn before_predicate(this: *mut c_void) {
+    if OWN_COUNT.load(Ordering::Acquire) != 0 { flushed(this); }
 }
 
 unsafe fn host_flush(inner: *mut c_void) {
@@ -1125,18 +1171,59 @@ unsafe fn compute_views(inner: *mut c_void) -> [RetainedPc; 64] {
     views.map(RetainedPc)
 }
 
-/// Call it before a dispatch. Exports have to land first only if it can write their buffer.
+unsafe fn invalidate_own(
+    arc: &Arc<Mutex<Inner>>, inner: *mut c_void, views: &[RetainedPc; 64], cands: &[*mut c_void], mask: u16,
+) {
+    let hit: Vec<_> = views.iter().enumerate()
+        .filter(|(s, v)| (mask == 0 || *s >= 8 || (mask & (1u16 << s)) != 0) && !v.as_ptr().is_null())
+        .map(|(_, v)| resource_of(v.as_ptr()).as_ptr())
+        .filter(|res| cands.contains(res)).collect();
+    if hit.is_empty() { return; }
+    let _no_suspend = enter_no_suspend();
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut changed = false;
+        for r in &mut g.ranges {
+            if r.own.is_some() && !r.open && hit.contains(&r.buf.as_ptr()) {
+                if r.dirty { r.settle(inner); }
+                r.host = None; r.range_gen = 0; r.seen.clear();
+                changed = true;
+            }
+        }
+        if !changed { return; }
+        g.settled();
+        entry_meta(&mut g)
+    };
+    sync_dirty_entry(arc, meta);
+}
+
+fn own_candidates(g: &Inner) -> Vec<*mut c_void> {
+    g.ranges.iter()
+        .filter(|r| r.own.is_some() && !r.open && (r.dirty || r.host.is_some() || r.range_gen != 0))
+        .map(|r| r.buf.as_ptr()).collect()
+}
+
+/// Call it before a dispatch. View exports land first only if it can write their buffer;
+/// bound own buffers that are not open for this dispatch are settled and invalidated.
 pub(super) unsafe fn before_dispatch(this: *mut c_void, inner: *mut c_void) {
-    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 && OWN_COUNT.load(Ordering::Acquire) == 0 { return; }
     let Some(arc) = state_arc(this, false) else { return };
-    let dirty: Vec<*mut c_void> = {
+    let (dirty_views, own_cands): (Vec<_>, Vec<_>) = {
         let _no_suspend = enter_no_suspend();
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        g.ranges.iter().filter(|r| r.dirty).map(|r| r.buf.as_ptr()).collect()
+        (g.ranges.iter().filter(|r| r.dirty && r.own.is_none()).map(|r| r.buf.as_ptr()).collect(), own_candidates(&g))
     };
-    if dirty.is_empty() { return; }
-    let hit = |v: &RetainedPc| !v.as_ptr().is_null() && dirty.contains(&resource_of(v.as_ptr()).as_ptr());
-    if compute_views(inner).iter().any(hit) { flush_all(this); }
+    if dirty_views.is_empty() && own_cands.is_empty() { return; }
+    let views = compute_views(inner);
+    if !dirty_views.is_empty()
+        && views.iter().any(|v| !v.as_ptr().is_null() && dirty_views.contains(&resource_of(v.as_ptr()).as_ptr()))
+    {
+        flush_context(this, true);
+    }
+    if !own_cands.is_empty() {
+        let mask = if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 { (*(this as *const D3D11ContextXV2Obj)).cs_uav_mask } else { 0 };
+        invalidate_own(&arc, inner, &views, &own_cands, mask);
+    }
 }
 
 /// Call it after a dispatch, which can write the same buffers.
@@ -1171,11 +1258,24 @@ pub(super) unsafe fn before_recorded(this: *mut c_void, inner: *mut c_void, cmd:
         RecCmd::Draw { .. } | RecCmd::DrawIndexed { .. } | RecCmd::DrawInstanced { .. }
         | RecCmd::DrawIndexedInstanced { .. } | RecCmd::DrawAuto | RecCmd::DrawInstancedIndirect { .. }
         | RecCmd::DrawIndexedInstancedIndirect { .. } => before_other_writes(inner, !0),
-        RecCmd::Dispatch { .. } | RecCmd::DispatchIndirect { .. } => dispatched(inner),
+        RecCmd::Dispatch { .. } | RecCmd::DispatchIndirect { .. } => {
+            if OWN_COUNT.load(Ordering::Acquire) != 0 {
+                if let Some(arc) = state_arc(this, false) {
+                    let cands = {
+                        let _no_suspend = enter_no_suspend();
+                        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+                        own_candidates(&g)
+                    };
+                    if !cands.is_empty() { invalidate_own(&arc, inner, &compute_views(inner), &cands, 0); }
+                }
+            }
+            dispatched(inner);
+        }
         RecCmd::ClearUavUint { uav, .. } | RecCmd::ClearUavFloat { uav, .. } => {
             overwritten_view(uav.as_ptr());
             super::placement_uavs::overwritten_view(uav.as_ptr());
         }
+        RecCmd::SetPredication { pred, .. } if !pred.as_ptr().is_null() => before_predicate(this),
         _ => {}
     }
 }
@@ -1201,20 +1301,38 @@ pub(super) fn overlaps_dirty(va: usize, len: usize) -> bool {
 pub(super) fn before_cpu_read(va: usize, len: usize) {
     if !overlaps_dirty(va, len) { return; }
     let Some(hi) = va.checked_add(len) else { before_cpu_read_all(); return; };
-    flush_registry_matching(Some((va, hi)), None);
+    flush_registry_matching(Some((va, hi)), None, None);
+}
+
+/// Lands the compute outputs in `[va, va + len)` before the title makes it read-only, as they
+/// could not be written after that.
+pub(super) fn before_read_only(va: usize, len: usize) {
+    if OWN_COUNT.load(Ordering::Acquire) == 0 || !overlaps_dirty(va, len) { return; }
+    let own = {
+        let _no_suspend = enter_no_suspend();
+        snapshot_dirty(None).iter().any(|arc| {
+            let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+            let found = g.ranges.iter().any(|r| r.dirty && r.own.is_some() && r.overlaps_va(va, len));
+            found
+        })
+    };
+    if own { before_cpu_read(va, len); }
 }
 
 /// Flushes all dirty export ranges across all contexts before an unbounded CPU read.
 pub(super) fn before_cpu_read_all() {
     if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return; }
-    flush_registry_matching(None, None);
+    flush_registry_matching(None, None, None);
 }
 
-fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u64>) -> i32 {
+fn flush_registry_matching(
+    range: Option<(usize, usize)>, filter_fence: Option<u64>, skip: Option<&Arc<Mutex<Inner>>>,
+) -> i32 {
     let tid = cur_tid();
     let mut pending = 0i32;
     let _no_suspend = enter_no_suspend();
     for arc in snapshot_dirty(filter_fence) {
+        if skip.is_some_and(|s| Arc::ptr_eq(s, &arc)) { continue; }
         let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
         let fence_ok = filter_fence.is_none_or(|f| (1..=f).contains(&g.dirty_fence()));
         let polled = filter_fence.filter(|_| g.dirty != 0 && fence_ok).and_then(|f| unsafe { g.poll_fence(f) });
@@ -1235,21 +1353,23 @@ fn flush_registry_matching(range: Option<(usize, usize)>, filter_fence: Option<u
     pending
 }
 
-/// Flushes all dirty export ranges belonging to `this`.
-pub(super) unsafe fn flush_all(this: *mut c_void) {
+unsafe fn flush_context(this: *mut c_void, views_only: bool) {
     let Some(arc) = state_arc(this, false) else { return };
     let tid = cur_tid();
     let _no_suspend = enter_no_suspend();
     let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
     if g.dirty != 0 {
         if can_touch_inner(g.owner_tid, tid) {
-            flush_dirty_inner(&mut g, None, None, false, false);
+            flush_dirty_inner(&mut g, None, None, false, views_only);
         } else {
             g.flush_requested = true;
         }
     }
     sync_dirty_entry(&arc, entry_meta(&mut g));
 }
+
+/// Flushes all dirty export ranges belonging to `this`.
+pub(super) unsafe fn flush_all(this: *mut c_void) { flush_context(this, false); }
 
 /// Associates `fence` with any currently dirty ranges on `this` and starts to read them back.
 pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
@@ -1288,7 +1408,7 @@ pub(super) fn note_fence_all(fence: u64) {
 /// still on their way or if a context must wait for its owner.
 pub(super) fn flush_for_fence(fence: u64) -> i32 {
     if fence == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return 0; }
-    flush_registry_matching(None, Some(fence))
+    flush_registry_matching(None, Some(fence), None)
 }
 
 unsafe fn new_staging(v2: &D3D11ContextXV2Obj, len: usize) -> Option<RetainedPc> {
@@ -1455,6 +1575,16 @@ impl Range {
     /// Takes a result from `staging` into guest memory. False if the GPU still writes it, which
     /// only `D3D11_MAP_FLAG_DO_NOT_WAIT` in `flags` can report. `last` as in `Readback`.
     unsafe fn land(&mut self, inner: *mut c_void, staging: *mut c_void, flags: u32, last: u64) -> bool {
+        let is_own = self.own.is_some();
+        let (mut refused_all, mut refused) = (false, Vec::new());
+        // Only the address that is written: the title may have freed another one of the same memory.
+        if let Some(o) = &self.own {
+            let base = self.va[0];
+            match base.checked_add(self.data.len()).and_then(|hi| memory_changes::after(o.changes, base, hi)) {
+                None => refused_all = true,
+                Some(parts) => refused.extend(parts.into_iter().map(|(a, b)| (a - base, b - base))),
+            }
+        }
         let map: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11MappedSubresourceRaw) -> HRESULT =
             std::mem::transmute(pc_slot(inner, 14));
         let unmap: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) = std::mem::transmute(pc_slot(inner, 15));
@@ -1467,22 +1597,33 @@ impl Range {
         }
         let (len, va) = (self.data.len(), self.va[0]);
         let result = std::slice::from_raw_parts(m.p_data as *const u8, len);
-        let mut last_ok_page: Option<usize> = None;
+        // Addresses come in rising order. The memory before `ok_to` is writable, and the block
+        // before `tried_to` has been asked for. The page before `bad_to` can't be written.
+        let (mut ok_to, mut tried_to, mut bad_to) = (0usize, 0usize, 0usize);
         // Write only what the shader changed. Check writability per 4 KiB page, which also ends
         // the watch of that page, and skip any dword whose live guest value already changed since
         // `self.data`. Pages without a change stay watched, so what was made from them stays valid.
         let (changed, copied) = merge_checked(&mut self.data, result, self.dword, |at, old, new| {
+            if refused_all || refused.iter().any(|&(lo, hi)| at < hi && at + 4 > lo) { return false; }
             let Some(dst_addr) = va.checked_add(at) else {
                 return false;
             };
-            let page = dst_addr & !0xfff;
-            let same_page = last_ok_page == Some(page);
-            if !same_page || dst_addr + 4 > page + 4096 {
-                if writable_cpu_prefix(dst_addr as *const c_void, 4) < 4 {
-                    return false;
+            if dst_addr < bad_to { return false; }
+            if dst_addr + 4 > ok_to {
+                let page = dst_addr & !0xfff;
+                // A large output changes most of its pages. One question for many of them says no
+                // if one is watched, and then each page is asked for as it is reached.
+                if is_own && page >= tried_to {
+                    let len = (256 * 4096).min((va + len).next_multiple_of(4096) - page);
+                    tried_to = page + len;
+                    if resident_pages(page as *const c_void, len, 0x04 | 0x40) { ok_to = tried_to; }
                 }
-                if dst_addr + 4 <= page + 4096 {
-                    last_ok_page = Some(page);
+                if dst_addr + 4 > ok_to {
+                    if writable_cpu_prefix(dst_addr as *const c_void, 4) < 4 {
+                        bad_to = page + 4096;
+                        return false;
+                    }
+                    if dst_addr + 4 <= page + 4096 { ok_to = page + 4096; }
                 }
             }
             let dst = dst_addr as *mut u8;
@@ -1497,10 +1638,11 @@ impl Range {
         unmap(inner, staging, 0);
         if copied != 0 { self.seen.clear(); }
         // `data` is what the draw left now. The numbers only grow, so the list stays sorted.
-        if copied == changed && last != 0 && self.host.is_some() {
+        if !is_own && copied == changed && last != 0 && self.host.is_some() {
             if self.seen.len() >= MAX_SEEN { self.seen.pop_front(); }
             self.seen.push_back(last);
         }
+        if refused_all || !refused.is_empty() { self.host = None; }
         if d3d11_diag_enabled() {
             static DIAG_TAKE: AtomicU32 = AtomicU32::new(0);
             if DIAG_TAKE.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -1867,6 +2009,232 @@ unsafe fn begin_with(
     out
 }
 
+fn own_aliases(va: usize, len: usize) -> Option<(u64, Vec<usize>)> {
+    let _no_suspend = enter_no_suspend();
+    let me = era32::map_epoch();
+    let info = era32::aliases_of_range(va, len);
+    #[cfg(test)]
+    let info = info.or_else(|| tests::own_test_aliases(va, len));
+    let info = info?;
+    let (end, p_lo) = (va.checked_add(len)?, va & !0xfff);
+    let pages = (end.next_multiple_of(0x1000) - p_lo) / 0x1000;
+    if pages == 0 || info.len() != pages { return None; }
+    let mut base = info[0].1.clone();
+    base.sort_unstable(); base.dedup();
+    if base.len() != info[0].1.len() || !base.contains(&p_lo) { return None; }
+    for (k, (_, row)) in info.iter().enumerate().skip(1) {
+        let mut got = row.clone();
+        got.sort_unstable(); got.dedup();
+        if got.len() != base.len() || !base.iter().zip(&got).all(|(&a0, &ak)| a0.checked_add(k * 0x1000) == Some(ak)) {
+            return None;
+        }
+    }
+    let off = va & 0xfff;
+    let mut out = Vec::with_capacity(base.len().saturating_sub(1));
+    for a0 in base {
+        let a = a0.checked_add(off)?;
+        a.checked_add(len)?;
+        if a != va { out.push(a); }
+    }
+    (era32::map_epoch() == me).then_some((me, out))
+}
+
+unsafe fn retain_pair(r: &Range) -> (*mut c_void, *mut c_void) {
+    let add = |p: *mut c_void| {
+        let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(p, 1));
+        f(p); p
+    };
+    (add(r.buf.as_ptr()), add(r.own.as_ref().unwrap().uav.as_ptr()))
+}
+
+unsafe fn new_own_res(v2: &D3D11ContextXV2Obj, len: usize, stride: u32) -> Option<(RetainedPc, RetainedPc, RetainedPc)> {
+    let (len_u32, dev) = (u32::try_from(len).ok()?, unwrap_pc_device(v2.dev_wrapper));
+    if stride == 0 || len_u32 % stride != 0 || dev.is_null() { return None; }
+    let desc = D3D11_BUFFER_DESC {
+        ByteWidth: len_u32, Usage: D3D11_USAGE_DEFAULT, BindFlags: 0x88, CPUAccessFlags: 0,
+        MiscFlags: 0x40, StructureByteStride: stride,
+    };
+    let mk_buf: unsafe extern "system" fn(*mut c_void, *const D3D11_BUFFER_DESC, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(dev, 3));
+    let mut raw_buf = ptr::null_mut();
+    if mk_buf(dev, &desc, ptr::null(), &mut raw_buf) < 0 || raw_buf.is_null() { return None; }
+    let buf = RetainedPc(raw_buf);
+    let uav_d = D3D11BufferUavDescRaw { format: 0, view_dimension: 1, first_element: 0, num_elements: len_u32 / stride, flags: 0 };
+    let mk_uav: unsafe extern "system" fn(*mut c_void, *mut c_void, *const c_void, *mut *mut c_void) -> HRESULT =
+        std::mem::transmute(pc_slot(dev, 8));
+    let mut raw_uav = ptr::null_mut();
+    if mk_uav(dev, buf.as_ptr(), (&uav_d as *const D3D11BufferUavDescRaw).cast(), &mut raw_uav) < 0 || raw_uav.is_null() {
+        return None;
+    }
+    Some((buf, RetainedPc(raw_uav), new_staging(v2, len)?))
+}
+
+fn find_own(ranges: &[Range], buf: *mut c_void, va: usize, len: usize, stride: u32) -> Option<usize> {
+    ranges.iter().position(|r| r.buf.as_ptr() == buf && r.va[0] == va && r.data.len() == len && r.own.as_ref().is_some_and(|o| o.stride == stride))
+}
+
+fn own_slot_clashes(ranges: &[Range], active: &[*mut c_void; 8], len: usize, vas: impl IntoIterator<Item = usize>) -> bool {
+    let vas: Vec<_> = vas.into_iter().collect();
+    ranges.iter().any(|o| o.own.is_some() && active.contains(&o.buf.as_ptr()) && vas.iter().any(|&v| o.overlaps_va(v, len)))
+}
+
+/// Finds or creates an own export range for `(va, len, stride)`, returning retained `(buf, uav)`.
+pub(super) unsafe fn own_buffer(this: *mut c_void, slot: usize, va: usize, len: usize, stride: u32) -> Option<(*mut c_void, *mut c_void)> {
+    if !MT_PROTECTED.load(Ordering::Acquire) || helper().is_none() || stride == 0 || len == 0 || len % stride as usize != 0
+        || this.is_null() || (*(this as *const D3D11ContextXObj)).abi_v2 != 1
+    {
+        return None;
+    }
+    let v2 = &*(this as *const D3D11ContextXV2Obj);
+    if !v2.recorder.is_null() || v2.inner.is_null() || v2.dev_wrapper.is_null() { return None; }
+    let mut active = [ptr::null_mut::<c_void>(); 8];
+    for (i, s) in v2.ce_inline_uavs.iter().enumerate() { if i != slot && s.active && s.own { active[i] = s.gpu_buf; } }
+    let (arc, cur_epoch) = (state_arc(this, true)?, era32::map_epoch());
+    {
+        let _no_suspend = enter_no_suspend();
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return None; }
+        if let Some(i) = g.ranges.iter().position(|r| r.va[0] == va && r.data.len() == len && r.own.as_ref().is_some_and(|o| o.stride == stride && o.map_epoch == cur_epoch)) {
+            if own_slot_clashes(&g.ranges, &active, len, g.ranges[i].vas().collect::<Vec<_>>()) { return None; }
+            g.clock += 1; let c = g.clock; g.ranges[i].used = c;
+            return Some(retain_pair(&g.ranges[i]));
+        }
+    }
+    let (me, aliases) = own_aliases(va, len)?;
+    let _no_suspend = enter_no_suspend();
+    let (pair, meta) = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached || own_slot_clashes(&g.ranges, &active, len, std::iter::once(va).chain(aliases.iter().copied())) { return None; }
+        if let Some(i) = g.ranges.iter().position(|r| r.va[0] == va && r.data.len() == len && r.own.as_ref().is_some_and(|o| o.stride == stride)) {
+            g.clock += 1; let c = g.clock;
+            let r = &mut g.ranges[i];
+            let o = r.own.as_mut().unwrap(); o.aliases = aliases; o.map_epoch = me; r.used = c;
+            (retain_pair(r), r.dirty.then(|| entry_meta(&mut g)))
+        } else {
+            while g.ranges.iter().filter(|r| r.own.is_some()).map(|r| r.data.len()).sum::<usize>() + len > OWN_BUDGET {
+                let old = (0..g.ranges.len()).filter(|&i| {
+                    let r = &g.ranges[i];
+                    r.own.is_some() && !r.dirty && !r.open && !active.contains(&r.buf.as_ptr())
+                }).min_by_key(|&i| g.ranges[i].used)?;
+                g.ranges.swap_remove(old);
+            }
+            let (buf, uav, staging) = new_own_res(v2, len, stride)?;
+            g.clock += 1; let used = g.clock;
+            g.ranges.push(Range {
+                dword: false, lo: 0, va: [va, 0], data: vec![0; len], host: None,
+                buf, idle: vec![staging], copies: VecDeque::new(),
+                dirty: false, used, range_gen: 0, first_gen: 0, seen: VecDeque::new(), open: false,
+                own: Some(Own::new(uav, stride, aliases, me, 0)),
+            });
+            (retain_pair(g.ranges.last().unwrap()), None)
+        }
+    };
+    if let Some(m) = meta { sync_dirty_entry(&arc, m); }
+    Some(pair)
+}
+
+/// Prepares an own compute range before a dispatch. False falls back to today's path.
+pub(super) unsafe fn begin_dispatch(
+    this: *mut c_void, inner: *mut c_void, buf: *mut c_void, va: usize, len: usize, stride: u32,
+) -> bool {
+    if !MT_PROTECTED.load(Ordering::Acquire) || dispatch_prefixes(va, len).0 < len { return false; }
+    // The GPU may skip the dispatch then, and the upload before it.
+    let get_predication: unsafe extern "system" fn(*mut c_void, *mut *mut c_void, *mut i32) =
+        std::mem::transmute(pc_slot(inner, 86));
+    let mut predicate = RetainedPc(ptr::null_mut());
+    get_predication(inner, &mut predicate.0, ptr::null_mut());
+    if !predicate.as_ptr().is_null() { return false; }
+    let Some(arc) = state_arc(this, false) else { return false };
+    let (mut vas, saved_epoch) = {
+        let _no_suspend = enter_no_suspend();
+        let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(i) = (!g.detached).then(|| find_own(&g.ranges, buf, va, len, stride)).flatten() else { return false };
+        (g.ranges[i].vas().collect::<Vec<_>>(), g.ranges[i].own.as_ref().unwrap().map_epoch)
+    };
+    let refreshed = if saved_epoch != era32::map_epoch() {
+        let Some((me, aliases)) = own_aliases(va, len) else { return false };
+        vas.clear(); vas.push(va); vas.extend(aliases.iter().copied());
+        Some((me, aliases))
+    } else { None };
+    for &v in &vas {
+        if overlaps_dirty(v, len) {
+            if let Some(hi) = v.checked_add(len) { flush_registry_matching(Some((v, hi)), None, Some(&arc)); }
+        }
+    }
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let (ok, meta) = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached || g.inner.is_null() { return false; }
+        g.owner_tid = tid; g.used_us = now_us();
+        if g.flush_requested && g.dirty != 0 { flush_dirty_inner(&mut g, None, None, false, false); }
+        let Some(i) = find_own(&g.ranges, buf, va, len, stride) else { return false };
+        if let Some((me, aliases)) = refreshed {
+            let o = g.ranges[i].own.as_mut().unwrap(); o.aliases = aliases; o.map_epoch = me;
+        }
+        let vas: Vec<usize> = g.ranges[i].vas().collect();
+        if vas.iter().any(|&v| g.queued_in(v, v.saturating_add(len))) { flush_dirty_inner(&mut g, None, None, false, false); }
+        let prev = g.ranges[i].own.as_ref().unwrap().changes;
+        if (g.ranges[i].host.is_some() || g.ranges[i].dirty)
+            && memory_changes::after(prev, va, va.saturating_add(len)).is_none_or(|p| !p.is_empty())
+        {
+            let r = &mut g.ranges[i];
+            r.discard(); r.dirty = false; r.host = None; r.range_gen = 0; r.seen.clear();
+        }
+        for j in 0..g.ranges.len() {
+            if j != i && g.ranges[j].dirty && vas.iter().any(|&v| g.ranges[j].overlaps_va(v, len)) { g.ranges[j].settle(inner); }
+        }
+        let changes_now = memory_changes::now();
+        let mut differs = g.ranges[i].host.is_none() || !holds_bytes(va, &g.ranges[i].data);
+        if differs && g.ranges[i].dirty { g.ranges[i].settle(inner); differs = !holds_bytes(va, &g.ranges[i].data); }
+        let mut ok = true;
+        if differs || g.ranges[i].host.is_none() {
+            let r = &mut g.ranges[i];
+            if super::constant_ring::read_guest(va, &mut r.data) {
+                let update: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, *const D3D11BoxRaw, *const c_void, u32, u32) =
+                    std::mem::transmute(pc_slot(inner, 48));
+                let area = D3D11BoxRaw { left: 0, top: 0, front: 0, right: len as u32, bottom: 1, back: 1 };
+                update(inner, buf, 0, &area, r.data.as_ptr().cast(), len as u32, 0);
+                r.host = Some(0);
+            } else { r.host = None; ok = false; }
+            r.range_gen = 0; r.seen.clear();
+        }
+        if ok {
+            g.clock += 1; let c = g.clock;
+            let r = &mut g.ranges[i];
+            r.used = c; r.open = true; r.own.as_mut().unwrap().changes = changes_now;
+            if g.drawing.is_none() { g.drawing = Some([overwritten_epoch(false), overwritten_epoch(true)]); }
+        }
+        g.settled();
+        (ok, entry_meta(&mut g))
+    };
+    sync_dirty_entry(&arc, meta);
+    ok
+}
+
+/// Marks an own compute range dirty after a dispatch.
+pub(super) unsafe fn finish_dispatch(this: *mut c_void, buf: *mut c_void, va: usize, len: usize, stride: u32) {
+    let Some(arc) = state_arc(this, false) else { return };
+    let tid = cur_tid();
+    let _no_suspend = enter_no_suspend();
+    let meta = {
+        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+        if g.detached { return; }
+        g.owner_tid = tid; g.used_us = now_us();
+        if let Some(i) = find_own(&g.ranges, buf, va, len, stride) {
+            let r = &mut g.ranges[i];
+            r.host = Some(0); r.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
+            if !r.dirty { r.first_gen = r.range_gen; }
+            if let Some(c) = r.copies.back_mut().filter(|c| c.next_gen == 0) { c.next_gen = r.range_gen; }
+            r.dirty = true; r.open = false;
+        }
+        if !g.ranges.iter().any(|r| r.open) { g.drawing = None; }
+        g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+        entry_meta(&mut g)
+    };
+    sync_dirty_entry(&arc, meta);
+}
+
 /// The only dirty range that overlaps `[va, va + len)`, or `None`. Its buffer has no queued value.
 fn unique_dirty(g: &Inner, va: usize, len: usize) -> Option<&Range> {
     if g.detached || g.inner.is_null() || g.dirty == 0 || g.queued_in(va, va.saturating_add(len)) {
@@ -1943,6 +2311,10 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
             || r.range_gen == 0
         {
             return None;
+        }
+        if let Some(o) = &r.own {
+            if base != r.va[0] && o.map_epoch != era32::map_epoch() { return None; }
+            if memory_changes::after(o.changes, va, end).is_none_or(|p| !p.is_empty()) { return None; }
         }
         if r.va[1] == 0 || r.va[1] == r.va[0] {
             return build_span(r, base);
@@ -5776,7 +6148,7 @@ mod tests {
         let mut r_view = mock_range([view_va, 0], 0x100, 0, Some(overwritten_epoch(false)));
         r_view.dirty = true;
         let mut r_own = mock_range([own_va, 0], 0x200, 1, Some(0));
-        r_own.own = Some(Own { aliases: vec![alias1, alias2] });
+        r_own.own = Some(Own::test(vec![alias1, alias2]));
         r_own.dirty = true;
         assert!(r_own.overlaps_va(alias1 + 0x10, 4));
         assert!(r_own.overlaps_va(alias2 + 0x1f0, 0x20));
@@ -5822,7 +6194,7 @@ mod tests {
             let mut r_view = mock_range([view_va, 0], 4, 0, Some(view_epoch));
             r_view.dirty = true;
             let mut r_own = mock_range([own_va, 0], 4, 1, Some(0));
-            r_own.own = Some(Own { aliases: vec![own_alias] });
+            r_own.own = Some(Own::test(vec![own_alias]));
             r_own.dirty = true;
             assert_eq!(r_view.epoch(), view_epoch);
             assert_eq!(r_own.epoch(), 0);
@@ -5855,6 +6227,381 @@ mod tests {
             assert_eq!(guest_own, [0x55, 0x66, 0x77, 0x88]);
             assert_ne!(generation(own_alias, 4), gen_alias_before);
             detach(this);
+        }
+    }
+
+    thread_local! { static OWN_TEST_PLAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+    pub(super) fn own_test_aliases(va: usize, len: usize) -> Option<Vec<((usize, usize), Vec<usize>)>> {
+        if !OWN_TEST_PLAIN.with(|c| c.get()) { return None; }
+        let end = va.checked_add(len)?;
+        Some((va & !0xfff..end.next_multiple_of(0x1000)).step_by(0x1000).map(|p| ((920, p), vec![p])).collect())
+    }
+
+    struct PlainOwnAliases(bool);
+    impl PlainOwnAliases {
+        fn on() -> Self { let prev = OWN_TEST_PLAIN.with(|c| c.replace(true)); Self(prev) }
+    }
+    impl Drop for PlainOwnAliases {
+        fn drop(&mut self) { OWN_TEST_PLAIN.with(|c| c.set(self.0)); }
+    }
+
+    #[repr(C)]
+    struct OwnObj { vtbl: *const usize, refs: AtomicU32, resource: *mut c_void, bytes: Vec<u8> }
+    #[repr(C)]
+    struct OwnFence { vtbl: *const usize, done: u64 }
+    #[repr(C)]
+    struct OwnDev { vtbl: *const usize, stg_fail: bool, fence: *mut OwnFence, created: Vec<*mut OwnObj> }
+    #[repr(C)]
+    struct OwnCtx {
+        vtbl: *const usize, gpu: Vec<u8>, view_bytes: [u8; 4], ops: Vec<u8>, uploads: usize, busy: bool,
+        watched: *const u32, seen_val: Vec<u32>, lock: MockLock, cs_uavs: [*mut c_void; 8],
+    }
+
+    const OWN_LEN: usize = 1 << 20;
+
+    fn own_obj_vtbl() -> &'static [usize; 12] {
+        unsafe extern "system" fn add(p: *mut c_void) -> u32 { (*(p as *mut OwnObj)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+        unsafe extern "system" fn rel(p: *mut c_void) -> u32 { (*(p as *mut OwnObj)).refs.fetch_sub(1, Ordering::Relaxed) - 1 }
+        unsafe extern "system" fn get_res(p: *mut c_void, out: *mut *mut c_void) {
+            let r = (*(p as *mut OwnObj)).resource;
+            if !r.is_null() { add(r); }
+            *out = r;
+        }
+        static V: OnceLock<[usize; 12]> = OnceLock::new();
+        V.get_or_init(|| { let mut v = [0; 12]; v[1] = add as usize; v[2] = rel as usize; v[7] = get_res as usize; v })
+    }
+
+    fn own_fence_vtbl() -> &'static [usize; 10] {
+        unsafe extern "system" fn one(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn done(p: *mut c_void) -> u64 { (*(p as *mut OwnFence)).done }
+        static V: OnceLock<[usize; 10]> = OnceLock::new();
+        V.get_or_init(|| { let mut v = [0; 10]; v[1] = one as usize; v[2] = one as usize; v[8] = done as usize; v })
+    }
+
+    fn own_dev_vtbl() -> &'static [usize; 72] {
+        unsafe extern "system" fn qi(p: *mut c_void, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            if *iid.cast::<windows_core::GUID>() == ID3D11Device5::IID { *out = p; return S_OK; }
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn one(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn mk_buf(p: *mut c_void, d: *const D3D11_BUFFER_DESC, _: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            let dev = &mut *(p as *mut OwnDev);
+            if (*d).Usage == D3D11_USAGE_STAGING && dev.stg_fail { dev.stg_fail = false; return 0x8007_000Eu32 as i32; }
+            let o = Box::into_raw(Box::new(OwnObj {
+                vtbl: own_obj_vtbl().as_ptr(), refs: AtomicU32::new(1),
+                resource: ptr::null_mut(), bytes: vec![0; (*d).ByteWidth as usize],
+            }));
+            dev.created.push(o); *out = o.cast(); S_OK
+        }
+        unsafe extern "system" fn mk_uav(p: *mut c_void, res: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            let dev = &mut *(p as *mut OwnDev);
+            let o = Box::into_raw(Box::new(OwnObj { vtbl: own_obj_vtbl().as_ptr(), refs: AtomicU32::new(1), resource: res, bytes: Vec::new() }));
+            dev.created.push(o); *out = o.cast(); S_OK
+        }
+        unsafe extern "system" fn mk_fence(p: *mut c_void, _: u64, _: i32, _: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            *out = (*(p as *mut OwnDev)).fence.cast(); S_OK
+        }
+        static V: OnceLock<[usize; 72]> = OnceLock::new();
+        V.get_or_init(|| {
+            let mut v = [0; 72];
+            v[0] = qi as usize; v[1] = one as usize; v[2] = one as usize;
+            v[3] = mk_buf as usize; v[8] = mk_uav as usize; v[68] = mk_fence as usize; v
+        })
+    }
+
+    fn own_ctx_vtbl() -> &'static [usize; 160] {
+        unsafe extern "system" fn qi(p: *mut c_void, iid: *const c_void, out: *mut *mut c_void) -> HRESULT {
+            let g = *iid.cast::<windows_core::GUID>();
+            if g == ID3D11Multithread::IID { *out = ptr::addr_of_mut!((*(p as *mut OwnCtx)).lock).cast(); return S_OK; }
+            if g == ID3D11DeviceContext4::IID { *out = p; return S_OK; }
+            E_NOINTERFACE
+        }
+        unsafe extern "system" fn one(_: *mut c_void) -> u32 { 1 }
+        unsafe extern "system" fn map(p: *mut c_void, stg: *mut c_void, _: u32, _: u32, flags: u32, out: *mut D3D11MappedSubresourceRaw) -> HRESULT {
+            let c = &mut *(p as *mut OwnCtx);
+            if c.busy && flags & D3D11_MAP_FLAG_DO_NOT_WAIT != 0 { c.ops.push(b'B'); return DXGI_ERROR_WAS_STILL_DRAWING; }
+            c.ops.push(b'M');
+            (*out).p_data = (*(stg as *mut OwnObj)).bytes.as_mut_ptr();
+            S_OK
+        }
+        unsafe extern "system" fn unmap(p: *mut c_void, _: *mut c_void, _: u32) {
+            let c = &mut *(p as *mut OwnCtx);
+            if !c.watched.is_null() { c.seen_val.push(ptr::read_volatile(c.watched)); }
+        }
+        unsafe extern "system" fn copy(p: *mut c_void, stg: *mut c_void, _: u32, _: u32, _: u32, _: u32, _: *mut c_void, _: u32, _: *const D3D11BoxRaw) {
+            let c = &mut *(p as *mut OwnCtx);
+            let dst = &mut (*(stg as *mut OwnObj)).bytes;
+            if dst.len() == 4 { dst.copy_from_slice(&c.view_bytes); }
+            else { let n = dst.len().min(c.gpu.len()); dst[..n].copy_from_slice(&c.gpu[..n]); }
+            c.ops.push(b'C');
+        }
+        unsafe extern "system" fn update(p: *mut c_void, _: *mut c_void, _: u32, area: *const D3D11BoxRaw, src: *const c_void, _: u32, _: u32) {
+            let c = &mut *(p as *mut OwnCtx);
+            let (lo, hi) = if area.is_null() { (0, c.gpu.len()) } else { ((*area).left as usize, (*area).right as usize) };
+            let n = (hi - lo).min(c.gpu.len().saturating_sub(lo));
+            ptr::copy_nonoverlapping(src.cast::<u8>(), c.gpu.as_mut_ptr().add(lo), n);
+            c.uploads += 1; c.ops.push(b'W');
+        }
+        unsafe extern "system" fn set_uavs(p: *mut c_void, start: u32, n: u32, views: *const *mut c_void, _: *const u32) {
+            let c = &mut *(p as *mut OwnCtx);
+            for i in 0..n as usize { if start as usize + i < 8 { c.cs_uavs[start as usize + i] = *views.add(i); } }
+        }
+        unsafe extern "system" fn get_uavs(p: *mut c_void, start: u32, n: u32, out: *mut *mut c_void) {
+            let c = &*(p as *mut OwnCtx);
+            for i in 0..n as usize {
+                let v = if start as usize + i < 8 { c.cs_uavs[start as usize + i] } else { ptr::null_mut() };
+                if !v.is_null() { let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(v, 1)); f(v); }
+                *out.add(i) = v;
+            }
+        }
+        unsafe extern "system" fn no_predicate(_: *mut c_void, out: *mut *mut c_void, _: *mut i32) { *out = ptr::null_mut(); }
+        unsafe extern "system" fn flush(p: *mut c_void) { (*(p as *mut OwnCtx)).ops.push(b'F'); }
+        unsafe extern "system" fn signal(p: *mut c_void, _: *mut c_void, _: u64) -> HRESULT { (*(p as *mut OwnCtx)).ops.push(b'S'); S_OK }
+        static V: OnceLock<[usize; 160]> = OnceLock::new();
+        V.get_or_init(|| {
+            let mut v = [0; 160];
+            v[0] = qi as usize; v[1] = one as usize; v[2] = one as usize;
+            v[14] = map as usize; v[15] = unmap as usize; v[46] = copy as usize; v[48] = update as usize;
+            v[68] = set_uavs as usize; v[86] = no_predicate as usize; v[106] = get_uavs as usize; v[111] = flush as usize; v[147] = signal as usize; v
+        })
+    }
+
+    struct OwnRig {
+        fence: Box<OwnFence>, dev: Box<OwnDev>, ctx_m: Box<OwnCtx>,
+        dw: Box<D3D11DeviceXObj>, ctx: Box<D3D11ContextXV2Obj>, va: usize, val: Box<u32>,
+    }
+
+    impl OwnRig {
+        unsafe fn new(stg_fail: bool) -> Self {
+            use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+            set_multithread_protected(true);
+            let va = VirtualAlloc(ptr::null(), OWN_LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(va, 0);
+            let mut fence = Box::new(OwnFence { vtbl: own_fence_vtbl().as_ptr(), done: 0 });
+            let mut dev = Box::new(OwnDev { vtbl: own_dev_vtbl().as_ptr(), stg_fail, fence: &mut *fence, created: Vec::new() });
+            let val = Box::new(0u32);
+            let mut ctx_m = Box::new(OwnCtx {
+                vtbl: own_ctx_vtbl().as_ptr(), gpu: vec![0; OWN_LEN], view_bytes: [0; 4], ops: Vec::new(), uploads: 0, busy: false,
+                watched: &*val, seen_val: Vec::new(),
+                lock: MockLock { vtbl: lock_vtbl().as_ptr(), held: false, state: ptr::null(), state_was_free: false },
+                cs_uavs: [ptr::null_mut(); 8],
+            });
+            let mut dw = Box::new(D3D11DeviceXObj {
+                vtbl: ptr::null(), refs: AtomicU32::new(1), abi_v2: 1, magic: DEVICE_WRAPPER_MAGIC,
+                inner: (&mut *dev as *mut OwnDev).cast(), ctx_wrapper: ptr::null_mut(),
+            });
+            let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+            ctx.abi_v2 = 1; ctx.dev_wrapper = (&mut *dw as *mut D3D11DeviceXObj).cast();
+            ctx.inner = (&mut *ctx_m as *mut OwnCtx).cast();
+            Self { fence, dev, ctx_m, dw, ctx, va, val }
+        }
+        fn this(&mut self) -> *mut c_void { (&mut *self.ctx as *mut D3D11ContextXV2Obj).cast() }
+        unsafe fn word(&self, off: usize) -> u32 { ((self.va + off) as *const u32).read_volatile() }
+        unsafe fn set_word(&self, off: usize, v: u32) { ((self.va + off) as *mut u32).write_volatile(v); }
+        unsafe fn bind(&mut self) -> bool { bind_ce_inline_uav(self.this(), self.ctx.inner, 0, self.va, 4, (OWN_LEN / 4) as u32) }
+        unsafe fn dispatch(&mut self, writes: &[(usize, u32)]) {
+            let (t, inner) = (self.this(), self.ctx.inner);
+            ctx_prepare_ce_uavs_for_dispatch(t, inner);
+            for &(off, v) in writes { self.ctx_m.gpu[off..off + 4].copy_from_slice(&v.to_le_bytes()); }
+            ctx_readback_ce_uavs(t, inner);
+        }
+        unsafe fn release_slots(&mut self) {
+            for u in &mut self.ctx.ce_inline_uavs {
+                for p in [&mut u.pc_uav, &mut u.staging_buf, &mut u.gpu_buf] {
+                    if !p.is_null() { let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(*p, 2)); f(*p); *p = ptr::null_mut(); }
+                }
+                *u = CeInlineUav::EMPTY;
+            }
+        }
+    }
+
+    impl Drop for OwnRig {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+            unsafe {
+                detach(self.this());
+                self.release_slots();
+                for o in self.dev.created.drain(..) { drop(Box::from_raw(o)); }
+                VirtualFree(self.va as *mut c_void, 0, MEM_RELEASE);
+            }
+        }
+    }
+
+    #[test]
+    fn own_eop_lands_bytes_before_value() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind() && r.ctx.ce_inline_uavs[0].own && r.ctx.ce_inline_uavs[0].staging_buf.is_null());
+            r.dispatch(&[(0, 0x1234_5678)]);
+            r.ctx_m.ops.clear(); r.ctx_m.busy = true;
+            write_eop(r.this(), ptr::addr_of_mut!(*r.val) as usize, 9, false);
+            assert_eq!(&r.ctx_m.ops[..], b"CS");
+            assert_eq!((r.word(0), *r.val), (0, 0));
+            r.fence.done = 1; r.ctx_m.busy = false;
+            assert!(!land_idle(u64::MAX));
+            assert_eq!(r.ctx_m.seen_val, [0]);
+            assert_eq!((r.word(0), *r.val), (0x1234_5678, 9));
+        }
+    }
+
+    #[test]
+    fn own_poll_and_present_of_another_thread_do_not_wait_during_a_dispatch() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.dispatch(&[(0, 7)]);
+            note_fence(r.this(), 10);
+            let arc = state_arc(r.this(), false).unwrap();
+            let me = cur_tid();
+            // The next dispatch is on its way in another thread.
+            {
+                let mut g = arc.lock().unwrap();
+                g.drawing = Some([overwritten_epoch(false), overwritten_epoch(true)]);
+                g.owner_tid = me.wrapping_add(1);
+                g.ranges[0].open = true;
+            }
+            r.ctx_m.ops.clear(); r.ctx_m.busy = true;
+            assert_eq!(flush_for_fence(10), 1);
+            flushed(r.this());
+            assert!(!r.ctx_m.ops.contains(&b'M'));
+            assert!(arc.lock().unwrap().drawing.is_some());
+            {
+                let mut g = arc.lock().unwrap();
+                g.drawing = None; g.owner_tid = me; g.ranges[0].open = false;
+            }
+            r.fence.done = u64::MAX; r.ctx_m.busy = false;
+            assert_eq!(flush_for_fence(10), 0);
+            assert_eq!(r.word(0), 7);
+        }
+    }
+
+    #[test]
+    fn own_output_lands_before_its_memory_becomes_read_only() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.dispatch(&[(0, 7), (OWN_LEN - 4, 8)]);
+            assert_eq!(r.word(0), 0);
+            let mut old = 0;
+            let protect = crate::hle::kernelx::VirtualProtect;
+            assert_ne!(protect(r.va as *const c_void, OWN_LEN, 0x02, &mut old), 0);
+            assert_eq!((r.word(0), r.word(OWN_LEN - 4)), (7, 8));
+            assert_ne!(protect(r.va as *const c_void, OWN_LEN, 0x04, &mut old), 0);
+        }
+    }
+
+    #[test]
+    fn values_that_wait_for_an_output_do_not_mark_the_memory_between_them() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let arc = Arc::new(Mutex::new(Inner::new(0xC100, ptr::null_mut())));
+        let (own_va, first, second) = (0x3000_0000usize, 0x2000_0000usize, 0x5000_0000usize);
+        let meta = {
+            let mut g = arc.lock().unwrap();
+            let mut own = mock_range([own_va, 0], 0x200, 1, Some(0));
+            own.own = Some(Own::test(Vec::new()));
+            own.dirty = true;
+            g.ranges.push(own);
+            g.dirty = 1;
+            for dst in [second, first] { g.queued.push_back(QueuedValue { dst, val: 1, is64: false, before: 1 }); }
+            entry_meta(&mut g)
+        };
+        sync_dirty_entry(&arc, meta);
+        for va in [first, second, own_va] { assert!(overlaps_dirty(va, 4)); }
+        for va in [first + 0x10_0000, own_va + 0x200, second - 0x10_0000] { assert!(!overlaps_dirty(va, 0x100)); }
+        unregister_arc(&arc);
+    }
+
+    #[test]
+    fn own_two_dispatches_one_upload_and_cpu_change_in_between() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.dispatch(&[(0, 1)]); r.dispatch(&[(4, 2)]);
+            assert_eq!(r.ctx_m.uploads, 1);
+            r.set_word(8, 3);
+            r.dispatch(&[(12, 4)]);
+            assert_eq!(r.ctx_m.uploads, 2);
+            assert_eq!((r.word(0), r.word(4), r.word(8)), (1, 2, 3));
+            flush_all(r.this());
+            assert_eq!(r.word(12), 4);
+        }
+    }
+
+    #[test]
+    fn own_bind_to_dispatch_orders_export_eop_and_cpu_write() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.ctx_m.view_bytes = [0xAA, 0, 0, 0];
+            let arc = state_arc(r.this(), false).unwrap();
+            let mut rv = mock_range([r.va + 16, 0], 4, 0, Some(overwritten_epoch(false)));
+            rv.idle = vec![new_staging(&r.ctx, 4).unwrap()];
+            rv.dirty = true;
+            rv.range_gen = WRITE_GEN.fetch_add(1, Ordering::Relaxed);
+            rv.first_gen = rv.range_gen;
+            let meta = { let mut g = arc.lock().unwrap(); g.ranges.push(rv); g.dirty = 1; entry_meta(&mut g) };
+            sync_dirty_entry(&arc, meta);
+            r.ctx_m.busy = true;
+            write_eop(r.this(), r.va + 20, 0xBB, false);
+            assert_eq!((r.word(16), r.word(20)), (0, 0));
+            r.ctx_m.busy = false;
+            r.set_word(24, 0xCC);
+            r.dispatch(&[(28, 0xDD)]);
+            assert_eq!((r.word(16), r.word(20), r.word(24)), (0xAA, 0xBB, 0xCC));
+            flush_all(r.this());
+            assert_eq!((r.word(16), r.word(20), r.word(24), r.word(28)), (0xAA, 0xBB, 0xCC, 0xDD));
+        }
+    }
+
+    #[test]
+    fn own_cpu_write_after_dispatch_survives_landing() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.dispatch(&[(0, 10), (4, 20)]);
+            r.set_word(0, 99);
+            flush_all(r.this());
+            assert_eq!((r.word(0), r.word(4)), (99, 20));
+            assert!(find_gpu_span(r.this(), r.va, 8).is_none());
+        }
+    }
+
+    #[test]
+    fn own_detach_lands_dirty_range_without_copy_and_drops_refs() {
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        let base_own = OWN_COUNT.load(Ordering::Acquire);
+        unsafe {
+            let mut r = OwnRig::new(false);
+            assert!(r.bind());
+            r.dispatch(&[(0, 0xCAFE)]);
+            let arc = state_arc(r.this(), false).unwrap();
+            assert!(arc.lock().unwrap().ranges.iter().any(|x| x.own.is_some() && x.dirty && x.copies.is_empty()));
+            detach(r.this());
+            r.release_slots();
+            assert_eq!(r.word(0), 0xCAFE);
+            assert_eq!(OWN_COUNT.load(Ordering::Acquire), base_own);
+            for &o in &r.dev.created { assert_eq!((*o).refs.load(Ordering::Relaxed), 0); }
+        }
+    }
+
+    #[test]
+    fn own_fallback_when_no_aliases_or_no_staging() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut r0 = OwnRig::new(false);
+            assert!(r0.bind() && !r0.ctx.ce_inline_uavs[0].own && !r0.ctx.ce_inline_uavs[0].staging_buf.is_null());
+            let _a = PlainOwnAliases::on();
+            let mut r1 = OwnRig::new(true);
+            assert!(r1.bind() && !r1.ctx.ce_inline_uavs[0].own && !r1.ctx.ce_inline_uavs[0].staging_buf.is_null());
+            r1.dispatch(&[(0, 0x777)]);
+            assert_eq!(r1.word(0), 0x777);
         }
     }
 }
