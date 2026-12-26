@@ -323,7 +323,7 @@ pub unsafe extern "system" fn QueryProcessorSchedulingStatistics(out: *mut [u64;
 }
 
 pub unsafe extern "system" fn GetConsoleType() -> u32 {
-    crate::state::config().console_type_raw
+    crate::state::config().console_type(crate::hle::era_winrt::is_era_mode())
 }
 
 #[repr(C)]
