@@ -136,11 +136,57 @@ pub(crate) struct SystemProcessSample {
     pub page_fault_count: u32,
 }
 
+/// Scheduler state of one thread from `NtQuerySystemInformation(SystemProcessInformation)`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SystemThreadState {
+    pub tid: u32,
+    pub priority: i32,
+    pub base_priority: i32,
+    pub context_switches: u32,
+    /// `KTHREAD_STATE`: 1 = ready, 2 = running, 3 = standby, 5 = waiting.
+    pub state: u32,
+}
+
+/// Extract the `SYSTEM_THREAD_INFORMATION` records (0x50 bytes each, x64) that follow the
+/// `target_pid` header in a raw `SystemProcessInformation` buffer.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn parse_system_thread_states(buf: &[u8], target_pid: u32) -> Vec<SystemThreadState> {
+    let Some((offset, hdr)) = find_system_process(buf, target_pid) else { return Vec::new() };
+    let first = offset + std::mem::size_of::<SystemProcessInformationHeader>();
+    let threads = buf.get(first..).unwrap_or_default().chunks_exact(0x50);
+    threads.take(hdr.number_of_threads as usize).map(|t| {
+        let at = |o: usize| u32::from_le_bytes(t[o..o + 4].try_into().unwrap());
+        SystemThreadState {
+            tid: at(0x30),
+            priority: at(0x38) as i32,
+            base_priority: at(0x3C) as i32,
+            context_switches: at(0x40),
+            state: at(0x44),
+        }
+    }).collect()
+}
+
 /// Walk a raw `SystemProcessInformation` buffer and extract the record for `target_pid`.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn parse_system_process_info(buf: &[u8], target_pid: u32) -> Option<SystemProcessSample> {
+    let (_, hdr) = find_system_process(buf, target_pid)?;
+    let pws = (hdr.working_set_private_size > 0)
+        .then_some(hdr.working_set_private_size as u64);
+    Some(SystemProcessSample {
+        pid: target_pid,
+        hard_fault_count: hdr.hard_fault_count,
+        working_set_private_bytes: pws,
+        working_set_bytes: u64::try_from(hdr.working_set_size).unwrap_or(u64::MAX),
+        private_commit_bytes: u64::try_from(hdr.private_page_count).unwrap_or(u64::MAX),
+        page_fault_count: hdr.page_fault_count,
+    })
+}
+
+/// Offset and header of the `target_pid` record.
 ///
 /// Alignment-safe (`read_unaligned`), bounds-checked, and cycle-guarded against malformed offsets.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-pub(crate) fn parse_system_process_info(buf: &[u8], target_pid: u32) -> Option<SystemProcessSample> {
+fn find_system_process(buf: &[u8], target_pid: u32) -> Option<(usize, SystemProcessInformationHeader)> {
     let hdr_size = std::mem::size_of::<SystemProcessInformationHeader>();
     if buf.len() < hdr_size {
         return None;
@@ -160,16 +206,7 @@ pub(crate) fn parse_system_process_info(buf: &[u8], target_pid: u32) -> Option<S
             )
         };
         if hdr.unique_process_id == target {
-            let pws = (hdr.working_set_private_size > 0)
-                .then_some(hdr.working_set_private_size as u64);
-            return Some(SystemProcessSample {
-                pid: target_pid,
-                hard_fault_count: hdr.hard_fault_count,
-                working_set_private_bytes: pws,
-                working_set_bytes: u64::try_from(hdr.working_set_size).unwrap_or(u64::MAX),
-                private_commit_bytes: u64::try_from(hdr.private_page_count).unwrap_or(u64::MAX),
-                page_fault_count: hdr.page_fault_count,
-            });
+            return Some((offset, hdr));
         }
         if hdr.next_entry_offset == 0 {
             break;
@@ -642,6 +679,15 @@ mod imp {
 
     /// Query `NtQuerySystemInformation(SystemProcessInformation)` for `target_pid`.
     pub(crate) fn query_system_process_info(target_pid: u32) -> Option<SystemProcessSample> {
+        query_system_processes(|buf| parse_system_process_info(buf, target_pid))
+    }
+
+    /// Scheduler states of all threads of `target_pid`. Stops no thread.
+    pub(crate) fn query_system_thread_states(target_pid: u32) -> Vec<SystemThreadState> {
+        query_system_processes(|buf| Some(parse_system_thread_states(buf, target_pid))).unwrap_or_default()
+    }
+
+    fn query_system_processes<T>(parse: impl FnOnce(&[u8]) -> Option<T>) -> Option<T> {
         let query_fn = resolve_nt_query_system_info()?;
         let mut size = 512usize << 10;
         let mut buf: Vec<u8> = Vec::new();
@@ -665,7 +711,7 @@ mod imp {
                 } else {
                     buf.len()
                 };
-                return parse_system_process_info(&buf[..valid_len], target_pid);
+                return parse(&buf[..valid_len]);
             }
             if status == STATUS_INFO_LENGTH_MISMATCH {
                 let needed = (ret_len as usize).saturating_add(64 << 10);
@@ -1081,6 +1127,10 @@ mod imp {
         None
     }
 
+    pub(crate) fn query_system_thread_states(_target_pid: u32) -> Vec<SystemThreadState> {
+        Vec::new()
+    }
+
     pub(crate) fn query_current_process_memory(
         _sys_proc_pws_fallback: Option<u64>,
     ) -> Option<ProcessMemorySample> {
@@ -1137,6 +1187,6 @@ mod imp {
 pub(crate) use imp::{
     classify_mapped_dxcache, current_pid, current_thread_cpu_ms, init_ws_watch, poll_ws_changes,
     poll_ws_changes_reusing, query_current_process_memory, query_host_commit_used_pct,
-    query_host_memory_status, query_pid_memory, query_system_process_info,
+    query_host_memory_status, query_pid_memory, query_system_process_info, query_system_thread_states,
     query_working_set_ex_ranges, WsWatchScratch,
 };

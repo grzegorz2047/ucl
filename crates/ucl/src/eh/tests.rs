@@ -663,3 +663,28 @@ fn clzero_leaves_lazy_pages_alone_and_zeroes_the_rest() {
         VirtualFree(r as *mut _, 0, MEM_RELEASE);
     }
 }
+
+#[test]
+fn threads_behind_a_starved_one_on_the_same_processor_are_unreachable() {
+    let thread = |tid, state, priority, context_switches| crate::ram_telemetry::win32::SystemThreadState {
+        tid, state, priority, context_switches, base_priority: priority,
+    };
+    // Thread 1 stays ready on processor 4, 2 gets its turn on 8, 3 begins to wait on 1.
+    let ready = [(thread(1, 1, 12, 5), (0, 4)), (thread(2, 1, 12, 5), (0, 8)), (thread(3, 1, 12, 5), (0, 1))];
+    let now = [
+        thread(1, 1, 12, 5), thread(2, 1, 12, 6), thread(3, 5, 12, 6),
+        thread(4, 5, 8, 0), thread(5, 5, 15, 0), thread(6, 5, 8, 0), thread(7, 5, 8, 0),
+        thread(8, 2, 12, 9), thread(9, 5, 8, 0),
+    ];
+    // 4, 5 and the running 8 share the processor of 1, 6 that of 2. 7 can run anywhere,
+    // and 9 is pinned in another processor group.
+    let pinned = |tid| match tid {
+        1 | 4 | 5 | 8 => Some((0, 4)),
+        2 | 6 => Some((0, 8)),
+        3 => Some((0, 1)),
+        9 => Some((1, 4)),
+        _ => None,
+    };
+    assert_eq!(unreachable(&ready, &now, pinned), std::collections::HashMap::from([(1, 12), (4, 12)]));
+    assert!(unreachable(&ready[1..], &now, pinned).is_empty());
+}
