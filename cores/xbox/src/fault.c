@@ -30,7 +30,7 @@ bool ucl_xbox_device_fault(void *context, uint32_t address)
         return false;
     }
     const uint32_t eip = nc_frame_eip(frame);
-    if (!nc_x86mmio_emulate(&core->kernel, frame, eip)) {
+    if (!nc_x86mmio_emulate(&core->kernel, frame, eip) && !nc_x86mmio_defer(&core->kernel, eip)) {
         const uint8_t *code = nc_vm_host(&core->vm, eip);
         nc_log("ucl-fault", "%08x touches device register %08x in a way that is not known: %02x %02x %02x %02x %02x %02x",
                eip, address, code[0], code[1], code[2], code[3], code[4], code[5]);

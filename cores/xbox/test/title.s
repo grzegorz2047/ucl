@@ -3,13 +3,16 @@
 #   python3 title_test.py --make <folder>
 #
 # It checks the processor and the kernel, says what it found through DbgPrint ("title: ..."), draws a
-# picture with the processor and shows 60 frames in which a white bar moves.
+# picture with the processor and shows 60 frames in which a white bar moves. Then the GPU clears another
+# picture and draws a triangle, and the processor reads what came out.
         .intel_syntax noprefix
         .set BASE, 0x10000
         .set DEBUG_ENTRY, 0x94859D4B    # what a development kit's title has over its entry and imports
         .set DEBUG_THUNK, 0xEFB1F152
         .set WIDTH, 640
         .set HEIGHT, 480
+        .set ONE, 0x3F800000
+        .set GPU, 0xFD000000            # its registers
 
         .text
 header:
@@ -243,6 +246,69 @@ frame:  imul edi, ebp, 4 * WIDTH * 4    # four white lines more in every frame
         mov eax, [eax]
         sub eax, [started]
         say "60 frames in %d ms (over 960)", eax
+
+        # the GPU's memory for objects: a table of names, a class to draw with, all of memory
+        .macro gpu register, value
+        mov dword ptr ds:[GPU + \register], \value
+        .endm
+        gpu 0x700008, 1                 # name 1
+        gpu 0x70000C, 0x80000200        #   is at 0x2000
+        gpu 0x700010, 2
+        gpu 0x700014, 0x80000201
+        gpu 0x702000, 0x97              # the class of the 3D engine
+        gpu 0x702010, 0x3D              # memory, to read and write,
+        gpu 0x702014, 0x03FFFFFF        #   this large,
+        gpu 0x702018, 3                 #   from 0
+        gpu 0x002210, 0                 # the table: at 0, 4 KiB
+        gpu 0x003204, 0                 # channel 0
+        gpu 0x00322C, 0x201             # its commands are in all of memory
+        gpu 0x400720, 1                 # commands are carried out
+
+        push 0x404
+        push 0x10000
+        push 0x3FFFFFF
+        push 0
+        push WIDTH * HEIGHT * 4
+        call [MmAllocateContiguousMemoryEx]
+        mov [drawn], eax
+        push 0x404
+        push 0
+        push 0x3FFFFFF
+        push 0
+        push 0x10000
+        call [MmAllocateContiguousMemoryEx]
+        mov ebx, eax                    # the commands
+        mov eax, [drawn]
+        and eax, 0x3FFFFFF
+        mov [drawn_at], eax
+        mov esi, offset commands
+        mov edi, ebx
+        mov ecx, (commands_end - commands) / 4
+        rep movsd
+        and ebx, 0x3FFFFFF
+        mov ds:[GPU + 0x800044], ebx    # from here
+        and edi, 0x3FFFFFF
+        mov ds:[GPU + 0x800040], edi    # to here
+        mov ebp, 200
+6:      cmp ds:[GPU + 0x800044], edi    # until they are read
+        je 7f
+        push offset delay
+        push 0
+        push 0
+        call [KeDelayExecutionThread]
+        dec ebp
+        jnz 6b
+7:      mov ebx, [drawn]
+        say "gpu cleared %x (ff204060), triangle %x (ffff8000)", [ebx+4*(100*WIDTH+20)], [ebx+4*(240*WIDTH+320)]
+        mov eax, [drawn_at]
+        mov ds:[GPU + 0x600800], eax    # show it
+        mov ebp, 10
+8:      push offset delay
+        push 0
+        push 0
+        call [KeDelayExecutionThread]
+        dec ebp
+        jnz 8b
         push 1                          # turn the console off
         call [HalReturnToFirmware]
         hlt
@@ -273,10 +339,52 @@ file_name: .word file_name_end - file_path, file_name_end - file_path + 1
 file_path: .ascii "\\Device\\Harddisk0\\Partition1\\UCLTEST.TXT"
 file_name_end: .byte 0
 saved_text: .ascii "saved"
+
+        .macro method number, values:vararg # of the 3D engine
+        .long (8f - 7f) << 16 | \number
+7:      .long \values
+8:
+        .endm
+        .balign 16
+commands:
+        method 0x0000, 1                # draw with name 1
+        method 0x0194, 2, 2             # colour and depth are in name 2
+        method 0x0200, WIDTH << 16, HEIGHT << 16
+        method 0x0208, 0x128, WIDTH * 4 << 16 | WIDTH * 4 # 32 bits of colour, 24 of depth and 8 of stencil
+        .long 1 << 18 | 0x0210
+drawn_at: .long 0
+        method 0x0300, 0, 0, 0, 0, 0, 0 # no alpha test, blending, culling, depth test, dithering, lighting
+        method 0x032C, 0                # no stencil
+        method 0x02A4, 0                # no fog
+        method 0x0358, 0x01010101, 0    # writes colour, not depth
+        method 0x037C, 0x1D01           # colours between the corners
+        method 0x0394, 0, 0x4B7FFFFF    # depth from 0 to 2^24
+        method 0x1D90, 0xFF204060
+        method 0x1D98, (WIDTH - 1) << 16, (HEIGHT - 1) << 16
+        method 0x1D94, 0xF0             # clear
+        method 0x1E94, 0                # fixed transformation, by nothing but the unit matrix
+        method 0x0680, ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE, 0, 0, 0, 0, ONE
+        method 0x0A20, 0, 0, 0, 0
+        method 0x1E60, 1                # one combiner, whose result is the corners' colour,
+        method 0x0AC0, 0x04200000
+        method 0x0260, 0x14300000
+        method 0x1E40, 0xC0
+        method 0x0AA0, 0xC0
+        method 0x0288, 0x0C, 0x1C80     #   and of the last one too
+        method 0x1E70, 0                # no textures
+        method 0x17FC, 5                # triangles
+        method 0x194C, 0xFF0080FF       # red 255, green 128, blue 0
+        method 0x1518, 0x42C80000, 0x42480000, 0, ONE # 100, 50
+        method 0x1518, 0x440B0000, 0x42480000, 0, ONE # 556, 50
+        method 0x1518, 0x43A00000, 0x43DC0000, 0, ONE # 320, 440
+        method 0x17FC, 0
+commands_end:
+
         .balign 16
 number: .long 0
 started: .long 0
 picture: .long 0
+drawn: .long 0
 thread_got: .long 0
 thread_handle: .long 0
 file_handle: .long 0

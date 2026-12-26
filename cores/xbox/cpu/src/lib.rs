@@ -6,7 +6,7 @@
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
 
-use x86_jit::{Config, Context, Cpu, Frame, Fx, Interrupter, SysOp};
+use x86_jit::{Access, Config, Context, Cpu, Frame, Fx, Interrupter, SysOp};
 
 type SysOpFn = unsafe extern "C" fn(opaque: *mut c_void, frame: *mut Frame, op: SysOp, size: c_uint) -> bool;
 
@@ -368,7 +368,26 @@ mod host {
     }
 }
 
-/// Not in hakuX's header: where the host was.
+/// Not in hakuX's header, as the two below: [`Cpu::can_use_device`].
+#[no_mangle]
+unsafe extern "C" fn ucl_xbox_cpu_can_use_device(cpu: *const NcCpu, eip: u32) -> bool {
+    (*cpu).cpu.can_use_device(eip)
+}
+
+/// [`Cpu::use_device`]. `access` returns the number of an [`Access`].
+#[no_mangle]
+unsafe extern "C" fn ucl_xbox_cpu_use_device(
+    cpu: *mut NcCpu,
+    access: unsafe extern "C" fn(address: u32, len: c_uint, store: bool, value: *mut u32) -> c_int,
+) -> bool {
+    (*cpu).cpu.use_device(&mut |address, len, store, value| match access(address, len as c_uint, store, value) {
+        0 => Access::Done,
+        1 => Access::Memory,
+        _ => Access::Again,
+    })
+}
+
+/// Where the host was.
 #[no_mangle]
 unsafe extern "C" fn ucl_host_pc(context: *const c_void) -> usize {
     host::pc(context)

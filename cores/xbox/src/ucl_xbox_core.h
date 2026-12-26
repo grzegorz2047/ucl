@@ -13,6 +13,10 @@ extern const UclHost *ucl_xbox_host;
 void ucl_xbox_log_to(const char *path);
 /* fault.c: before the core starts. */
 void ucl_xbox_take_faults(void);
+/* cpu/: an instruction whose operand is a device's register, done with `access`, which returns 0 done,
+ * 1 no device there, 2 the guest shall try again. False: nothing happened. */
+bool ucl_xbox_cpu_can_use_device(const NcCpu *cpu, uint32_t eip);
+bool ucl_xbox_cpu_use_device(NcCpu *cpu, int (*access)(uint32_t address, unsigned bytes, bool store, uint32_t *value));
 /* window.c */
 struct ANativeWindow *ucl_xbox_window(void *hwnd);
 
