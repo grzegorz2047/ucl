@@ -76,8 +76,8 @@ jobs:
               foreach ($old in $true, $false) {
                 if ($old) { $env:UCL_DIAG_OLD = '1' } else { Remove-Item Env:UCL_DIAG_OLD -ErrorAction SilentlyContinue }
                 $f = 0
-                foreach ($i in 1..15) { Write-Host "#### repeat $t old=$old $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 $t; if ($LASTEXITCODE) { $f++ } }
-                Write-Host "#### AB $t old=$old failed $f of 15"
+                foreach ($i in 1..8) { Write-Host "#### repeat $t old=$old $i"; cargo test -p ucl --lib -- --nocapture --test-threads=4 $t; if ($LASTEXITCODE) { $f++ } }
+                Write-Host "#### AB $t old=$old failed $f of 8"
               }
             }
           }

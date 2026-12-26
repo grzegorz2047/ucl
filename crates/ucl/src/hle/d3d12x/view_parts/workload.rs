@@ -181,6 +181,7 @@ unsafe fn commit(g: usize, bytes: usize) -> usize {
 
 /// View tile `tile` shows another page of the title's from here on, all `fill`, as the queue's page
 /// mappings have it. Where the CPU has that page.
+static DIAG_LATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 unsafe fn show_another(tile: usize, fill: u64) -> usize {
     let (mut n, mut page) = (1usize, 0usize);
     assert_eq!(kernelx::AllocateTitlePhysicalPages(std::ptr::null_mut(), 0, &mut n, &mut page), 1);
@@ -190,6 +191,7 @@ unsafe fn show_another(tile: usize, fill: u64) -> usize {
     // (a batch: the first destination, the number of ranges, a pointer to them)
     let ranges = [[0u32, 0, 1]];
     let batch = [tile as u64, 1, ranges.as_ptr() as u64];
+    if DIAG_LATE.load(Ordering::Relaxed) && std::env::var_os("UCL_DIAG").is_some() { std::thread::sleep(Duration::from_millis(12)); }
     let done = kernelx::mirrors::apply_batches(1, batch.as_ptr() as usize, home, 1);
     assert!(done.is_some_and(|d| d.mapped == 1) && sparse::shown_from(tile) == Some(home), "the view shows the page");
     home
@@ -385,7 +387,7 @@ unsafe fn title(mode: &str) {
                         std::thread::sleep(Duration::from_millis(50));
                     }
                     there("compaction cannot start", &|| sparse::rechecks_refused() > 0 && real::handoffs_free());
-                    let new = moved.map(|tile| { if tile == moved[3] && std::env::var_os("UCL_DIAG").is_some() { std::thread::sleep(Duration::from_millis(12)); } show_another(tile, old) });
+                    let new = moved.map(|tile| { DIAG_LATE.store(tile == moved[3], Ordering::Relaxed); let n = show_another(tile, old); DIAG_LATE.store(false, Ordering::Relaxed); n });
                     // (a look that had taken the changed pages before the last of them does not know
                     // that one: the submit goes on after a look that began with all of them there)
                     let looks = sparse::rechecks_refused();
