@@ -1,0 +1,55 @@
+# The tests of what runs the older consoles, without the GPU and without building an emulator. CI runs
+# them too, after everything else.
+name: Core tests
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'opt/**']
+    paths:
+      - 'crates/x86-jit/**'
+      - 'crates/xbox-formats/**'
+      - 'crates/ucl/src/cores.rs'
+      - 'crates/ucl/tests/cores_e2e.rs'
+      - 'tests/testcore/**'
+      - 'cores/ucl_core.h'
+      - '.github/workflows/core-tests.yml'
+  pull_request:
+    paths:
+      - 'crates/x86-jit/**'
+      - 'crates/xbox-formats/**'
+      - 'crates/ucl/src/cores.rs'
+      - 'crates/ucl/tests/cores_e2e.rs'
+      - 'tests/testcore/**'
+      - 'cores/ucl_core.h'
+      - '.github/workflows/core-tests.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Core tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2025, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Formats and processor
+        run: cargo test -p xbox-formats -p x86-jit --no-fail-fast
+      - name: Start of a core
+        if: runner.os == 'Windows' && !cancelled()
+        run: |
+          cargo build -p ucl -p testcore
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test -p ucl --test cores_e2e
+        shell: pwsh

@@ -1,0 +1,8 @@
+[package]
+name = "x86-jit"
+description = "Runs the 32-bit code of the original Xbox on an x64 processor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

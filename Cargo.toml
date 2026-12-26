@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/ucl", "crates/xbox-formats", "tests/testtitle", "tests/testgamedll", "tests/testcore"]
+members = ["crates/ucl", "crates/xbox-formats", "crates/x86-jit", "tests/testtitle", "tests/testgamedll", "tests/testcore"]
 
 [workspace.package]
 version = "0.2.0"
