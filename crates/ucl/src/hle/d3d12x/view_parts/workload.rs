@@ -384,6 +384,10 @@ unsafe fn title(mode: &str) {
                     }
                     there("compaction cannot start", &|| sparse::rechecks_refused() > 0 && real::handoffs_free());
                     let new = moved.map(|tile| show_another(tile, old));
+                    // (a look that had taken the changed pages before the last of them does not know
+                    // that one: the submit goes on after a look that began with all of them there)
+                    let looks = sparse::rechecks_refused();
+                    there("a look after the pages changed", &|| sparse::rechecks_refused() > looks);
                     vram::mapping_made_for_test();
                     sparse::refuse_recheck_until(Instant::now());
                     new[0]
