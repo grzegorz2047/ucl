@@ -716,6 +716,12 @@ unsafe fn land_ready(g: &mut Inner) {
         }
         while let Some(c) = r.copies.front() {
             if c.fence > done { break; }
+            if r.own.is_some()
+                && r.copies.get(1).is_some_and(|n| n.fence != 0 && n.fence <= done)
+            {
+                if let Some(old) = r.copies.pop_front() { r.idle.push(old.buf); }
+                continue;
+            }
             let (staging, last) = (c.buf.as_ptr(), c.last);
             if !r.land(inner, staging, D3D11_MAP_FLAG_DO_NOT_WAIT, last) { break; }
             let Some(c) = r.copies.pop_front() else { break };
@@ -1297,6 +1303,16 @@ pub(super) fn overlaps_dirty(va: usize, len: usize) -> bool {
     reg.iter().any(|e| e.spans.iter().any(|&(s_lo, s_hi)| s_lo < s_hi && va < s_hi && hi > s_lo))
 }
 
+/// True if another context holds a dirty span overlapping `[va, va + len)`.
+/// Caller must hold `enter_no_suspend`.
+fn other_context_dirty(skip: &Arc<Mutex<Inner>>, va: usize, len: usize) -> bool {
+    if len == 0 || DIRTY_COUNT.load(Ordering::Acquire) == 0 { return false; }
+    let Some(hi) = va.checked_add(len) else { return true; };
+    if hi <= DIRTY_LO.load(Ordering::Acquire) || va >= DIRTY_HI.load(Ordering::Acquire) { return false; }
+    let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    reg.iter().any(|e| !Arc::ptr_eq(&e.state, skip) && e.spans.iter().any(|&(s_lo, s_hi)| s_lo < s_hi && va < s_hi && hi > s_lo))
+}
+
 /// Flushes dirty export ranges overlapping `[va, va + len)` across all contexts.
 pub(super) fn before_cpu_read(va: usize, len: usize) {
     if !overlaps_dirty(va, len) { return; }
@@ -1370,6 +1386,9 @@ unsafe fn flush_context(this: *mut c_void, views_only: bool) {
 
 /// Flushes all dirty export ranges belonging to `this`.
 pub(super) unsafe fn flush_all(this: *mut c_void) { flush_context(this, false); }
+
+/// Flushes dirty view export ranges belonging to `this`, leaving own ranges in place.
+pub(super) unsafe fn flush_views(this: *mut c_void) { flush_context(this, true); }
 
 /// Associates `fence` with any currently dirty ranges on `this` and starts to read them back.
 pub(super) unsafe fn note_fence(this: *mut c_void, fence: u64) {
@@ -2235,9 +2254,10 @@ pub(super) unsafe fn finish_dispatch(this: *mut c_void, buf: *mut c_void, va: us
     sync_dirty_entry(&arc, meta);
 }
 
-/// The only dirty range that overlaps `[va, va + len)`, or `None`. Its buffer has no queued value.
-fn unique_dirty(g: &Inner, va: usize, len: usize) -> Option<&Range> {
-    if g.detached || g.inner.is_null() || g.dirty == 0 || g.queued_in(va, va.saturating_add(len)) {
+/// The only dirty range overlapping `[va, va + len)`, or (when `clean_own`) the newest clean own
+/// range covering it. Returns `None` if a queued value overlaps or multiple dirty ranges overlap.
+fn find_span_range<'a>(g: &'a Inner, va: usize, len: usize, clean_own: bool) -> Option<&'a Range> {
+    if g.detached || g.inner.is_null() || g.queued_in(va, va.saturating_add(len)) {
         return None;
     }
     let mut hit: Option<&Range> = None;
@@ -2250,12 +2270,23 @@ fn unique_dirty(g: &Inner, va: usize, len: usize) -> Option<&Range> {
         }
         hit = Some(r);
     }
-    hit
+    if hit.is_some() || !clean_own {
+        return hit;
+    }
+    let end = va.checked_add(len)?;
+    g.ranges.iter().filter(|r| {
+        !r.dirty && r.own.is_some() && !r.open && r.host == Some(0) && r.range_gen != 0
+            && !r.buf.as_ptr().is_null()
+            && r.vas().any(|b| va >= b && end <= b.saturating_add(r.data.len()))
+    }).max_by_key(|r| r.range_gen)
 }
 
 /// Returns the host GPU export span if `[va, va + len)` is fully covered by a single dirty
-/// export range whose baseline guest bytes have not been modified by the CPU.
-pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> Option<ExportSpan> {
+/// export range (or, when `clean_own`, a clean already-landed own range) whose baseline guest
+/// bytes have not been modified by the CPU.
+pub(super) unsafe fn find_gpu_span(
+    this: *mut c_void, va: usize, len: usize, clean_own: bool,
+) -> Option<ExportSpan> {
     if this.is_null() || len == 0 || (*(this as *const D3D11ContextXObj)).abi_v2 != 1 {
         return None;
     }
@@ -2266,11 +2297,13 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     let end = va.checked_add(len)?;
     // Most memory holds no export, so look for one before the pages are asked. The state can
     // change until the lock is taken again below, where everything is checked once more.
-    if !overlaps_dirty(va, len) { return None; }
+    if !overlaps_dirty(va, len) && !(clean_own && OWN_COUNT.load(Ordering::Acquire) != 0) {
+        return None;
+    }
     let arc = state_arc(this, false)?;
     {
         let _no_suspend = enter_no_suspend();
-        unique_dirty(&arc.lock().unwrap_or_else(|e| e.into_inner()), va, len)?;
+        find_span_range(&arc.lock().unwrap_or_else(|e| e.into_inner()), va, len, clean_own)?;
     }
     // Check readability outside `Inner` and without calling `readable_cpu_prefix` (which flushes).
     if !resident_pages(va as *const c_void, len, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80)
@@ -2304,7 +2337,7 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     let alias_check = {
         let _no_suspend = enter_no_suspend();
         let g = arc.lock().unwrap_or_else(|e| e.into_inner());
-        let r = unique_dirty(&g, va, len)?;
+        let r = find_span_range(&g, va, len, clean_own)?;
         let base = match_base(r)?;
         if r.host != Some(r.epoch())
             || r.buf.as_ptr().is_null()
@@ -2314,7 +2347,18 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
         }
         if let Some(o) = &r.own {
             if base != r.va[0] && o.map_epoch != era32::map_epoch() { return None; }
-            if memory_changes::after(o.changes, va, end).is_none_or(|p| !p.is_empty()) { return None; }
+            if r.dirty && memory_changes::after(o.changes, va, end).is_none_or(|p| !p.is_empty()) {
+                return None;
+            }
+            if !r.dirty {
+                let rel = va - base;
+                if r.vas().any(|b| {
+                    let a = b.saturating_add(rel);
+                    g.queued_in(a, a.saturating_add(len)) || other_context_dirty(&arc, a, len)
+                }) {
+                    return None;
+                }
+            }
         }
         if r.va[1] == 0 || r.va[1] == r.va[0] {
             return build_span(r, base);
@@ -2324,13 +2368,13 @@ pub(super) unsafe fn find_gpu_span(this: *mut c_void, va: usize, len: usize) -> 
     let (va0, va1, data_len, gen0, base) = alias_check;
     // Prove dual-VA aliasing outside `Mutex<Inner>` and `_no_suspend` to preserve lock order.
     let proven = crate::hle::kernelx::mirrors::same_backing(va0, va1, data_len)
-        || crate::hle::kernelx::era32::same_backing(va0, va1, data_len);
+        || era32::same_backing(va0, va1, data_len);
     if !proven {
         return None;
     }
     let _no_suspend = enter_no_suspend();
     let g = arc.lock().unwrap_or_else(|e| e.into_inner());
-    let r = unique_dirty(&g, va, len)?;
+    let r = find_span_range(&g, va, len, clean_own)?;
     if r.va != [va0, va1]
         || r.data.len() != data_len
         || r.range_gen != gen0
@@ -2368,6 +2412,18 @@ pub(super) unsafe fn export_current(
     let _no_suspend = enter_no_suspend();
     let g = arc.lock().unwrap_or_else(|e| e.into_inner());
     landed_range(&g, va, len, src).is_some()
+}
+
+/// As `export_current`, for a compute output only. False if a value or another export for this
+/// memory still waits.
+pub(super) unsafe fn output_current(
+    this: *mut c_void, va: usize, len: usize, src: (usize, u32, u64, u32),
+) -> bool {
+    if OWN_COUNT.load(Ordering::Acquire) == 0 || overlaps_dirty(va, len) { return false; }
+    let Some(arc) = state_arc(this, false) else { return false };
+    let _no_suspend = enter_no_suspend();
+    let g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    landed_range(&g, va, len, src).is_some_and(|(r, _)| r.own.is_some())
 }
 
 /// True if the export `src` has landed at `va` and guest memory still holds the same bytes. What
@@ -3184,29 +3240,29 @@ mod tests {
             let asked = || PAGE_CHECKS.with(|n| n.replace(0));
             asked();
             let far = Box::new([0u8; 16]);
-            assert!(find_gpu_span(this, far.as_ptr() as usize, 4).is_none());
-            assert!(find_gpu_span(this, va + 4, 4).is_none());
+            assert!(find_gpu_span(this, far.as_ptr() as usize, 4, false).is_none());
+            assert!(find_gpu_span(this, va + 4, 4, false).is_none());
             assert_eq!(asked(), 0);
-            let span = find_gpu_span(this, va, 4).unwrap();
+            let span = find_gpu_span(this, va, 4, false).unwrap();
             assert_eq!(asked(), 1);
             assert_eq!((span.src_buf, span.src_off, span.dword), (bp, 16, true));
             assert!(span.range_gen > 0);
-            assert!(find_gpu_span(this, va, 8).is_none());
+            assert!(find_gpu_span(this, va, 8, false).is_none());
 
             // Unproven distinct dual-target alias must still be declined on both addresses.
             arc.lock().unwrap().ranges[0].va[1] = va + 16;
-            assert!(find_gpu_span(this, va, 4).is_none());
-            assert!(find_gpu_span(this, va + 16, 4).is_none());
+            assert!(find_gpu_span(this, va, 4, false).is_none());
+            assert!(find_gpu_span(this, va + 16, 4, false).is_none());
 
             // Proven paired GPU/CPU alias is accepted on both va[0] and va[1].
             arc.lock().unwrap().ranges[0].va[1] = alias;
             let meta = entry_meta(&mut arc.lock().unwrap());
             sync_dirty_entry(&arc, meta);
-            assert!(find_gpu_span(this, alias, 4).is_none());
+            assert!(find_gpu_span(this, alias, 4, false).is_none());
             {
                 let _pair = crate::hle::kernelx::mirrors::test_pair_guard(alias, va, 4096);
-                let s0 = find_gpu_span(this, va, 4).unwrap();
-                let s1 = find_gpu_span(this, alias, 4).unwrap();
+                let s0 = find_gpu_span(this, va, 4, false).unwrap();
+                let s1 = find_gpu_span(this, alias, 4, false).unwrap();
                 assert_eq!((s0.src_buf, s0.src_off), (bp, 16));
                 assert_eq!((s1.src_buf, s1.src_off), (bp, 16));
             }
@@ -3214,17 +3270,17 @@ mod tests {
 
             // CPU modification invalidates span.
             ptr::write_volatile(page as *mut u8, 0xAA);
-            assert!(find_gpu_span(this, va, 4).is_none());
+            assert!(find_gpu_span(this, va, 4, false).is_none());
             ptr::write_volatile(page as *mut u8, 0);
 
             // PAGE_NOACCESS is rejected without faulting or flushing dirty exports.
             let mut old_prot = 0u32;
             assert_ne!(VirtualProtect(page, 4096, PAGE_NOACCESS, &mut old_prot), 0);
-            assert!(find_gpu_span(this, va, 4).is_none());
+            assert!(find_gpu_span(this, va, 4, false).is_none());
             assert!(mock.ops.is_empty());
             assert_eq!(arc.lock().unwrap().dirty, 1);
             assert_ne!(VirtualProtect(page, 4096, PAGE_READWRITE, &mut old_prot), 0);
-            assert!(find_gpu_span(this, va, 4).is_some());
+            assert!(find_gpu_span(this, va, 4, false).is_some());
 
             // Second context gets a strictly greater global range_gen.
             let mut ctx2 = make_ctx(&mut mock);
@@ -3399,15 +3455,15 @@ mod tests {
             assert_eq!(mctx.maps, 0);
 
             // 4) Unaligned mismatched-endian request declines GPU copy without touching pc_dev.
-            let span = find_gpu_span(this, va + 16, 30).unwrap();
+            let span = find_gpu_span(this, va + 16, 30, false).unwrap();
             assert!(!upload_and_bind_ce_gpu_vb(this, ctx.inner, 2, span, 30, 15, 0));
             assert_eq!(mctx.maps, 0);
 
             // 5) A dword export is swapped by aligned dwords, so an unaligned request
             // with the same byte order declines too.
-            let span = find_gpu_span(this, va + 16, 30).unwrap();
+            let span = find_gpu_span(this, va + 16, 30, false).unwrap();
             assert!(!upload_and_bind_ce_gpu_vb(this, ctx.inner, 2, span, 30, 15, 2));
-            let span = find_gpu_span(this, va + 18, 8).unwrap();
+            let span = find_gpu_span(this, va + 18, 8, false).unwrap();
             assert!(!upload_and_bind_ce_gpu_vb(this, ctx.inner, 2, span, 8, 8, 2));
             assert_eq!((mctx.copies.len(), mctx.binds.len(), mctx.maps), (2, 3, 0));
             detach(this);
@@ -5626,11 +5682,11 @@ mod tests {
             let mut rig = Rig::new(true);
             rig.draw(5);
             let va = rig.guest.as_mut_ptr() as usize;
-            assert!(find_gpu_span(rig.this(), va, 8).is_some());
+            assert!(find_gpu_span(rig.this(), va, 8, false).is_some());
             write_eop(rig.this(), va + 4, 7, false);
             // The host buffer has the exports but not the value.
-            assert!(find_gpu_span(rig.this(), va, 4).is_some());
-            assert!(find_gpu_span(rig.this(), va, 8).is_none());
+            assert!(find_gpu_span(rig.this(), va, 4, false).is_some());
+            assert!(find_gpu_span(rig.this(), va, 8, false).is_none());
             before_cpu_read(va + 4, 4);
             assert_eq!(ptr::read_volatile(&*rig.guest), [5, 5, 5, 5, 7, 0, 0, 0]);
             detach(rig.this());
@@ -6569,7 +6625,7 @@ mod tests {
             r.set_word(0, 99);
             flush_all(r.this());
             assert_eq!((r.word(0), r.word(4)), (99, 20));
-            assert!(find_gpu_span(r.this(), r.va, 8).is_none());
+            assert!(find_gpu_span(r.this(), r.va, 8, true).is_none());
         }
     }
 
@@ -6602,6 +6658,97 @@ mod tests {
             assert!(r1.bind() && !r1.ctx.ce_inline_uavs[0].own && !r1.ctx.ce_inline_uavs[0].staging_buf.is_null());
             r1.dispatch(&[(0, 0x777)]);
             assert_eq!(r1.word(0), 0x777);
+        }
+    }
+
+    #[test]
+    fn own_warp_dispatch_1280x720_dxgi88_before_after_land_and_cpu_write() {
+        use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11CreateDevice, D3D11_BIND_CONSTANT_BUFFER, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION,
+            D3D11_USAGE_DEFAULT,
+        };
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE};
+        let (_g, _a) = (TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner()), PlainOwnAliases::on());
+        let src = "cbuffer C : register(b0) { uint4 p; }\nRWStructuredBuffer<uint> o : register(u0);\n\
+            [numthreads(64,1,1)] void main(uint3 id : SV_DispatchThreadID) { if (id.x < p.y) o[id.x] = id.x * 2654435761u + p.x; }";
+        let (mut dev, mut imm) = (None, None);
+        let cs_bytes = crate::hle::d3d12x::builtin_shaders::compile_fxc_dynamic(src, "cs_5_0");
+        unsafe {
+            let ok = D3D11CreateDevice(
+                None, D3D_DRIVER_TYPE_WARP, Default::default(), D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut dev), None, Some(&mut imm),
+            ).is_ok() && cs_bytes.is_some();
+            if !ok { skip_test("no D3D11 WARP device or no FXC"); return; }
+            let (dev, imm): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), imm.unwrap());
+            let _ = imm.cast::<ID3D11Multithread>().unwrap().SetMultithreadProtected(true);
+            set_multithread_protected(true);
+            let mut cs = None;
+            dev.CreateComputeShader(&cs_bytes.unwrap(), None, Some(&mut cs)).unwrap();
+            let cb_desc = D3D11_BUFFER_DESC { ByteWidth: 16, Usage: D3D11_USAGE_DEFAULT, BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, ..Default::default() };
+            let mut cb = None;
+            dev.CreateBuffer(&cb_desc, None, Some(&mut cb)).unwrap();
+            let (cs, cb) = (cs.unwrap(), cb.unwrap());
+            let (w, h, len) = (1280u32, 720u32, 1280usize * 736 * 4);
+            let va = VirtualAlloc(ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) as usize;
+            assert_ne!(va, 0);
+            let mut dw = Box::new(D3D11DeviceXObj {
+                vtbl: ptr::null(), refs: AtomicU32::new(1), abi_v2: 1, magic: DEVICE_WRAPPER_MAGIC,
+                inner: dev.as_raw(), ctx_wrapper: ptr::null_mut(),
+            });
+            let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+            ctx.abi_v2 = 1; ctx.dev_wrapper = (&mut *dw as *mut D3D11DeviceXObj).cast(); ctx.inner = imm.as_raw();
+            let this: *mut c_void = (&mut *ctx as *mut D3D11ContextXV2Obj).cast();
+            assert!(bind_ce_inline_uav(this, imm.as_raw(), 0, va, 4, (len / 4) as u32) && ctx.ce_inline_uavs[0].own);
+            let params: [u32; 4] = [0x1357_9BDF, (len / 4) as u32, 0, 0];
+            imm.UpdateSubresource(&cb, 0, None, params.as_ptr().cast(), 0, 0);
+            imm.CSSetShader(&cs, None);
+            imm.CSSetConstantBuffers(0, Some(&[Some(cb.clone())]));
+            ctx_prepare_ce_uavs_for_dispatch(this, imm.as_raw());
+            imm.Dispatch((len as u32 / 4).div_ceil(64), 1, 1);
+            ctx_readback_ce_uavs(this, imm.as_raw());
+            let mut raw = vec![0u8; len];
+            for i in 0..len / 4 { raw[i * 4..i * 4 + 4].copy_from_slice(&((i as u32).wrapping_mul(2654435761).wrapping_add(params[0])).to_le_bytes()); }
+            let want = detile_legacy_2d_mip0(&raw, w as usize, h as usize, 1280, 2);
+            let words = [
+                (va >> 8) as u32, ((va >> 40) & 0xff) as u32 | (10 << 20), (w - 1) | ((h - 1) << 14),
+                (6 | (5 << 3) | (4 << 6) | (1 << 9)) | (8 << 20) | (9 << 28), (w - 1) << 13, 0, 0, 4 << 17,
+            ];
+            let read_px = |srv: *mut c_void| -> Vec<u8> {
+                let tex: ID3D11Texture2D = ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap().GetResource().unwrap().cast().unwrap();
+                let mut d = D3D11_TEXTURE2D_DESC::default(); tex.GetDesc(&mut d);
+                d.Usage = D3D11_USAGE_STAGING; d.BindFlags = 0; d.CPUAccessFlags = 0x20000;
+                let mut stg = None; dev.CreateTexture2D(&d, None, Some(&mut stg)).unwrap();
+                let stg = stg.unwrap(); imm.CopyResource(&stg, &tex);
+                let mut m = D3D11_MAPPED_SUBRESOURCE::default(); imm.Map(&stg, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+                let mut out = vec![0u8; w as usize * h as usize * 4];
+                for y in 0..h as usize { ptr::copy_nonoverlapping((m.pData as *const u8).add(y * m.RowPitch as usize), out.as_mut_ptr().add(y * w as usize * 4), w as usize * 4); }
+                imm.Unmap(&stg, 0); out
+            };
+            let srv = get_or_create_raw_gcn_srv(this, imm.as_raw(), words);
+            assert!(!srv.is_null() && state_arc(this, false).unwrap().lock().unwrap().dirty == 1);
+            assert_eq!(*(va as *const u32), 0);
+            assert_eq!(read_px(srv), want);
+            let tex: ID3D11Texture2D = ID3D11ShaderResourceView::from_raw_borrowed(&srv).unwrap().GetResource().unwrap().cast().unwrap();
+            let mark = 0xDEAD_BEEFu32;
+            let bx = windows::Win32::Graphics::Direct3D11::D3D11_BOX { left: 0, top: 0, front: 0, right: 1, bottom: 1, back: 1 };
+            imm.UpdateSubresource(&tex, 0, Some(&bx), (&mark as *const u32).cast(), 4, 0);
+            assert_eq!(get_or_create_raw_gcn_srv(this, imm.as_raw(), words), srv);
+            assert_eq!(&read_px(srv)[..4], &mark.to_le_bytes());
+            flush_all(this);
+            assert_eq!(state_arc(this, false).unwrap().lock().unwrap().dirty, 0);
+            assert_eq!(get_or_create_raw_gcn_srv(this, imm.as_raw(), words), srv);
+            assert_eq!(&read_px(srv)[..4], &mark.to_le_bytes());
+            (va as *mut u32).write_volatile(0x1122_3344);
+            let srv2 = get_or_create_raw_gcn_srv(this, imm.as_raw(), words);
+            assert_eq!(&read_px(srv2)[..4], &0x1122_3344u32.to_le_bytes());
+            detach(this);
+            for u in &mut ctx.ce_inline_uavs {
+                for p in [&mut u.pc_uav, &mut u.staging_buf, &mut u.gpu_buf] {
+                    if !p.is_null() { let f: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(pc_slot(*p, 2)); f(*p); *p = ptr::null_mut(); }
+                }
+            }
+            VirtualFree(va as *mut c_void, 0, MEM_RELEASE);
         }
     }
 }
