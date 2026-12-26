@@ -22,5 +22,6 @@ xe_target_defaults(ucl_x360)
 # Parts of the kernel, which patches/0002 and 0003 connect to them.
 target_sources(xenia-kernel PRIVATE
   ${CMAKE_CURRENT_SOURCE_DIR}/src/kinect/camera.cc
+  ${CMAKE_CURRENT_SOURCE_DIR}/src/kinect/microphone.cc
   ${CMAKE_CURRENT_SOURCE_DIR}/src/titles/xam_fitness.cc
 )

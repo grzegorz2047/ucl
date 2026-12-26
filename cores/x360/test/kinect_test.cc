@@ -1,4 +1,4 @@
-// Tests of the virtual Kinect's plain C++ (../src/kinect, all but camera.cc). From cores/x360:
+// Tests of the virtual Kinect's plain C++ (../src/kinect, all but the .cc files). From cores/x360:
 //   g++ -std=c++20 -Wall -Wextra -Werror -Isrc test/kinect_test.cc -o kinect_test && ./kinect_test
 // The PowerPC code in here is written for these tests; none of it is from a title.
 #include <cstdio>
@@ -7,6 +7,7 @@
 
 #include "kinect/body.h"
 #include "kinect/code.h"
+#include "kinect/microphone.h"
 #include "kinect/picture.h"
 #include "kinect/player.h"
 #include "kinect/skeleton.h"
@@ -594,6 +595,106 @@ void Hands() {
   CHECK(ReachOf(pose, 1).reach == 0);
 }
 
+// A title's memory of which only what was written to can be used.
+struct SoundMemory {
+  std::map<uint32_t, uint8_t> bytes;
+  void Add(uint32_t address, uint32_t size) {
+    for (uint32_t n = 0; n < size; ++n) {
+      bytes[address + n] = 0xCC;
+    }
+  }
+  void Write(uint32_t address, uint32_t word) {
+    for (int n = 0; n < 4; ++n) {
+      bytes[address + n] = uint8_t(word >> (24 - 8 * n));
+    }
+  }
+  bool Read(uint32_t address, uint32_t* word) {
+    if (!Writable(address, 4)) {
+      return false;
+    }
+    *word = 0;
+    for (int n = 0; n < 4; ++n) {
+      *word = *word << 8 | bytes[address + n];
+    }
+    return true;
+  }
+  bool Writable(uint32_t address, uint32_t size) {
+    for (uint32_t n = 0; n < size; ++n) {
+      if (!bytes.count(address + n)) {
+        return false;
+      }
+    }
+    return address && size;
+  }
+  void Clear(uint32_t address, uint32_t size) {
+    for (uint32_t n = 0; n < size; ++n) {
+      bytes[address + n] = 0;
+    }
+  }
+  void Write16(uint32_t address, uint16_t value) {
+    bytes[address] = uint8_t(value >> 8);
+    bytes[address + 1] = uint8_t(value);
+  }
+};
+
+void Microphones() {
+  constexpr uint32_t kAt = 0x1000;
+  SoundMemory memory;
+  memory.Add(kAt, 0x70);
+  memory.Write(kAt, 0x68);
+  for (uint32_t n = 0; n < 5; ++n) {
+    const uint32_t size = n ? 0x400 : 0x200;
+    memory.Write(kAt + 4 + 4 * n, 0x2000 + n * 0x1000);
+    memory.Write(kAt + 0x18 + 4 * n, size);
+    memory.Add(0x2000 + n * 0x1000, size + 1);
+  }
+  CHECK(ValidRequest(memory, kAt));
+  CHECK(!ValidRequest(memory, 0));
+  FillWithSilence(memory, kAt, 0xFFFD);
+  uint32_t word = 0;
+  CHECK(memory.Read(kAt + 0x40, &word) && word == 0xFFFDCCCC);
+  CHECK(memory.Read(kAt + 0x44, &word) && word == 0);
+  CHECK(memory.Read(kAt + 0x48, &word) && word == 0);
+  CHECK(memory.Read(kAt + 0x4C, &word) && word == 0xCCCCCCCC);
+  CHECK(memory.bytes[0x2000] == 0 && memory.bytes[0x21FF] == 0);
+  CHECK(memory.bytes[0x2200] == 0xCC);
+  CHECK(memory.bytes[0x63FF] == 0 && memory.bytes[0x6400] == 0xCC);
+  // Nothing is written for a request that is no longer right.
+  memory.Write(kAt + 0x18, 0x202);
+  FillWithSilence(memory, kAt, 1);
+  CHECK(memory.Read(kAt + 0x40, &word) && word == 0xFFFDCCCC);
+  memory.Write(kAt + 0x18, 0x200);
+  memory.Write(kAt, 0x64);
+  CHECK(!ValidRequest(memory, kAt));
+
+  // Each block has the number of the one before plus 3. As the library counts, they start anew where
+  // the 16 bits do.
+  int blocks = 0;
+  for (uint32_t tic = 0x10000; tic < 0x20000; ++tic) {
+    if (BlockEnds(tic)) {
+      CHECK(BlockSequence(tic) == uint16_t(3 * blocks - 3));
+      ++blocks;
+    }
+  }
+  CHECK(blocks == 21846);
+  CHECK(TicAt(TicStart(1000)) == 1000 && TicAt(TicStart(1000) - 1) == 999);
+  CHECK(TicAt(1000000000) == 187);
+
+  SoundRequests requests;
+  CHECK(!requests.Take(3));
+  for (uint32_t n = 0; n < 8; ++n) {
+    CHECK(requests.Add({n, n + 100}));
+  }
+  CHECK(!requests.Add({8, 108}));
+  CHECK(!requests.Take(4) && !requests.Take(5));
+  const auto first = requests.Take(6);
+  CHECK(first && first->request == 0 && first->event == 100);
+  const auto second = requests.Take(9);
+  CHECK(second && second->request == 1);
+  requests.Clear();
+  CHECK(!requests.Take(12));
+}
+
 }  // namespace
 
 int main() {
@@ -617,6 +718,7 @@ int main() {
   IdentityRequests();
   IdentityMessages();
   Hands();
+  Microphones();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
 }
