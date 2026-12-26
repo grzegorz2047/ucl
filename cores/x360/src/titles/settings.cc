@@ -1,6 +1,7 @@
 // Gives Xenia the settings of settings.h for the title that runs.
 #include "titles/settings.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -55,6 +56,9 @@ void ApplySettings() {
     const bool is_true = !std::strcmp(setting.value, "true");
     if (is_true || !std::strcmp(setting.value, "false")) {
       const toml::value<bool> value(is_true);
+      var->LoadGameConfigValue(&value);
+    } else if (!setting.value[std::strspn(setting.value, "0123456789")]) {
+      const toml::value<int64_t> value(std::atoll(setting.value));
       var->LoadGameConfigValue(&value);
     } else {
       const toml::value<std::string> value{std::string(setting.value)};

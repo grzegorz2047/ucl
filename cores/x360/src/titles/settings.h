@@ -44,6 +44,7 @@ enum : uint32_t {
   // as they are.
   kHalfPixelHost = 1 << 13,
   kNativePasses = 1 << 14,
+  kNativeShadows = 1 << 15,
 };
 
 struct Setting {
@@ -71,6 +72,8 @@ inline constexpr Setting kSettings[] = {
     // Of Red Dead Redemption, the only title with it.
     {kNativePasses, "draw_resolution_scale_native_passes",
      "800x1 40x4 80x4 80x1 120x4 160x4 160x1 200x4"},
+    // The width of the largest shadow maps. In a larger resolution they left the characters dark.
+    {kNativeShadows, "draw_resolution_scale_threshold", "1040"},
 };
 
 struct TitleSettings {
@@ -275,7 +278,7 @@ inline constexpr TitleSettings kTitleSettings[] = {
     {0x4E4D0801, kReadbackFast},  // Inversion (#220)
     {0x4E4D083A, kReadbackFast},  // Dark Souls (#597)
     {0x4E4D083D, kReadbackFull},  // Soulcalibur V (#469)
-    {0x4E4D0859, kReadbackFast},  // Tekken Tag Tournament 2 (#749)
+    {0x4E4D0859, kNativeShadows | kReadbackFast},  // Tekken Tag Tournament 2 (#749)
     {0x4F4807D1, kReadbackFast},  // NASCAR '15 (#560)
     {0x4F5807D1, kAccurateTargets},  // PDC World Championship Darts (#1237)
     {0x513107D4, kReadbackFast},  // MXGP (#155)

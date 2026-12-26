@@ -211,6 +211,7 @@ void ExceptionLoops() {
 void Settings() {
   CHECK(SettingsOf(0x4D5307F1) == (kReadbackFast | kClearPages));  // Fable II
   CHECK(SettingsOf(0x5553083E) == kOcclusionStrict);
+  CHECK(SettingsOf(0x4E4D0859) == (kNativeShadows | kReadbackFast));  // Tekken Tag Tournament 2
   CHECK(SettingsOf(0) == 0 && SettingsOf(0xFFFFFFFF) == 0 && SettingsOf(0x4D5307F0) == 0);
   uint32_t known = 0;
   for (const Setting& setting : kSettings) {
