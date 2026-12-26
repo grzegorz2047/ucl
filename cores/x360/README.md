@@ -69,6 +69,35 @@ hexadecimal digits each or as a C array (`0x12, 0x34, …`). UCL knows them by t
 anything else; `ucl.log` says whether the one that the title needs was there. The file is read when
 the title sets its key, so restart the title after a change.
 
+### Add-ons, updates and discs
+
+UCL installs a title's add-ons and its newest update before it starts, from packages (`LIVE`, `PIRS` or
+`CON `, in any folders) in a folder `dlc` or `updates`
+
+- beside the disc image or package, in the unpacked title's folder or beside that one;
+- in the title's data folder;
+- in `%LOCALAPPDATA%\UCL`, for all titles.
+
+An update has to be for the same edition of the title; `ucl.log` names one that is not. What was
+installed stays when the package is taken away: it is in `pls\0000000000000000\<title ID>`.
+
+A title that asks for its next disc gets it by itself when that lies beside the first one (`Disc 1.iso` and
+`Disc 2.iso` in one folder, or `Disc 1\default.xex` and `Disc 2\default.xex`), or when `discs.m3u` beside the
+first one names it, a path in each line. Names do not matter: the files say which disc they are.
+
+### Patches
+
+Files in the format of [Xenia Canary's patches](https://github.com/xenia-canary/game-patches) work from
+`patches` in the title's data folder and, for all titles, from `%LOCALAPPDATA%\UCL\patches`. UCL brings some of
+its own (`src/titles/game_patches.h`). To turn single ones on or off by name, put into the title's
+`xenia-canary.config.toml`:
+
+```toml
+[General]
+enabled_patches = "60 FPS (Unlock Framerate); Disable Bloom & Glare"
+disabled_patches = ""
+```
+
 ## Speed
 
 - Xenia runs on the graphics card Windows calls the fastest. `logs\xenia.log` names it (`DXGI
