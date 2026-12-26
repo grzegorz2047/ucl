@@ -44,23 +44,119 @@ pub struct Frame {
     pub(crate) interrupt: std::sync::atomic::AtomicU32,
     pub(crate) reason: u32,
     pub(crate) link: u32,
-    pub(crate) mxcsr: u32,
     pub(crate) host_mxcsr: u32,
+    /// The control word of the x87.
+    pub(crate) host_fcw: u32,
     pub(crate) host_rsp: u64,
     pub(crate) membase: u64,
     pub(crate) minus_membase: u64,
     pub(crate) code_base: u64,
     pub(crate) bypass: Option<u32>,
-    pub(crate) xmm: [u128; 8],
+    /// Host ticks that the guest's time stamp counter leaves out.
+    pub(crate) cycle_offset: u64,
+    /// The guest's ticks per host tick, times 2^32.
+    pub(crate) cycle_ratio: u64,
+    pub(crate) fx: Fx,
     pub(crate) slots: [Slot; SLOTS],
 }
 
+/// The registers of the x87, MMX and SSE, as FXSAVE writes them. XMM8 and up are not the guest's.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Fx(pub [u8; 512]);
+
+impl Fx {
+    /// As FNINIT and a reset leave them.
+    pub const RESET: Self = {
+        let mut image = [0; 512];
+        [image[0], image[1]] = 0x037Fu16.to_le_bytes();
+        [image[24], image[25]] = 0x1F80u16.to_le_bytes();
+        Self(image)
+    };
+
+    pub fn mxcsr(&self) -> u32 {
+        u32::from_le_bytes(self.0[24..28].try_into().unwrap())
+    }
+
+    pub fn set_mxcsr(&mut self, mxcsr: u32) {
+        self.0[24..28].copy_from_slice(&mxcsr.to_le_bytes());
+    }
+
+    pub fn xmm(&self, n: usize) -> u128 {
+        u128::from_le_bytes(self.0[160 + 16 * n..][..16].try_into().unwrap())
+    }
+
+    pub fn set_xmm(&mut self, n: usize, value: u128) {
+        self.0[160 + 16 * n..][..16].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// A thread of the guest that is not running.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub regs: [u32; 8],
+    pub eip: u32,
+    pub eflags: u32,
+    pub fx: Fx,
+}
+
+impl Context {
+    /// A new thread: interrupts on, the floating point units as after a reset.
+    pub fn new(eip: u32, esp: u32) -> Self {
+        let mut regs = [0; 8];
+        regs[ESP as usize] = esp;
+        Self { regs, eip, eflags: IF | 1 << 1, fx: Fx::RESET }
+    }
+}
+
 impl Frame {
+    pub fn save(&self) -> Context {
+        Context {
+            regs: self.regs.map(|reg| reg as u32),
+            eip: self.eip(),
+            eflags: self.eflags(),
+            fx: self.fx,
+        }
+    }
+
+    /// Makes `context` what runs on.
+    pub fn load(&mut self, context: &Context) {
+        self.regs = context.regs.map(u64::from);
+        self.set_eip(context.eip);
+        self.set_eflags(context.eflags);
+        self.fx = context.fx;
+    }
+
+    /// EDX:EAX, what RDTSC gives.
+    pub(crate) fn read_time(&mut self) {
+        let host = self.guest_ticks();
+        let guest = ((host as u128 * self.cycle_ratio as u128) >> 32) as u64;
+        self.set_gpr(EAX, guest as u32);
+        self.set_gpr(EDX, (guest >> 32) as u32);
+    }
+
+    /// The guest's time stamp counter in ticks of the host's.
+    pub fn guest_ticks(&self) -> u64 {
+        host_ticks().wrapping_sub(self.cycle_offset)
+    }
+
+    pub fn set_guest_ticks(&mut self, ticks: u64) {
+        self.cycle_offset = host_ticks().wrapping_sub(ticks);
+    }
+
+    /// Time that did not pass for the guest.
+    pub fn leave_out_ticks(&mut self, ticks: u64) {
+        self.cycle_offset = self.cycle_offset.wrapping_add(ticks);
+    }
+
     pub(crate) fn new(membase: u64, code_base: u64) -> Box<Self> {
         // Not through the stack: the table is half a megabyte.
         let mut frame = unsafe { Box::<Self>::new_zeroed().assume_init() };
         frame.eflags = HOST_FIXED as u64;
-        frame.mxcsr = 0x1F80;
+        frame.fx = Fx::RESET;
+        frame.cycle_ratio = cycle_ratio();
+        frame.set_guest_ticks(0);
         frame.membase = membase;
         frame.minus_membase = membase.wrapping_neg();
         frame.code_base = code_base;
@@ -186,6 +282,23 @@ impl Frame {
         }
         true
     }
+}
+
+/// The host's time stamp counter.
+pub fn host_ticks() -> u64 {
+    unsafe { std::arch::x86_64::_rdtsc() }
+}
+
+/// The Xbox's processor runs at 733 1/3 MHz.
+fn cycle_ratio() -> u64 {
+    const GUEST_HZ: u128 = 733_333_333;
+    static RATIO: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RATIO.get_or_init(|| {
+        let (start, ticks) = (std::time::Instant::now(), host_ticks());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let (time, ticks) = (start.elapsed(), host_ticks() - ticks);
+        (((GUEST_HZ * time.as_nanos()) << 32) / (1_000_000_000 * ticks as u128)) as u64
+    })
 }
 
 impl std::fmt::Debug for Frame {

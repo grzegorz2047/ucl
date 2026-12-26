@@ -4,6 +4,7 @@
 mod common;
 
 use common::*;
+use x86_jit::Context;
 
 struct Random(u64);
 
@@ -223,7 +224,7 @@ fn pointer(random: &mut Random) -> u32 {
 }
 
 /// Appends ModRM and what follows it. `state` gets the registers the address needs.
-fn operand(random: &mut Random, form: Form, addr16: bool, state: &mut State, code: &mut Vec<u8>) {
+fn operand(random: &mut Random, form: Form, addr16: bool, state: &mut Context, code: &mut Vec<u8>) {
     let reg = form.ext.unwrap_or(random.below(8) as u8);
     // ESP has to stay a stack.
     let reg = if form.modrm == Modrm::Bits && reg == 4 { 5 } else { reg };
@@ -295,6 +296,16 @@ fn operand(random: &mut Random, form: Form, addr16: bool, state: &mut State, cod
     code.extend(disp_bytes);
 }
 
+fn show(state: &Context) -> String {
+    let xmm: Vec<u128> = (0..8).map(|n| state.fx.xmm(n)).collect();
+    let mut text = format!("{:08x?} efl {:x} mxcsr {:x} ", state.regs, state.eflags, state.fx.mxcsr());
+    text += &format!("xmm {xmm:032x?} x87 {:02x?}", &state.fx.0[..6]);
+    for n in 0..8 {
+        text += &format!(" st{n} {:02x?}", &state.fx.0[32 + 16 * n..][..10]);
+    }
+    text
+}
+
 struct Compare {
     guest: Guest,
     native: Native,
@@ -310,8 +321,8 @@ impl Compare {
         compare
     }
 
-    fn state(&mut self) -> State {
-        let mut state = State::default();
+    fn state(&mut self) -> Context {
+        let mut state = Context::new(CODE, 0);
         for reg in &mut state.regs {
             *reg = self.random.value();
         }
@@ -320,7 +331,32 @@ impl Compare {
         state
     }
 
-    fn check(&mut self, code: &[u8], state: State, open: u32) {
+    /// Where the operand of `modrm` lies, if in memory.
+    fn address(&self, modrm: &[u8], state: &Context) -> Option<u32> {
+        if modrm.is_empty() || modrm[0] >= 0xC0 {
+            return None;
+        }
+        let (mode, rm) = (modrm[0] >> 6, modrm[0] & 7);
+        let (mut rest, mut base, mut index) = (&modrm[1..], rm, 0);
+        if rm == 4 {
+            let sib = rest[0];
+            (rest, base) = (&rest[1..], sib & 7);
+            if sib >> 3 & 7 != 4 {
+                index = state.regs[(sib >> 3 & 7) as usize] << (sib >> 6);
+            }
+        }
+        let long = |rest: &[u8]| u32::from_le_bytes(rest[..4].try_into().unwrap());
+        let base_value = state.regs[base as usize];
+        let sum = match mode {
+            0 if base == 5 => long(rest),
+            0 => base_value,
+            1 => base_value.wrapping_add(rest[0] as i8 as u32),
+            _ => base_value.wrapping_add(long(rest)),
+        };
+        Some(sum.wrapping_add(index))
+    }
+
+    fn check(&mut self, code: &[u8], state: Context, open: u32) {
         // The memory both start with is what the last instruction left, and a little new.
         for _ in 0..4 {
             let at = pointer(&mut self.random);
@@ -332,19 +368,27 @@ impl Compare {
         let mut native = state;
         self.native.run(code, &mut native);
 
-        let frame = self.guest.frame();
-        for (n, reg) in state.regs.into_iter().enumerate() {
-            frame.set_gpr(n as u8, reg);
-        }
-        frame.set_eflags(state.eflags);
+        self.guest.frame().load(&state);
         self.guest.run(code);
-        let frame = self.guest.frame();
-        let guest = State { regs: std::array::from_fn(|n| frame.gpr(n as u8)), eflags: frame.eflags() & !open };
-        native.eflags &= !open;
-        assert_eq!(guest, native, "{code:02x?} from {state:x?}\n guest {guest:x?}\nnative {native:x?}");
+        let mut guest = self.guest.frame().save();
+        for state in [&mut guest, &mut native] {
+            state.eflags &= !open;
+            // The address and the opcode of the last x87 instruction, and what 32-bit mode does not
+            // know.
+            state.fx.0[6..24].fill(0);
+            state.fx.0[28..32].fill(0);
+            state.fx.0[288..].fill(0);
+        }
+        assert!(
+            (guest.regs, guest.eflags, guest.fx.0) == (native.regs, native.eflags, native.fx.0),
+            "{code:02x?}\n  from {}\n guest {}\nnative {}",
+            show(&state),
+            show(&guest),
+            show(&native)
+        );
         let at = (DATA - CODE) as usize;
         let (guest, native) = (&self.guest.memory()[at..], &self.native.memory()[at..]);
-        assert!(guest == native, "{code:02x?} from {state:x?}: memory");
+        assert!(guest == native, "{code:02x?} from {}: memory", show(&state));
     }
 }
 
@@ -491,6 +535,167 @@ fn programs(compare: &mut Compare) {
     }
 }
 
+/// Numbers of the kinds that matter, as `f32`.
+fn float(random: &mut Random) -> f32 {
+    match random.below(12) {
+        0 => 0.0,
+        1 => -0.0,
+        2 => f32::INFINITY,
+        3 => f32::NAN,
+        4 => f32::from_bits(random.below(0x80_0000)),
+        5 => f32::from_bits(random.next()),
+        6 => random.next() as i32 as f32,
+        _ => (random.next() as i32 as f32) / 65536.0,
+    }
+}
+
+fn floating_point(compare: &mut Compare) {
+    let mmx = (0x60..=0x6B).chain([0x6E, 0x6F, 0x74, 0x75, 0x76, 0x7E, 0x7F]);
+    let mmx = mmx.chain((0xD1..=0xFE).filter(|op| ![0xD4, 0xD6, 0xE6, 0xF0, 0xF4, 0xF7, 0xFB].contains(op)));
+    let mut all: Vec<Form> = mmx.map(two).collect();
+    all.extend([0xD7, 0x50].map(two));
+    all.extend([two(0x70).imm(1), two(0xC2).imm(1), two(0xC4).imm(1), two(0xC5).imm(1), two(0xC6).imm(1)]);
+    for op in 0x71..=0x73 {
+        all.extend([2, 4, 6].into_iter().filter(|&ext| (op, ext) != (0x73, 4)).map(|ext| two(op).ext(ext).imm(1)));
+    }
+    all.extend((0x10..=0x17).chain(0x28..=0x2F).chain(0x51..=0x59).chain(0x5C..=0x5F).map(two));
+    all.extend([two(0xAE).ext(2).modrm(Modrm::MemOnly), two(0xAE).ext(3).modrm(Modrm::MemOnly)]);
+    all.push(two(0x77).plain());
+    for op in 0xD8..=0xDF {
+        all.extend((0..8).map(|ext| one(op).ext(ext)));
+    }
+    let scalar = [0x10, 0x11, 0x2A, 0x2C, 0x2D, 0x51, 0x52, 0x53, 0x58, 0x59, 0x5C, 0x5D, 0x5E, 0x5F, 0xC2];
+    for form in all {
+        let op = form.op[form.op.len() - 1];
+        let x87 = form.op.len() == 1;
+        // Some have only one kind of operand.
+        let to_register = !x87 && matches!(op, 0x50 | 0x71..=0x73 | 0xC5 | 0xD7);
+        let to_memory = !x87 && matches!(op, 0x13 | 0x17 | 0x2B | 0xE7);
+        for prefix in [&[][..], &[0xF3]] {
+            if !prefix.is_empty() && (x87 || !scalar.contains(&op)) {
+                continue;
+            }
+            for _ in 0..200 {
+                let mut state = compare.state();
+                let random = &mut compare.random;
+                for n in 0..8 {
+                    let floats: [u32; 4] = std::array::from_fn(|_| float(random).to_bits());
+                    state.fx.set_xmm(n, floats.iter().fold(0, |all, &float| all << 32 | float as u128));
+                }
+                if form.op != [0x0F, 0xAE] {
+                    // Rounding.
+                    state.fx.set_mxcsr(0x1F80 | random.below(4) << 13);
+                }
+                fill_x87(random, &mut state, x87);
+                let mut code = prefix.to_vec();
+                code.extend(form.op);
+                if to_register {
+                    let reg = form.ext.unwrap_or(random.below(8) as u8);
+                    code.push(0xC0 | reg << 3 | random.below(8) as u8);
+                } else if form.modrm != Modrm::No {
+                    let form = if to_memory { form.modrm(Modrm::MemOnly) } else { form };
+                    operand(random, form, false, &mut state, &mut code);
+                }
+                if form.imm == 1 {
+                    code.push(random.byte() & if op == 0xC2 { 7 } else { 0xFF });
+                }
+                if skipped(&form, &code, prefix.len(), x87) {
+                    continue;
+                }
+                // Where the packed instructions want 16 bytes, the address has to fit.
+                let Some(at) = compare.address(&code[prefix.len() + form.op.len()..], &state) else {
+                    compare.check(&code, state, 0);
+                    continue;
+                };
+                if form.op == [0x0F, 0xAE] {
+                    let value = (compare.random.below(4) << 13 | 0x1F80 | compare.random.below(64)).to_le_bytes();
+                    compare.guest.write(at, &value);
+                    compare.native.write(at, &value);
+                } else if at % 16 != 0 && !x87 && prefix.is_empty() {
+                    continue;
+                } else {
+                    let floats: Vec<u8> = (0..4).flat_map(|_| float(&mut compare.random).to_le_bytes()).collect();
+                    compare.guest.write(at, &floats);
+                    compare.native.write(at, &floats);
+                }
+                compare.check(&code, state, 0);
+            }
+        }
+    }
+    // movq mm1,mm2 and a mask: maskmovq mm1,mm2
+    for _ in 0..200 {
+        let mut state = compare.state();
+        fill_x87(&mut compare.random, &mut state, false);
+        state.regs[7] = pointer(&mut compare.random);
+        compare.check(&[0x0F, 0xF7, 0xCA], state, 0);
+    }
+    // fldcw [ebx]; fld dword [ebx+4]; fld qword [ebx+8]; fdivp; fsincos; fpatan; f2xm1; fstp tbyte [ebx+16]
+    let code = [
+        0xD9, 0x2B, 0xD9, 0x43, 4, 0xDD, 0x43, 8, 0xDE, 0xF9, 0xD9, 0xFB, 0xD9, 0xF3, 0xD9, 0xF0, 0xDB, 0x7B, 16,
+    ];
+    for _ in 0..500 {
+        let mut state = compare.state();
+        let at = DATA + 0x2000;
+        state.regs[3] = at;
+        let random = &mut compare.random;
+        let mut data = (0x7F | random.below(4) << 8 | random.below(4) << 10).to_le_bytes().to_vec();
+        data.extend(float(random).to_le_bytes());
+        data.extend((float(random) as f64 * 1.1).to_le_bytes());
+        compare.guest.write(at, &data);
+        compare.native.write(at, &data);
+        compare.check(&code, state, 0);
+    }
+}
+
+/// The x87 with a few numbers, or for MMX with all registers used.
+fn fill_x87(random: &mut Random, state: &mut Context, x87: bool) {
+    let image = &mut state.fx.0;
+    let used = if x87 { random.below(9) } else { 8 };
+    let control = 0x7F | random.below(4) << 8 | random.below(4) << 10;
+    image[..2].copy_from_slice(&(control as u16).to_le_bytes());
+    let top = if x87 { (8 - used) & 7 } else { 0 };
+    image[2..4].copy_from_slice(&((top << 11) as u16).to_le_bytes());
+    image[4] = (0xFFu32 << (8 - used)) as u8;
+    for n in 0..used as usize {
+        let float = float(random);
+        // As the processor would load it.
+        let mut value = [0u8; 10];
+        unsafe {
+            std::arch::asm!("fld dword ptr [{}]", "fstp tbyte ptr [{}]", in(reg) &float, in(reg) &mut value,
+                out("st(0)") _, out("st(1)") _, out("st(2)") _, out("st(3)") _,
+                out("st(4)") _, out("st(5)") _, out("st(6)") _, out("st(7)") _);
+        }
+        if !x87 {
+            value[..8].copy_from_slice(&(random.next() as u64 | (random.next() as u64) << 32).to_le_bytes());
+            value[8..].fill(0xFF);
+        }
+        image[32 + 16 * n..][..10].copy_from_slice(&value);
+    }
+}
+
+/// Encodings that are no instruction, or that store where the last instruction was.
+fn skipped(form: &Form, code: &[u8], prefix: usize, x87: bool) -> bool {
+    let modrm = code.get(prefix + form.op.len()).copied().unwrap_or(0xC0);
+    let (memory, reg) = (modrm < 0xC0, modrm >> 3 & 7);
+    if !x87 {
+        // MOVHLPS and MOVLHPS are among the registers of MOVLPS and MOVHPS.
+        return false;
+    }
+    match (form.op[0], memory) {
+        (0xD9, true) => matches!(reg, 1 | 4 | 6),
+        (0xDB, true) => matches!(reg, 4 | 6),
+        (0xDD, true) => matches!(reg, 4..=6),
+        (0xD9, false) => matches!(modrm, 0xD1..=0xDF | 0xE2 | 0xE3 | 0xE6 | 0xE7 | 0xEF),
+        (0xDA, false) => modrm >= 0xE0 && modrm != 0xE9,
+        (0xDB, false) => matches!(modrm, 0xE0 | 0xE1 | 0xE4..=0xE7 | 0xF8..),
+        (0xDC, false) => matches!(reg, 2 | 3),
+        (0xDD, false) => matches!(reg, 1 | 6 | 7),
+        (0xDE, false) => reg == 2 || reg == 3 && modrm != 0xD9,
+        (0xDF, false) => reg < 4 || modrm > 0xE0 && reg == 4 || reg == 7,
+        _ => false,
+    }
+}
+
 /// One test, because the processor's own run needs its memory at a fixed address.
 #[test]
 fn like_the_processor() {
@@ -499,4 +704,5 @@ fn like_the_processor() {
     strings(&mut compare);
     divisions(&mut compare);
     programs(&mut compare);
+    floating_point(&mut compare);
 }

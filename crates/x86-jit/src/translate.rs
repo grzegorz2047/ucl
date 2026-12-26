@@ -27,6 +27,7 @@ pub const REASON_LINK: u32 = 1;
 pub const REASON_SYS_OP: u32 = 2;
 /// The same with the opcode and the immediate.
 pub const REASON_EMULATE: u32 = 3;
+pub const REASON_RDTSC: u32 = 4;
 
 /// What the host's registers need to be the guest's when an instruction faults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,6 +79,8 @@ pub struct Common {
 pub struct Env<'a> {
     pub membase: *const u8,
     pub fs_base: u32,
+    pub idt_base: u32,
+    pub idt_limit: u16,
     /// The host address the code goes to, and the offset it has in the code buffer.
     pub at: usize,
     pub offset: u32,
@@ -115,10 +118,8 @@ pub fn common(asm: &mut Asm) -> (usize, Common) {
     asm.op(wide(0x89), RSP, field!(host_rsp));
     asm.op(wide(0x8B), R15, field!(membase));
     asm.op(0x0FAE, 3, field!(host_mxcsr));
-    asm.op(0x0FAE, 2, field!(mxcsr));
-    for n in 0..8 {
-        asm.op(0x0F28, n, HostMem::at(R13, offset_of!(Frame, xmm) as i32 + 16 * n as i32));
-    }
+    asm.op(0xD9, 7, field!(host_fcw));
+    asm.op(wide(0x0FAE), 1, field!(fx));
     asm.op(0xFF, 6, field!(eflags));
     asm.bytes(&[0x9D]);
     for n in 0..8 {
@@ -132,12 +133,11 @@ pub fn common(asm: &mut Asm) -> (usize, Common) {
     }
     asm.bytes(&[0x9C]);
     asm.op(0x8F, 0, field!(eflags));
-    for n in 0..8 {
-        asm.op(0x0F29, n, HostMem::at(R13, offset_of!(Frame, xmm) as i32 + 16 * n as i32));
-    }
-    asm.op(0x0FAE, 3, field!(mxcsr));
+    asm.op(wide(0x0FAE), 0, field!(fx));
     let back = asm.here();
-    asm.bytes(&[0xFC]);
+    // CLD, FNINIT: what a called function may count on.
+    asm.bytes(&[0xFC, 0xDB, 0xE3]);
+    asm.op(0xD9, 5, field!(host_fcw));
     asm.op(0x0FAE, 2, field!(host_mxcsr));
     for reg in SAVED.into_iter().rev() {
         asm.op_reg(0x58, reg);
@@ -386,7 +386,7 @@ impl Translator<'_> {
         }
     }
 
-    /// The same for a byte register.
+    /// The same for a register whose number stays: a byte register, or one of the x87, MMX or SSE.
     fn rm8(&mut self, inst: &Inst) -> HostRm {
         match inst.rm {
             Some(Rm::Reg(reg)) => HostRm::Reg(reg),
@@ -552,6 +552,12 @@ impl Translator<'_> {
                 }
             }
             0x90 => {}
+            0x9B | 0x0F77 => self.asm.op_reg(Op::from(inst.op), 0),
+            // The operand is memory or a register of the x87.
+            0xD8..=0xDF => {
+                let rm = self.rm8(inst);
+                self.asm.op(op, inst.reg, rm);
+            }
             0x91..=0x97 => {
                 self.asm.op(Op { op: 0x87, ..op }, EAX, HostRm::Reg(gpr(inst.op as u8 & 7)))
             }
@@ -663,6 +669,13 @@ impl Translator<'_> {
             0x0F00 if inst.reg == 2 => return self.sys_op(SysOp::Lldt, inst.len),
             0x0F00 if inst.reg == 3 => return self.sys_op(SysOp::Ltr, inst.len),
             0x0F01 if inst.reg == 6 => return self.sys_op(SysOp::Lmsw, inst.len),
+            // SIDT
+            0x0F01 if inst.reg == 1 && inst.mem().is_some() => {
+                let HostRm::Mem(to) = self.rm(inst) else { unreachable!() };
+                self.asm.op(Op { op16: true, ..0xC7.into() }, 0, to);
+                self.asm.imm(self.env.idt_limit as u32, 2);
+                self.asm.store_imm(HostMem { disp: to.disp + 2, ..to }, self.env.idt_base);
+            }
             0x0F01 if inst.mem().is_some() => {
                 let op = match inst.reg {
                     2 => SysOp::Lgdt,
@@ -679,6 +692,11 @@ impl Translator<'_> {
             0x0F20 | 0x0F22 => return self.sys_op(SysOp::MovCr, inst.len),
             0x0F21 | 0x0F23 => return self.sys_op(SysOp::MovDr, inst.len),
             0x0F30 => return self.sys_op(SysOp::Wrmsr, inst.len),
+            0x0F31 => {
+                self.asm.store_imm(field!(eip), self.eip.wrapping_add(inst.len as u32));
+                self.leave(REASON_RDTSC);
+                return Next::End;
+            }
             0x0F32 => return self.sys_op(SysOp::Rdmsr, inst.len),
             0x0F33 => return self.sys_op(SysOp::Rdpmc, inst.len),
             0x0FA2 => return self.sys_op(SysOp::Cpuid, inst.len),
@@ -698,8 +716,47 @@ impl Translator<'_> {
             0x0FC8..=0x0FCF => {
                 self.asm.op_reg(Op { op: 0x0FC8, ..op }, gpr(inst.op as u8 & 7))
             }
+            0x0F10..=0x0FFF => return self.vector(inst, op),
             _ => return unknown(self),
         }
+        Next::Inst
+    }
+
+    /// MMX and SSE. An operand size prefix or F2 makes them SSE2, which the Xbox does not have.
+    fn vector(&mut self, inst: &Inst, op: Op) -> Next {
+        let op = Op { rep: inst.rep, ..op };
+        // Which of the two operands are general registers.
+        let (reg, rm) = match (inst.op, inst.rep) {
+            (0x0F10 | 0x0F11 | 0x0F51..=0x0F53 | 0x0F58 | 0x0F59 | 0x0F5C..=0x0F5F | 0x0FC2, 0xF3) => (false, false),
+            (0x0F2A, 0xF3) => (false, true),
+            (0x0F2C | 0x0F2D, 0xF3) => (true, false),
+            (0x0F10..=0x0F17 | 0x0F28..=0x0F2F | 0x0F51..=0x0F59 | 0x0F5C..=0x0F5F, 0) => (false, false),
+            (0x0F60..=0x0F6B | 0x0F6F..=0x0F76 | 0x0F7F | 0x0FC2 | 0x0FC6, 0) => (false, false),
+            (0x0F6E | 0x0F7E | 0x0FC4, 0) => (false, true),
+            (0x0F50 | 0x0FC5 | 0x0FD7, 0) => (true, false),
+            (0x0FD1..=0x0FD3 | 0x0FD5 | 0x0FD8..=0x0FE5 | 0x0FE7..=0x0FEF, 0) => (false, false),
+            (0x0FF1..=0x0FF3 | 0x0FF5 | 0x0FF6 | 0x0FF8..=0x0FFA | 0x0FFC..=0x0FFE, 0) => (false, false),
+            // MASKMOVQ stores to where EDI points.
+            (0x0FF7, 0) if !inst.addr16 && !inst.fs && !inst.op16 => {
+                let Some(Rm::Reg(mask)) = inst.rm else { return self.sys_op(SysOp::Other, inst.len) };
+                self.asm.op(wide(0x8D), EDI, HostMem::indexed(EDI, R15, 0));
+                self.site(Fix::Pointers { esi: false, edi: true });
+                self.asm.op(op, inst.reg, HostRm::Reg(mask));
+                self.site(Fix::None);
+                self.asm.op(wide(0x8B), R11, field!(minus_membase));
+                self.asm.lea(EDI, HostMem::indexed(EDI, R11, 0));
+                return Next::Inst;
+            }
+            // FXSAVE, FXRSTOR, LDMXCSR, STMXCSR, and SFENCE among the registers.
+            (0x0FAE, 0) if (inst.reg < 4) == inst.mem().is_some() && matches!(inst.reg, 0..=3 | 7) => (false, false),
+            _ => return self.sys_op(SysOp::Other, inst.len),
+        };
+        if inst.op16 {
+            return self.sys_op(SysOp::Other, inst.len);
+        }
+        let from = if rm { self.rm(inst) } else { self.rm8(inst) };
+        self.asm.op(op, if reg { gpr(inst.reg) } else { inst.reg }, from);
+        self.imm(inst);
         Next::Inst
     }
 

@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use x86_jit::{SysOp, EAX, EBX, ECX, EDI, EDX, ESP};
+use x86_jit::{Context, SysOp, EAX, EBX, ECX, EDI, EDX, ESP};
 
 #[test]
 fn system_operations_stop_at_the_instruction() {
@@ -258,4 +258,105 @@ fn a_string_stops_where_memory_ends() {
     let (regs, eip, _) = fault(&mut guest, &[0xF3, 0xAA]);
     assert_eq!((regs[1], regs[7], eip), (90, end, CODE));
     assert_eq!(guest.read(end - 4), 0x7777_7777);
+}
+
+#[test]
+fn threads_have_their_own_registers() {
+    let mut guest = Guest::new();
+    guest.write(DATA, &1.5f32.to_le_bytes());
+    guest.write(DATA + 4, &2.5f32.to_le_bytes());
+    // Both threads: fadd dword [ebx]; addss xmm1,[ebx]; cli; fstp dword [ebx+8]; movss [ebx+12],xmm1
+    let code = [
+        0xD8, 0x03, 0xF3, 0x0F, 0x58, 0x0B, 0xFA, 0xD9, 0x5B, 8, 0xF3, 0x0F, 0x11, 0x4B, 12,
+    ];
+    let hlt = CODE + code.len() as u32;
+    let mut threads = [DATA, DATA + 0x100].map(|data| {
+        let mut context = Context::new(CODE, STACK);
+        context.regs[EBX as usize] = data;
+        context
+    });
+    guest.write(DATA + 0x100, &10f32.to_le_bytes());
+    let mut now = 0;
+    // 2.0 on both stacks to begin with: fld1; fadd st0,st0 by hand
+    for context in &mut threads {
+        context.fx.0[2..4].copy_from_slice(&(7u16 << 11).to_le_bytes());
+        context.fx.0[4] = 0x80;
+        context.fx.0[32..42].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0x40]);
+    }
+    threads[1].fx.0[40] = 1;
+    guest.frame().load(&threads[0]);
+    guest.calls.on_call = Some(Box::new(move |frame, op, len| {
+        match op {
+            // At the CLI of each: on with the other.
+            SysOp::Cli => {
+                frame.set_eip(frame.eip() + len);
+                threads[now] = frame.save();
+                now ^= 1;
+                frame.load(&threads[now]);
+            }
+            // The first thread is done.
+            SysOp::Sti => frame.load(&threads[now ^ 1]),
+            _ => return false,
+        }
+        true
+    }));
+    guest.write(CODE, &code);
+    guest.write(hlt, &[HLT]);
+    unsafe { guest.cpu.run() }.unwrap();
+    let value = |guest: &mut Guest, at| f32::from_bits(guest.read(at));
+    // The first came back at its FSTP; the second waits behind its CLI.
+    assert_eq!((value(&mut guest, DATA + 8), value(&mut guest, DATA + 12)), (3.5, 1.5));
+    assert_eq!(guest.read(DATA + 0x108), 0);
+    // An empty x87 again.
+    assert_eq!(guest.frame().save().fx.0[4], 0);
+}
+
+#[test]
+fn a_fault_shows_the_vector_registers() {
+    let mut guest = Guest::new();
+    guest.write(DATA, &[7; 16]);
+    let cpu = &raw const guest.cpu;
+    on_fault(Box::new(move |context| unsafe {
+        let Some(frame) = (*cpu).fault_frame(context) else { return false };
+        let state = (*frame).save();
+        assert_eq!(state.fx.xmm(7), u128::from_le_bytes([7; 16]));
+        assert_eq!(state.fx.mxcsr(), 0x3F80);
+        (*frame).set_gpr(EBX, DATA);
+        (*cpu).fault_resume(context);
+        true
+    }));
+    guest.write(DATA + 0x20, &0x3F80u32.to_le_bytes());
+    // mov ebx,40000000h; ldmxcsr [DATA+20h]; movups xmm7,[DATA]; movaps xmm6,[ebx]
+    let mut code = vec![0xBB, 0, 0, 0, 0x40, 0x0F, 0xAE, 0x15];
+    code.extend((DATA + 0x20).to_le_bytes());
+    code.extend([0x0F, 0x10, 0x3D]);
+    code.extend(DATA.to_le_bytes());
+    code.extend([0x0F, 0x28, 0x33]);
+    guest.run(&code);
+    assert_eq!(guest.frame().save().fx.xmm(6), u128::from_le_bytes([7; 16]));
+}
+
+#[test]
+fn time_passes_as_fast_as_on_the_console() {
+    let mut guest = Guest::new();
+    let time = |guest: &mut Guest| {
+        guest.run(&[0x0F, 0x31]);
+        (guest.frame().gpr(EDX) as u64) << 32 | guest.frame().gpr(EAX) as u64
+    };
+    let start = time(&mut guest);
+    let host = std::time::Instant::now();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    let ticks = time(&mut guest) - start;
+    let expected = host.elapsed().as_secs_f64() * 733_333_333.0;
+    assert!((ticks as f64 / expected - 1.0).abs() < 0.05, "{ticks} and not {expected}");
+}
+
+#[test]
+fn sidt() {
+    let mut guest = Guest::new();
+    // sidt [DATA+2]
+    let mut code = vec![0x0F, 0x01, 0x0D];
+    code.extend((DATA + 2).to_le_bytes());
+    guest.run(&code);
+    assert_eq!((guest.read(DATA), guest.read(DATA + 4)), (0x07FF_0000, 0x8003_4567));
 }

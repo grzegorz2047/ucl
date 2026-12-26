@@ -3,7 +3,7 @@
 
 use std::ffi::c_void;
 
-use x86_jit::{Config, Cpu, Frame, SysOp};
+use x86_jit::{Config, Context, Cpu, Frame, Fx, SysOp};
 
 /// Where the guest's code and data lie. The processor's own run has them at the same address.
 pub const CODE: u32 = 0x1000_0000;
@@ -177,6 +177,8 @@ impl Guest {
         let cpu = Cpu::new(Config {
             membase: base,
             fs_base: FS,
+            idt_base: 0x8003_4567,
+            idt_limit: 0x7FF,
             sys_op,
             hooked: Some(hooked),
             readable: Some(readable),
@@ -214,13 +216,6 @@ impl Guest {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(C)]
-pub struct State {
-    pub regs: [u32; 8],
-    pub eflags: u32,
-}
-
 /// The processor itself, in 32-bit mode. One at a time, as it has a fixed address.
 pub struct Native;
 
@@ -228,6 +223,8 @@ pub struct Native;
 const NATIVE_STATE: u32 = CODE + 0xF000;
 const NATIVE_RSP: u32 = NATIVE_STATE + 0x40;
 const NATIVE_TARGET: u32 = NATIVE_STATE + 0x48;
+const NATIVE_FX: u32 = NATIVE_STATE + 0x400;
+const NATIVE_HOST_FX: u32 = NATIVE_STATE + 0x600;
 const NATIVE_ENTER: u32 = NATIVE_STATE + 0x100;
 const NATIVE_LEAVE: u32 = NATIVE_STATE + 0x200;
 
@@ -242,6 +239,8 @@ impl Native {
         };
         let mut enter = vec![0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57];
         enter.extend(absolute(&[0x48, 0x89], 4, NATIVE_RSP));
+        enter.extend(absolute(&[0x48, 0x0F, 0xAE], 0, NATIVE_HOST_FX));
+        enter.extend(absolute(&[0x0F, 0xAE], 1, NATIVE_FX));
         enter.extend(absolute(&[0xFF], 6, NATIVE_STATE + 32));
         enter.push(0x9D);
         // Linux leaves DS and ES empty, which only 64-bit mode allows. mov eax,2Bh; mov ds,eax; mov es,eax
@@ -257,6 +256,8 @@ impl Native {
         leave.extend(absolute(&[0x48, 0x8B], 4, NATIVE_RSP));
         leave.push(0x9C);
         leave.extend(absolute(&[0x8F], 0, NATIVE_STATE + 32));
+        leave.extend(absolute(&[0x0F, 0xAE], 0, NATIVE_FX));
+        leave.extend(absolute(&[0x48, 0x0F, 0xAE], 1, NATIVE_HOST_FX));
         leave.extend([0xFC, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3]);
 
         let mut native = Self;
@@ -278,19 +279,27 @@ impl Native {
     }
 
     /// Runs `code` from `CODE` on up to its end.
-    pub fn run(&mut self, code: &[u8], state: &mut State) {
+    pub fn run(&mut self, code: &[u8], state: &mut Context) {
         self.write(CODE, code);
         let mut back = vec![0xEA];
         back.extend(NATIVE_LEAVE.to_le_bytes());
         back.extend([0x33, 0]);
         self.write(CODE + code.len() as u32, &back);
         unsafe {
-            let shared = NATIVE_STATE as usize as *mut State;
+            let shared = NATIVE_STATE as usize as *mut [u32; 9];
+            let fx = NATIVE_FX as usize as *mut Fx;
             // PUSH takes eight bytes; the four behind the flags are not used.
-            shared.write_volatile(*state);
+            let mut out = [0; 9];
+            out[..8].copy_from_slice(&state.regs);
+            out[8] = state.eflags;
+            shared.write_volatile(out);
+            fx.write_volatile(state.fx);
             let enter: unsafe extern "sysv64" fn() = std::mem::transmute(NATIVE_ENTER as usize);
             enter();
-            *state = shared.read_volatile();
+            let back = shared.read_volatile();
+            state.regs.copy_from_slice(&back[..8]);
+            state.eflags = back[8];
+            state.fx = fx.read_volatile();
         }
     }
 }
