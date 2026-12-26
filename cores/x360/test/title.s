@@ -111,6 +111,7 @@ security_end:
         .endm
 image:
         .ascii "MZ"
+        short_le 0x90                   # (Xenia knows an image it has read well by this)
         .org image + 0x3C
         long_le 0x40
         .ascii "PE\0\0"
