@@ -986,8 +986,8 @@ unsafe extern "system" fn cpp_exception_logger(info: *mut EXCEPTION_POINTERS) ->
     // title's handlers – a title whose own crash filter ends the process leaves no other trace
     if rec.ExceptionCode != THREAD_NAME && rec.ExceptionCode != CPP {
         static N: AtomicUsize = AtomicUsize::new(0);
-        if trace_faults() && N.fetch_add(1, Ordering::Relaxed) < 64 {
-            let c = &*(*info).ContextRecord;
+        let c = &*(*info).ContextRecord;
+        if trace_faults() && !crate::hle::d3d11x::is_guarded_read(c.Rip as usize) && N.fetch_add(1, Ordering::Relaxed) < 64 {
             let code = rec.ExceptionCode as u32;
             let detail = if code == 0xC000_0005 && rec.NumberParameters >= 2 {
                 let op = match rec.ExceptionInformation[0] {

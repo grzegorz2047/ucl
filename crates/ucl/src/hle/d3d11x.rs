@@ -14,6 +14,7 @@
 #![allow(non_snake_case, non_camel_case_types, dead_code)]
 
 mod constant_ring;
+pub(crate) use constant_ring::is_guarded_read;
 mod esram;
 mod export_skip;
 mod flat_views;
@@ -845,9 +846,15 @@ unsafe fn readable_run(p: *const c_void, need: usize) -> usize {
 
 /// Readable bytes at `p` for a caller that uses at most `need` of them. `VirtualQuery` walks
 /// all pages up to the end of a uniform region, which takes milliseconds in the 512 MB of
-/// guest memory of an emulator, so ask it only if the pages themselves don't answer.
+/// guest memory of an emulator, so ask it only if the pages themselves don't answer. A title
+/// with such memory asks more than a thousand times a frame, so there a read of each page answers. Not where a
+/// read could commit a page that is committed on first use.
 unsafe fn readable_cpu_prefix(p: *const c_void, need: usize) -> usize {
     memexport::before_cpu_read(p as usize, need);
+    let can_touch = crate::hle::kernelx::era32::active() && !crate::hle::kernelx::lazy::in_use();
+    if can_touch && constant_ring::touch_guest(p as usize, need) {
+        return need;
+    }
     // PAGE_READONLY, READWRITE, WRITECOPY and their executable forms.
     if resident_pages(p, need, 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80) { need } else { readable_run(p, need) }
 }
