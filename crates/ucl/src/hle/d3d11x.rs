@@ -6581,7 +6581,7 @@ unsafe fn upload_and_bind_ce_inline_vb(
             bind_ce_vb(v2, inner, slot, buf, stride);
             return true;
         }
-        if let Some(span) = memexport::find_gpu_span(this, va, req_len) {
+        if let Some(span) = memexport::find_gpu_span(this, va, req_len, false) {
             if upload_and_bind_ce_gpu_vb(this, inner, slot, span, req_len, stride, endian_swap) {
                 return true;
             }
@@ -7272,10 +7272,33 @@ unsafe fn get_or_create_raw_gcn_srv(
                 && !has_pending_gpu_resident_uav(pc_dev as usize, va, plan.need_bytes)
                 && with_ce_uav_shadow(va, plan.need_bytes, |_| ()).is_none()
             {
-                if let Some(span) = memexport::find_gpu_span(this, va, plan.need_bytes) {
+                // `find_gpu_span` compares all bytes of a compute output that has landed. A watch
+                // saves that for one that many draws use.
+                let made = cache.lock().unwrap().map.get(&key).filter(|e| e.export_src.2 != 0)
+                    .map(|e| (e.pc_srv, e.export_src, e.clean_hits));
+                let landed = made.filter(|m| memexport::output_current(this, va, plan.need_bytes, m.1));
+                if let Some((srv, src, _)) = landed {
+                    // Asked after `output_current`: what lands in between ends the watch.
+                    if cache.lock().unwrap().map.get(&key).filter(|e| e.export_src == src)
+                        .and_then(|e| e.watch_token.as_ref()).is_some_and(|t| tex_watch::is_clean(t, guest_bytes_hash))
+                    {
+                        return srv as *mut c_void;
+                    }
+                }
+                // Armed before the comparison, so no write can fall between the two.
+                let token = landed
+                    .filter(|m| m.2 >= 8 && m.2.is_power_of_two())
+                    .and_then(|_| tex_watch::arm_range(va, plan.need_bytes, guest_bytes_hash));
+                if let Some(span) = memexport::find_gpu_span(this, va, plan.need_bytes, true) {
                     if let Some(srv) = try_raw_gcn_tex_srv_from_export(
                         pc_dev, inner, cache, key, span, plan, dxgi_fmt, width, height, eff_endian,
                     ) {
+                        if let Some((_, src, hits)) = landed {
+                            if let Some(e) = cache.lock().unwrap().map.get_mut(&key).filter(|e| e.export_src == src) {
+                                e.watch_token = token;
+                                e.clean_hits = hits.saturating_add(1);
+                            }
+                        }
                         return srv;
                     }
                 }
@@ -8149,7 +8172,7 @@ unsafe fn get_or_create_raw_gcn_buf_srv_in(
         && !has_pending_gpu_resident_uav(pc_dev as usize, va, gpu_len)
         && with_ce_uav_shadow(va, gpu_len, |_| ()).is_none()
     {
-        if let Some(span) = memexport::find_gpu_span(this, va, gpu_len) {
+        if let Some(span) = memexport::find_gpu_span(this, va, gpu_len, false) {
             if let Some(pc_srv) = try_raw_gcn_buf_srv_from_export(
                 pc_dev,
                 inner,
@@ -11728,7 +11751,11 @@ unsafe extern "system" fn ctx_map(
         STAT_MAP_OK.fetch_add(1, Ordering::Relaxed);
         return S_OK;
     }
-    memexport::flush_all(this);
+    if matches!(map_type, 4 | 5) {
+        memexport::flush_views(this);
+    } else {
+        memexport::flush_all(this);
+    }
     let inner = ctx_inner(this);
     let pc_flags = map_flags & 0x0010_0000; // only D3D11_MAP_FLAG_DO_NOT_WAIT is valid on PC
     if pc_flags & 0x0010_0000 != 0 {
@@ -12196,7 +12223,8 @@ unsafe extern "system" fn ctx_clear_state(this: *mut c_void) {
         // without emitting a ClearState that would wipe the immediate context on ExecuteCommandList.
         return;
     }
-    memexport::flush_all(this);
+    memexport::flush_views(this);
+    memexport::flushed(this);
     let inner = ctx_inner(this);
     if (*(this as *const D3D11ContextXObj)).abi_v2 == 1 {
         let v2 = &mut *(this as *mut D3D11ContextXV2Obj);
