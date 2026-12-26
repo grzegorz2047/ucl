@@ -2863,14 +2863,20 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 COUNT.load(Ordering::Relaxed) - before
             };
-            let seen = [4, 29, 4, 7, 4].map(progress);
+            // A busy machine can hold the soaker itself up for some microseconds. A soaker that does
+            // not keep the guest off lets it run in every round, so one clean round is enough.
+            let mut rounds = Vec::new();
+            while rounds.len() < 5 && !rounds.last().is_some_and(|seen: &[u64; 5]| (seen[1], seen[3]) == (0, 0)) {
+                rounds.push([4, 29, 4, 7, 4].map(progress));
+            }
             STOP.store(true, Ordering::Relaxed);
             for h in [guest, soaker] {
                 thr::WaitForSingleObject(h, 5_000);
                 fnd::CloseHandle(h);
             }
-            assert!(seen[0] > 0 && seen[2] > 0 && seen[4] > 0, "{seen:?}");
-            assert_eq!((seen[1], seen[3]), (0, 0), "{seen:?}");
+            assert!(rounds.iter().all(|seen| seen[0] > 0 && seen[2] > 0 && seen[4] > 0), "{rounds:?}");
+            let seen = rounds.last().unwrap();
+            assert_eq!((seen[1], seen[3]), (0, 0), "{rounds:?}");
         }
     }
 

@@ -1385,6 +1385,8 @@ mod tests {
         assert!(!parse_end_small_tex(Some("FALSE")));
         assert!(!parse_end_small_tex(Some(" 0 ")));
 
+        // (before the switches: other tests under the lock read them)
+        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _defer_on = crate::hle::d3d12x::small_tex::enable_defer_for_test();
         {
             let _end_on = enable_end_small_tex_for_test();
@@ -1395,7 +1397,6 @@ mod tests {
             assert!(!end_small_tex_enabled());
         }
         // `may_end_with` disables only `prefer_small_tex` when `allow_small_tex` is false.
-        let _lock = VRAM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Ok(dev) = crate::gpu::recomp::runner::device() else {
             crate::gpu::recomp::runner::skip_test("no GPU for ucl_end_small_tex test");
             return;
@@ -1492,6 +1493,7 @@ mod tests {
         DEFERRED_LIVE_COUNT.fetch_add(1, Ordering::Relaxed);
 
         put(true, false, D3D12_RESOURCE_FLAG_NONE);
+        let _end_small_tex_off = disable_end_small_tex_for_test();
         TEST_ENABLED_OVERRIDE.store(1, Ordering::Relaxed);
         assert!(!tracks_srvs_of(placeholder));
         let _on = enable_for_test();
