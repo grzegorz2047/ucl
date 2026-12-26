@@ -30,6 +30,7 @@
 #include "kinect/kinect.h"
 #include "kinect/picture.h"
 #include "kinect/player.h"
+#include "kinect/stand_in.h"
 #include "ucl_embed.h"
 #include "xenia/base/cvar.h"
 #include "xenia/base/logging.h"
@@ -38,12 +39,16 @@
 #include "xenia/cpu/processor.h"
 #include "xenia/cpu/raw_module.h"
 #include "xenia/cpu/xex_module.h"
+#include "xenia/emulator.h"
 #include "xenia/kernel/kernel_state.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
 #include "xenia/kernel/xam/xam_private.h"
 #include "xenia/kernel/xboxkrnl/xboxkrnl_private.h"
 #include "xenia/kernel/xthread.h"
+#include "xenia/ui/imgui_host_notification.h"
+#include "xenia/ui/window.h"
+#include "xenia/ui/windowed_app_context.h"
 #include "xenia/xbox.h"
 
 DEFINE_bool(kinect_with_controller, false,
@@ -145,6 +150,18 @@ Frame PhonePose(Clock::time_point now) {
   frame.tracked = pose.tracked && age <= kPoseLifetime;
   frame.received = now - age;
   return frame;
+}
+
+bool BothSticksPressed() {
+  constexpr uint16_t kSticks = 0x40 | 0x80;
+  for (uint32_t index = 0; embed::host && index < 4; ++index) {
+    UclPad pad = {};
+    embed::host->pad(embed::host->user, index, &pad);
+    if (pad.connected && (pad.buttons & kSticks) == kSticks) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // --- The camera ---
@@ -530,6 +547,8 @@ struct Title {
   std::mutex skeleton_mutex;
   const Clock::time_point start = Clock::now();
   int64_t delivered_period = -1;
+  // The title has got a skeleton frame.
+  std::atomic<bool> delivered{false};
   TrackingId tracking_id;
   // What the identity callback was last told.
   uint32_t told_callback = 0, told_body = 0, told_user = kNoUser;
@@ -540,12 +559,41 @@ struct Title {
   Frame CurrentBody() {
     std::lock_guard lock(body_mutex_);
     const auto now = Clock::now();
-    return body_.Update(PhonePose(now), now);
+    const Frame body =
+        stand_in_.Apply(body_.Update(PhonePose(now), now), BothSticksPressed(), now);
+    if (body.stand_in != standing_in_) {
+      standing_in_ = body.stand_in;
+      XELOGI("Kinect: {}", standing_in_ ? "both sticks are pressed, the last body is back"
+                                        : "the last body is gone again");
+    }
+    if (body.tracked) {
+      told_lost_ = false;
+    } else if (!told_lost_ && delivered && stand_in_.Lost(now)) {
+      told_lost_ = true;
+      TellLost();
+    }
+    return body;
   }
 
  private:
+  void TellLost() {
+    auto* emulator = kernel->emulator();
+    auto* window = emulator->display_window();
+    auto* drawer = emulator->imgui_drawer();
+    if (!window || !drawer) {
+      return;
+    }
+    window->app_context().CallInUIThread([drawer] {
+      new xe::ui::HostNotificationWindow(
+          drawer, "The phone does not see you",
+          "Step back until it sees all of you, or hold both sticks of a controller to go on.", 0);
+    });
+  }
+
   std::mutex body_mutex_;
   Body body_;
+  StandIn stand_in_;
+  bool standing_in_ = false, told_lost_ = false;
 };
 
 std::mutex g_title_mutex;
@@ -732,6 +780,7 @@ X_HRESULT NextSkeleton(Title& title, uint32_t wait_ms, uint32_t frame_ptr) {
     lock.lock();
   }
   title.delivered_period = period;
+  title.delivered = true;
 
   const Frame body = title.CurrentBody();
   const auto now = Clock::now();
@@ -1003,8 +1052,7 @@ Identity PlayerInView(KernelState* kernel) {
   if (!title) {
     return {};
   }
-  const auto now = Clock::now();
-  return title->player.Now(PhonePose(now), SignedIn(kernel), now);
+  return title->player.Now(title->CurrentBody(), SignedIn(kernel), Clock::now());
 }
 
 void OnLibraryStart(KernelState* kernel) {

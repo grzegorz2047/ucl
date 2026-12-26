@@ -42,6 +42,8 @@ struct Frame {
   // Another one each time the phone starts its camera.
   uint32_t session = 0;
   bool tracked = false;
+  // Not what the phone sees now, see stand_in.h.
+  bool stand_in = false;
   Clock::time_point received{};
 };
 
