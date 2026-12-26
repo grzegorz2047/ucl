@@ -1,0 +1,23 @@
+# Built for ucl_xbox.dll only (../CMakeLists.txt), so it is not a member of UCL's workspace.
+[package]
+name = "ucl-xbox-cpu"
+description = "crates/x86-jit behind the processor interface of hakuX"
+version = "0.0.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[lib]
+name = "ucl_xbox_cpu"
+crate-type = ["staticlib"]
+
+[dependencies]
+x86-jit = { path = "../../../crates/x86-jit" }
+
+# A panic must not cross into C.
+[profile.release]
+panic = "abort"
+
+[profile.dev]
+panic = "abort"
+
+[workspace]
