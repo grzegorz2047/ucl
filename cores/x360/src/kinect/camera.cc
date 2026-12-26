@@ -1070,6 +1070,7 @@ dword_result_t PsCamDeviceRequest_entry(dword_t request_ptr) {
         return X_STATUS_UNSUCCESSFUL;
       }
       title->camera_open = true;
+      XELOGI("Kinect: the title opened its camera");
     }
   }
   return title->camera.Request(request_ptr);
