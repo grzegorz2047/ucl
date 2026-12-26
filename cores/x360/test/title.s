@@ -63,11 +63,15 @@ imports_table:
         \what ExCreateThread, 0x0D
         \what HalReturnToFirmware, 0x28
         \what KeDelayExecutionThread, 0x5A
+        \what KeSetTimerEx, 0xA7
+        \what KeWaitForSingleObject, 0xB0
         \what MmAllocatePhysicalMemoryEx, 0xBA
         \what MmGetPhysicalAddress, 0xBE
         \what NtClose, 0xCF
         \what NtCreateFile, 0xD2
         \what NtReadFile, 0xF0
+        \what NtResumeThread, 0xF5
+        \what NtSuspendThread, 0xFC
         \what NtWaitForSingleObjectEx, 0xFD
         \what VdEnableRingBufferRPtrWriteBack, 0x1B6
         \what VdInitializeRingBuffer, 0x1C3
@@ -245,6 +249,64 @@ entry:
         lwz 6, thread_got - data(31)
         say "thread %x (0), wait %x (0), it got %d (1234)"
 
+        # a thread that suspends itself, which this one ends after 3 frames
+        addi 3, 31, thread_handle - data
+        lis 4, 1
+        li 5, 0
+        li 6, 0
+        la 7, sleeper
+        li 8, 4321
+        li 9, 1                         # suspended, so that it finds its handle
+        bl ExCreateThread
+        lwz 3, thread_handle - data(31)
+        li 4, 0
+        bl NtResumeThread
+        li 30, 3
+1:      li 3, 1
+        li 4, 0
+        la 5, delay
+        bl KeDelayExecutionThread
+        addic. 30, 30, -1
+        bne 1b
+        lwz 29, thread_got - data(31)
+        lwz 3, thread_handle - data(31)
+        addi 4, 31, scratch - data
+        bl NtResumeThread
+        lwz 3, thread_handle - data(31)
+        li 4, 1
+        li 5, 0
+        addi 6, 31, second - data
+        bl NtWaitForSingleObjectEx
+        mr 6, 3
+        lwz 4, scratch - data(31)
+        mr 5, 29
+        lwz 7, thread_got - data(31)
+        say "suspended %d (1), it got %d (1234), wait %x (0), now %d (4321)"
+
+        # a timer in its own memory, and the routine that goes with it
+        addi 3, 31, timer - data
+        lis 4, -2                       # in 13 ms
+        li 5, 0
+        addi 6, 31, dpc - data
+        bl KeSetTimerEx
+        mr 30, 3
+        addi 3, 31, timer - data
+        li 4, 3
+        li 5, 1
+        li 6, 0
+        addi 7, 31, second - data
+        bl KeWaitForSingleObject
+        mr 29, 3
+        li 3, 1
+        li 4, 0
+        la 5, delay
+        bl KeDelayExecutionThread
+        mr 4, 30
+        mr 5, 29
+        lwz 6, dpc_got - data(31)
+        lwz 7, timer + 4 - data(31)
+        say "timer %d (0), wait %x (0), its routine got %d (5678), signal %d (0)"
+
         # the picture: red to the right, green downwards, blue in squares
         li 3, 0
         lis 4, (WIDTH * HEIGHT * 4 + 0xFFFF) >> 16
@@ -352,6 +414,29 @@ thread:                                 # (context)
         li 3, 0
         blr
 
+sleeper:                                # (context)
+        mflr 12
+        stw 12, -8(1)
+        stwu 1, -0x80(1)
+        stw 3, 0x70(1)
+        la 4, thread_handle
+        lwz 3, 0(4)
+        li 4, 0
+        bl NtSuspendThread
+        lwz 3, 0x70(1)
+        la 4, thread_got
+        stw 3, 0(4)
+        li 3, 0
+        addi 1, 1, 0x80
+        lwz 12, -8(1)
+        mtlr 12
+        blr
+
+timer_routine:                          # (dpc, context, the time)
+        la 3, dpc_got
+        stw 4, 0(3)
+        blr
+
         .balign 16
         functions import_thunks
 
@@ -366,6 +451,12 @@ zero:   .double 0
 one:    .double 1
 million: .double 1000000
 delay:  .quad -166667                   # a frame, in units of 100 ns
+second: .quad -10000000
+timer:  .byte 9, 0, 10, 0               # lets one waiter through each time
+        .fill 0x24, 1, 0
+dpc:    .short 19, 0
+        .long 0, 0, timer_routine, 5678, 0, 0
+dpc_got: .long 0
 file_object: .long 0xFFFFFFFD, file_name, 0x40
 file_name: .short file_name_end - file_path, file_name_end - file_path + 1
         .long file_path
