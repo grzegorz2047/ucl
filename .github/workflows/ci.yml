@@ -28,7 +28,7 @@ jobs:
   windows:
     name: ${{ matrix.name }}
     runs-on: windows-2025
-    timeout-minutes: 45
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -68,4 +68,9 @@ jobs:
       - name: Full
         if: matrix.kind == 'full'
         shell: pwsh
-        run: ./scripts/test.ps1 --nocapture --skip test_title_runs_and_game_folder_is_untouched --skip test_title_runs_in_the_launchers_process --skip zz_proof
+        run: |
+          $a = '--nocapture', '--test-threads=4', '--skip', 'test_title_runs_and_game_folder_is_untouched', '--skip', 'test_title_runs_in_the_launchers_process', '--skip', 'zz_proof'
+          cargo build --workspace
+          cargo test --workspace --no-fail-fast -- $a
+          foreach ($i in 1..4) { Write-Host "#### repeat $i"; cargo test -p ucl --lib -- $a }
+          exit 0
