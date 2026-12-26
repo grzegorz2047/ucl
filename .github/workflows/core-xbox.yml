@@ -1,0 +1,90 @@
+# Builds the core of the first Xbox for Windows (and for Linux, for the tests) and runs our own title in
+# it on both, with a Vulkan driver that needs no GPU.
+name: Xbox core
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, 'feat/**', 'fix/**', 'opt/**']
+    paths: ['cores/xbox/**', 'cores/ucl_core.h', 'crates/x86-jit/**', '.github/workflows/core-xbox.yml']
+  pull_request:
+    paths: ['cores/xbox/**', 'cores/ucl_core.h', 'crates/x86-jit/**', '.github/workflows/core-xbox.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-xbox-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build, test on Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -qy ninja-build g++-mingw-w64-x86-64-posix libz-mingw-w64-dev zlib1g-dev mesa-vulkan-drivers libvulkan1
+          rustup target add x86_64-pc-windows-gnu x86_64-unknown-linux-gnu
+      - name: Build for Linux
+        run: python3 cores/xbox/build.py --host
+      - name: Test on Linux
+        run: |
+          python3 cores/xbox/test/title_test.py --make title
+          python3 cores/xbox/test/title_test.py target/cores/xbox/build-host/xbox_run title "$RUNNER_TEMP/run"
+      - name: Build for Windows
+        run: python3 cores/xbox/build.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ucl_xbox
+          path: target/cores/out
+          if-no-files-found: error
+          retention-days: 14
+      - name: The Windows test
+        run: |
+          mkdir test
+          cp -r title target/cores/xbox/build/xbox_run.exe cores/xbox/test/title_test.py test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xbox-test
+          path: test
+          retention-days: 3
+
+  windows:
+    name: Test on Windows
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: xbox-test
+      - uses: actions/download-artifact@v4
+        with:
+          name: ucl_xbox
+      - name: Vulkan without a GPU
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R pal1000/mesa-dist-win -p '*-release-mingw.7z' -O mesa.7z
+          7z x -y mesa.7z -omesa 'x64/*' > /dev/null
+          ls mesa/x64 | grep -i -E 'lvp|vulkan'
+          # The loader comes with the browser.
+          loader=$(ls "/c/Program Files (x86)/Microsoft/Edge/Application"/*/vulkan-1.dll "/c/Program Files/Google/Chrome/Application"/*/vulkan-1.dll 2> /dev/null | head -1)
+          echo "loader: $loader"
+          cp "$loader" .
+          echo "VK_DRIVER_FILES=$(cygpath -w "$PWD/mesa/x64/lvp_icd.x86_64.json")" >> "$GITHUB_ENV"
+      - name: The library loads
+        shell: python
+        run: |
+          import ctypes, os
+          core = ctypes.CDLL(os.path.abspath("ucl_xbox.dll"))
+          core.ucl_core_name.restype = ctypes.c_char_p
+          print(core.ucl_core_abi(), core.ucl_core_name().decode())
+          assert core.ucl_core_abi() == 1
+      - name: Test
+        run: python title_test.py xbox_run.exe title run

@@ -1,0 +1,112 @@
+hakuX on Windows: its memory (win/mman.c), and a way out of a fault that Windows allows (src/fault.c).
+
+diff --git a/core/native/compat/glib/glib.c b/core/native/compat/glib/glib.c
+index 5cfaad9..5cb4f9c 100644
+--- a/core/native/compat/glib/glib.c
++++ b/core/native/compat/glib/glib.c
+@@ -10,7 +10,7 @@
+ #include <time.h>
+ #include <unistd.h>
+ 
+-#ifdef _WIN32 /* host unit tests */
++#if defined(_WIN32) && !defined(UCL_WIN_H) /* host unit tests */
+ #include <direct.h>
+ #define mkdir(path, mode) _mkdir(path)
+ #endif
+diff --git a/core/native/core/jmp.c b/core/native/core/jmp.c
+index f9be370..34a1fb2 100644
+--- a/core/native/core/jmp.c
++++ b/core/native/core/jmp.c
+@@ -7,7 +7,7 @@
+ #if defined(__x86_64__)
+ /* x86-64: rbx, rbp, r12-r15, rsp and the return address; x87 control word and
+  * MXCSR. The signal mask stays alone, as on ARM. */
+-__attribute__((naked, returns_twice)) int nc_setjmp(nc_jmp_buf env)
++__attribute__((NC_JMP_ABI naked, returns_twice)) int nc_setjmp(nc_jmp_buf env)
+ {
+     __asm__ volatile("movq %rbx, 0x00(%rdi)\n"
+                      "movq %rbp, 0x08(%rdi)\n"
+@@ -25,7 +25,7 @@ __attribute__((naked, returns_twice)) int nc_setjmp(nc_jmp_buf env)
+                      "ret\n");
+ }
+ 
+-__attribute__((naked, noreturn)) void nc_longjmp(nc_jmp_buf env, int val)
++__attribute__((NC_JMP_ABI naked, noreturn)) void nc_longjmp(nc_jmp_buf env, int val)
+ {
+     __asm__ volatile("movq 0x00(%rdi), %rbx\n"
+                      "movq 0x08(%rdi), %rbp\n"
+diff --git a/core/native/core/jmp.h b/core/native/core/jmp.h
+index 5563a6f..7ac5433 100644
+--- a/core/native/core/jmp.h
++++ b/core/native/core/jmp.h
+@@ -18,8 +18,14 @@ extern "C" {
+ 
+ typedef uint64_t nc_jmp_buf[24];
+ 
+-__attribute__((returns_twice)) int nc_setjmp(nc_jmp_buf env);
+-__attribute__((noreturn)) void nc_longjmp(nc_jmp_buf env, int val);
++#if defined(_WIN32)
++#define NC_JMP_ABI sysv_abi, /* what jmp.c is written for */
++#else
++#define NC_JMP_ABI
++#endif
++
++__attribute__((NC_JMP_ABI returns_twice)) int nc_setjmp(nc_jmp_buf env);
++__attribute__((NC_JMP_ABI noreturn)) void nc_longjmp(nc_jmp_buf env, int val);
+ 
+ #ifdef __cplusplus
+ }
+diff --git a/core/native/core/vm.c b/core/native/core/vm.c
+index ffac912..6821e35 100644
+--- a/core/native/core/vm.c
++++ b/core/native/core/vm.c
+@@ -36,9 +36,14 @@ static uint8_t *g_na;   /* per physical page: no guest access (nc_vm_noaccess),
+ #endif
+ 
+ #if !defined(__PROSPERO__)
+-static int memfd(const char *name)
++static int memfd(const char *name, uint32_t size)
+ {
+-    return (int)syscall(__NR_memfd_create, name, MFD_CLOEXEC);
++#if defined(_WIN32)
++    return win_memfd(size);
++#else
++    const int fd = (int)syscall(__NR_memfd_create, name, MFD_CLOEXEC);
++    return fd >= 0 && ftruncate(fd, size) == 0 ? fd : -1;
++#endif
+ }
+ #endif
+ 
+@@ -78,8 +83,8 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     const char *mf = getenv("NC_RAM_MEMFD");
+     vm->ram_fd = mf && atoi(mf) ? -1 : hle_uma_ram_fd(ram_size);
+     if (vm->ram_fd < 0) {
+-        vm->ram_fd = memfd("hakux-ram");
+-        if (vm->ram_fd < 0 || ftruncate(vm->ram_fd, ram_size) != 0) {
++        vm->ram_fd = memfd("hakux-ram", ram_size);
++        if (vm->ram_fd < 0) {
+             nc_log("hakuX-native", "vm: guest RAM memfd failed: %s", strerror(errno));
+             return false;
+         }
+diff --git a/core/native/kernel/kernel.c b/core/native/kernel/kernel.c
+index 57d122c..9f2c762 100644
+--- a/core/native/kernel/kernel.c
++++ b/core/native/kernel/kernel.c
+@@ -1288,6 +1288,9 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
+     t_call_env = NULL;
+     t_fault_va = va;
+     t_fault_write = write;
++#if defined(_WIN32)
++    ucl_xbox_leave_fault(*env);
++#else
+     /* Leaving the signal handler by a jump: the fault signals unblock as
+      * its return would have done. */
+     sigset_t s;
+@@ -1296,6 +1299,7 @@ void nc_kernel_call_fault(NcKernel *k, uint32_t va, bool write)
+     sigaddset(&s, SIGBUS);
+     pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+     nc_longjmp(*env, 1);
++#endif
+ }
+ 
+ /* A kernel call that held the guest's CPU for over 8 ms: nothing else ran

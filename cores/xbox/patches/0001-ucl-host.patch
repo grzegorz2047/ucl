@@ -1,0 +1,291 @@
+hakuX on a PC instead of the PS5 or Android: the log, the window, the faults and the processor are those
+of UCL (compat/ucl_xbox.h, src/), and partition 1 can be in a folder of its own.
+
+diff --git a/core/hw/xbox/hle/hle.c b/core/hw/xbox/hle/hle.c
+index 9da8ff8..4319aff 100644
+--- a/core/hw/xbox/hle/hle.c
++++ b/core/hw/xbox/hle/hle.c
+@@ -34,7 +34,7 @@ void hle_log(const char *tag, const char *fmt, ...)
+ #elif defined(__ANDROID__)
+     __android_log_print(ANDROID_LOG_INFO, tag, "%s", buf);
+ #else
+-    fprintf(stderr, "%s: %s\n", tag, buf);
++    ucl_xbox_log(tag, buf);
+ #endif
+ }
+ 
+diff --git a/core/hw/xbox/hle/prof.h b/core/hw/xbox/hle/prof.h
+index 500bc0a..38c0fc5 100644
+--- a/core/hw/xbox/hle/prof.h
++++ b/core/hw/xbox/hle/prof.h
+@@ -5,6 +5,7 @@
+ #ifndef HW_XBOX_HLE_PROF_H
+ #define HW_XBOX_HLE_PROF_H
+ 
++#include "hw/xbox/hle/util/thread.h"
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+diff --git a/core/hw/xbox/hle/prop.h b/core/hw/xbox/hle/prop.h
+index e11c8b7..380a2e7 100644
+--- a/core/hw/xbox/hle/prop.h
++++ b/core/hw/xbox/hle/prop.h
+@@ -8,7 +8,6 @@
+ #ifndef HW_XBOX_HLE_PROP_H
+ #define HW_XBOX_HLE_PROP_H
+ 
+-#if defined(__ANDROID__) || defined(__PROSPERO__)
+ #include <stdbool.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -45,6 +44,5 @@ static inline bool hle_prop_new(HleProp *p, const char *name, char v[PROP_VALUE_
+     strcpy(p->last, v);
+     return !first && v[0];
+ }
+-#endif
+ 
+ #endif
+diff --git a/core/hw/xbox/hle/vk/guest_ram.c b/core/hw/xbox/hle/vk/guest_ram.c
+index 53707e4..af16f25 100644
+--- a/core/hw/xbox/hle/vk/guest_ram.c
++++ b/core/hw/xbox/hle/vk/guest_ram.c
+@@ -3,7 +3,7 @@
+  */
+ #include "hw/xbox/hle/base.h"
+ 
+-#if !defined(__PROSPERO__)
++#if defined(__ANDROID__)
+ #include <android/hardware_buffer.h>
+ #endif
+ #include "hw/xbox/hle/hle.h"
+@@ -18,7 +18,7 @@ bool g_hland_coherent;
+ 
+ #define T (g_hvk.t)
+ 
+-#if !defined(__PROSPERO__)
++#if defined(__ANDROID__)
+ static bool import(AHardwareBuffer *ahb, bool bda)
+ {
+     VkAndroidHardwareBufferPropertiesANDROID props = {
+@@ -84,7 +84,7 @@ static bool import(AHardwareBuffer *ahb, bool bda)
+ 
+ int hle_vk_guest_ram_init(void)
+ {
+-#if defined(__PROSPERO__)
++#if !defined(__ANDROID__)
+     /* RAM isn't imported yet: the copy path. A direct-memory import comes later. */
+     g_hram.size = hle_ram_size();
+     g_hram.zero_copy = false;
+diff --git a/core/hw/xbox/hle/vk/swapchain.c b/core/hw/xbox/hle/vk/swapchain.c
+index 843733f..8b653a2 100644
+--- a/core/hw/xbox/hle/vk/swapchain.c
++++ b/core/hw/xbox/hle/vk/swapchain.c
+@@ -820,8 +820,7 @@ bool hle_present_begin(struct ANativeWindow *win, uint32_t *w, uint32_t *h)
+     if (win != g_ps.win && (!win || hle_now_ns() - g_ps.lost_ns > 250000000ll)) {
+         drop_window();
+         if (win) {
+-            extern VkResult rx_display_surface(VkInstance, VkPhysicalDevice, VkSurfaceKHR *);
+-            if (rx_display_surface(g_hvk.inst, g_hvk.phys, &g_ps.surf) != VK_SUCCESS) {
++            if (!ucl_xbox_surface(g_hvk.inst, win, &g_ps.surf)) {
+                 g_ps.surf = VK_NULL_HANDLE;
+                 g_ps.lost_ns = hle_now_ns();
+                 hle_log("hakuX-hle-back", "present: no surface for the window");
+diff --git a/core/hw/xbox/hle/vk/vkdev.c b/core/hw/xbox/hle/vk/vkdev.c
+index 07b8ee2..75bf53b 100644
+--- a/core/hw/xbox/hle/vk/vkdev.c
++++ b/core/hw/xbox/hle/vk/vkdev.c
+@@ -244,9 +244,9 @@ int hle_vk_init(void)
+     const char *iexts[2];
+     uint32_t nix = 0;
+     if (has_ext(iext, nie, VK_KHR_SURFACE_EXTENSION_NAME) &&
+-        has_ext(iext, nie, "VK_KHR_display")) {
++        has_ext(iext, nie, ucl_xbox_surface_extension)) {
+         iexts[nix++] = VK_KHR_SURFACE_EXTENSION_NAME;
+-        iexts[nix++] = "VK_KHR_display";
++        iexts[nix++] = ucl_xbox_surface_extension;
+     }
+     VkInstanceCreateInfo ici = {
+         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+diff --git a/core/native/core/core.c b/core/native/core/core.c
+index 42a2576..15cd3d4 100644
+--- a/core/native/core/core.c
++++ b/core/native/core/core.c
+@@ -254,7 +254,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+         snprintf(xbe_path, sizeof(xbe_path), "%s", update);
+         snprintf(c->kernel.image_path, sizeof(c->kernel.image_path), "%s", update);
+     }
+-    rx_kernel_stage("kernel ready");
++    ucl_xbox_stage("kernel ready");
+     if (!nc_xbe_load(&c->vm, &c->disc, xbe_path, &c->kernel, &c->xbe)) {
+         char why[256], host[512];
+         if (!strcasecmp(xbe_path, NC_DASHBOARD_PATH) && !nc_io_host_file(xbe_path, host, sizeof(host))) {
+@@ -266,7 +266,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+                  "it yet.", name ? name + 1 : xbe_path);
+         return boot_failed(why);
+     }
+-    rx_kernel_stage("XBE loaded");
++    ucl_xbox_stage("XBE loaded");
+     nc_kernel_title_loaded(&c->kernel, &c->disc, &c->xbe.file, c->xbe.fd, c->xbe.info.base,
+                            c->xbe.info.sizeof_image);
+     if (have_page) {
+@@ -274,7 +274,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+     }
+     nc_kernel_title_fixups(&c->kernel, &c->xbe.info);
+ 
+-    rx_kernel_stage("title loaded and fixed up");
++    ucl_xbox_stage("title loaded and fixed up");
+     NcCpuConfig cfg = {
+         .membase = c->vm.base,
+         .sysop = nc_kernel_sysop,
+@@ -292,7 +292,7 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+ #endif
+     nc_mods_bind(&c->vm, c->cpu, &c->xbe.info);
+ 
+-    rx_kernel_stage("CPU created");
++    ucl_xbox_stage("CPU created");
+     uint32_t stack = MAIN_STACK_SIZE;
+     if (c->xbe.stack_commit > stack) {
+         stack = nc_align_up(c->xbe.stack_commit, NC_PAGE);
+@@ -317,12 +317,12 @@ bool nc_core_boot(NcCore *c, int disc_fd)
+     nc_log("hakuX-native-frontier", "stage S1 entry %08x, stack %08x-%08x, fs %08x",
+            c->xbe.info.entry, g_boot->stack_limit, g_boot->stack_base, c->kernel.kpcr_va);
+ 
+-    rx_kernel_stage("boot thread made");
++    ucl_xbox_stage("boot thread made");
+     /* The HLE GPU layer: its hooks come from the title's signature scan. */
+     c->kernel.hle_hook = nc_hle_hook;
+     c->kernel.hle_after_sysop = nc_hle_after_sysop;
+     nc_hle_boot(&c->kernel, &c->vm, c->cpu, &g_boot->ctx);
+-    rx_kernel_stage("GPU layer booted");
++    ucl_xbox_stage("GPU layer booted");
+     nc_state_attach(c);
+     if (g_loadstate[0]) {
+         const char *err = nc_state_load(g_loadstate);
+@@ -459,7 +459,7 @@ bool nc_core_fault(NcCore *c, int sig, siginfo_t *info, void *ucontext)
+     if (sig == SIGILL) {
+         return false;
+     }
+-    const uintptr_t pc = ((ucontext_t *)ucontext)->uc_mcontext.mc_rip;
++    const uintptr_t pc = ucl_host_pc(ucontext);
+     if (sig == SIGBUS && nc_cpu_unaligned_fault(c->cpu, info->si_code, ucontext)) {
+         /* Doom 3 keeps a critical section at 0x00BFD88E: RtlEnterCriticalSection's
+          * lock inc of its LockCount (0x00BFD89E) took the core down */
+diff --git a/core/native/core/log.c b/core/native/core/log.c
+index 64f1123..8b98398 100644
+--- a/core/native/core/log.c
++++ b/core/native/core/log.c
+@@ -25,7 +25,7 @@ void nc_log(const char *tag, const char *fmt, ...)
+     const int n = snprintf(line, sizeof(line), "%s: %s\n", tag, buf);
+     rx_log_line(line, n < (int)sizeof(line) ? (size_t)n : sizeof(line) - 1);
+ #else
+-    fprintf(stderr, "%s: %s\n", tag, buf);
++    ucl_xbox_log(tag, buf);
+ #endif
+ #ifdef __ANDROID__
+     __android_log_write(ANDROID_LOG_INFO, tag, buf);
+diff --git a/core/native/core/mmio.c b/core/native/core/mmio.c
+index 145a695..352d3c5 100644
+--- a/core/native/core/mmio.c
++++ b/core/native/core/mmio.c
+@@ -447,8 +447,7 @@ bool nc_ram_emulate(NcVm *vm, const siginfo_t *info, void *ucontext,
+ /* nc_mmio_access's store may run again (nc_mmio_retry); one was asked for */
+ 
+ #else
+-/* x86: the core's move decoder does the access (x86mmio.c, cpu_ps5.c). */
+-#include "xog_cpu.h"
++/* x86: the core's move decoder does the access (x86mmio.c). */
+ 
+ bool nc_mmio_fault(const NcVm *vm, const siginfo_t *info, void *ucontext)
+ {
+@@ -456,7 +455,7 @@ bool nc_mmio_fault(const NcVm *vm, const siginfo_t *info, void *ucontext)
+     if (guest == UINT64_MAX || !dev_at((uint32_t)guest)) {
+         return false;
+     }
+-    return rx_mmio_fault(ucontext, (uint32_t)guest);
++    return ucl_xbox_device_fault(ucontext, (uint32_t)guest);
+ }
+ 
+ /* Not decoded yet: dirty.c then opens the page and lets the access run. */
+diff --git a/core/native/hle/glue.c b/core/native/hle/glue.c
+index 115492b..07c920b 100644
+--- a/core/native/hle/glue.c
++++ b/core/native/hle/glue.c
+@@ -160,7 +160,7 @@ static pthread_mutex_t g_smp_mu = PTHREAD_MUTEX_INITIALIZER;
+ 
+ static void smp_signal(int sig, siginfo_t *si, void *uc)
+ {
+-    const uintptr_t pc = (uintptr_t)((ucontext_t *)uc)->uc_mcontext.mc_rip;
++    const uintptr_t pc = ucl_host_pc(uc);
+     uint32_t eip;
+     uint32_t v;
+     if (g_nc_idle_waiting) {
+diff --git a/core/native/hle/host_native.c b/core/native/hle/host_native.c
+index 561f527..8f6ad8f 100644
+--- a/core/native/hle/host_native.c
++++ b/core/native/hle/host_native.c
+@@ -258,7 +258,7 @@ void *hle_host_vk_loader(void)
+         return (void *)g_custom_gipa;
+     }
+     if (!gipa) {
+-        void *lib = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++        void *lib = dlopen(ucl_xbox_vulkan, RTLD_NOW | RTLD_LOCAL);
+         gipa = lib ? (PFN_vkGetInstanceProcAddr)dlsym(lib, "vkGetInstanceProcAddr") : NULL;
+         if (!gipa) {
+             nc_log("hakuX-native-hle", "no Vulkan loader: %s", dlerror());
+diff --git a/core/native/kernel/io.c b/core/native/kernel/io.c
+index 63673ac..37e8475 100644
+--- a/core/native/kernel/io.c
++++ b/core/native/kernel/io.c
+@@ -192,6 +192,14 @@ static const uint64_t k_partitions[6][2] = {
+ };
+ static bool g_trace_io; /* NC_TRACE_IO: every read */
+ 
++/* Partition 1, the saves, elsewhere */
++static char g_save_root[256];
++
++void nc_io_set_save_root(const char *path)
++{
++    snprintf(g_save_root, sizeof(g_save_root), "%s", path);
++}
++
+ void nc_io_set_hdd_root(const char *path)
+ {
+     snprintf(g_hdd_root, sizeof(g_hdd_root), "%s", path);
+@@ -469,6 +477,9 @@ void nc_io_set_cache_game(uint32_t title)
+ 
+ const char *nc_io_part_root(int part)
+ {
++    if (part == 1 && g_save_root[0]) {
++        return g_save_root;
++    }
+     return g_cache_root[0] && (part == 0 || (part >= 3 && part <= 5)) ? g_cache_root : g_hdd_root;
+ }
+ 
+diff --git a/core/native/kernel/kernel.h b/core/native/kernel/kernel.h
+index 662dfa9..0e98d15 100644
+--- a/core/native/kernel/kernel.h
++++ b/core/native/kernel/kernel.h
+@@ -572,6 +572,8 @@ void nc_io_register(NcKernel *k);
+ void nc_xc_register(NcKernel *k);
+ /* Where the hard disk's partitions live on the host (PartitionN under it). */
+ void nc_io_set_hdd_root(const char *path);
++/* Where Partition1 is, if not there. */
++void nc_io_set_save_root(const char *path);
+ const char *nc_io_hdd_root(void);
+ void nc_io_set_cache_game(uint32_t title);
+ const char *nc_io_part_root(int part);
+diff --git a/core/native/state/def.h b/core/native/state/def.h
+index 664819e..5c55322 100644
+--- a/core/native/state/def.h
++++ b/core/native/state/def.h
+@@ -33,7 +33,9 @@
+ 
+ /* checks: sizes and members (NC_STATE_PROBE: statelock.py --sizes reads the
+  * sizes from the assembly instead) */
+-#ifdef NC_STATE_PROBE
++#if !defined(__ANDROID__)
++#define NC_REC(T, size) /* pthread's types have other sizes elsewhere */
++#elif defined(NC_STATE_PROBE)
+ #define NC_REC(T, size) const unsigned long nc_probe_size_##T = sizeof(T);
+ #else
+ #define NC_REC(T, size)                                                                            \
