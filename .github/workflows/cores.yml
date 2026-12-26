@@ -27,7 +27,7 @@ jobs:
       - name: Test
         working-directory: cores/x360
         run: |
-          for test in kinect titles; do
+          for test in kinect titles gpu; do
             g++ -std=c++20 -O1 -g -fsanitize=address,undefined -Wall -Wextra -Werror -Isrc test/${test}_test.cc -o "$RUNNER_TEMP/${test}_test"
             "$RUNNER_TEMP/${test}_test"
           done
