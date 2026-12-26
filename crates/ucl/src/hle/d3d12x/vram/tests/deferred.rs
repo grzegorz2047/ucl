@@ -695,7 +695,7 @@ fn deferred_small_threshold_eligibility_and_telemetry() {
     assert_eq!(deferred_small_committed_bytes_for(0x1), 0, "a deferred small texture has no committed bytes yet");
 
     let summary = deferred_lazy_summary().expect("deferred summary with small entry");
-    assert!(summary.contains("small->committed: live 1 deferred"), "{summary}");
+    assert!(summary.contains("small->committed: live 1 never-mat"), "{summary}");
     assert!(summary.contains("(~0x2M VA saved)"), "small->committed must not inflate large 2M VA saved: {summary}");
     assert!(forget_deferred(small_key).is_none());
     assert!(!is_deferred(small_key));
