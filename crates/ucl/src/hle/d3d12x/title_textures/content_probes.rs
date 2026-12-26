@@ -9,7 +9,17 @@ pub(super) unsafe fn map_levels_found_checked(title_key: usize, r: &ID3D12Resour
     if !(found.array && !found.present.is_empty()) {
         super::super::vram::unmap_levels_for(title_key, r, &found.zero, 1);
     }
-    super::super::vram::map_levels_checked(r, Some(&found.present))
+    let mapped = super::super::vram::map_levels_checked(r, Some(&found.present));
+    // A level that was to give its pages back once the uploads before were done has texels again:
+    // it kept its pages, but what they hold is from when its memory read as zeros. All of it goes
+    // up, as it would on new pages: its texels may have come with no write seen.
+    // (the levels of an array have their pages together)
+    let key = r.as_raw() as usize;
+    let all: [u32; 64] = std::array::from_fn(|l| l as u32);
+    let with_texels = if found.array && !found.present.is_empty() { &all[..] } else { &found.present };
+    let again = super::super::vram::cancel_pending_levels(key, with_texels);
+    super::super::vram::restore_owed_levels(key, &again);
+    mapped
 }
 
 /// The bytes an upload of `changed` (None: all) of `tex` takes: whole blocks go up, and whole volumes.

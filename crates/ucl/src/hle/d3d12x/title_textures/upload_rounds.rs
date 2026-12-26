@@ -1102,7 +1102,8 @@ pub(super) unsafe fn upload_all(todo: Vec<Due>, dirty: &[usize], page: usize, ti
 }
 
 /// Re-check deferred `unmap_levels` entries whose upload pins and fences have cleared: unmap only
-/// levels that are still all-zero in live title memory.
+/// levels that are still all-zero in live title memory. One with texels again keeps its pages, and
+/// the next upload of its texture fills them (`map_levels_found_checked`).
 unsafe fn drain_pending_level_unmaps() {
     let ready = super::super::vram::take_ready_pending_level_unmaps();
     if ready.is_empty() {
@@ -1121,9 +1122,9 @@ unsafe fn drain_pending_level_unmaps() {
         };
         let size = tex.size() as usize;
         let pages = if paged { page_map(va, size, false) } else { None };
-        let still_zero: Vec<u32> = (0..64u32)
+        let (still_zero, again): (Vec<u32>, Vec<u32>) = (0..64u32)
             .filter(|&l| (item.zero_mask & (1u64 << l)) != 0)
-            .filter(|&l| {
+            .partition(|&l| {
                 let (from, to) = level_part(&tex, l);
                 if from >= to || to > size {
                     return false;
@@ -1133,8 +1134,8 @@ unsafe fn drain_pending_level_unmaps() {
                     src.saturating_add(from),
                     to - from,
                 )
-            })
-            .collect();
+            });
+        super::super::vram::restore_owed_levels(item.real_key, &again);
         if !still_zero.is_empty() {
             super::super::vram::unmap_levels_for(item.title_key, &item.res, &still_zero, 0);
         }

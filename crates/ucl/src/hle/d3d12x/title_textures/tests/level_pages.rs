@@ -225,6 +225,25 @@ fn a_placed_texture_gets_the_pages_of_a_level_with_its_texels() {
         REPORTED_FOR_TEST.store(0, Ordering::Relaxed);
         write(l2.start, 16, &|b| b.copy_from_slice(&whole[l2.start..l2.start + 16]));
         assert!(read_sub(&small, 1) == want[1].data, "level 1 has the texels nobody saw written");
+        // The same where an upload before is not done when level 1 is found to be zeros: it keeps
+        // its pages until then. Its texels come after that upload is done, or before.
+        for done in [true, false] {
+            REPORTED_FOR_TEST.store(at, Ordering::Relaxed);
+            write(l2.start, 16, &|b| b.fill(0x55));
+            let before = super::super::super::vram::pin_upload(small_key);
+            decommit(&l1);
+            write(l2.start, 16, &|b| b.fill(0xEE));
+            assert_eq!(super::super::super::vram::mapped_level_mask(small_key).unwrap() & 7, 6, "level 1 keeps its pages for now");
+            assert!(texture_upload::held_zeros(&known(&small), at, size, (l1.start, l1.end)), "level 1 is known as zeros");
+            assert!(read_sub(&small, 1).iter().all(|&b| b == 0), "and its pages hold zeros");
+            commit(&l1);
+            unseen(l1.clone());
+            REPORTED_FOR_TEST.store(0, Ordering::Relaxed);
+            let before = (!done).then_some(before);
+            write(l2.start, 16, &|b| b.copy_from_slice(&whole[l2.start..l2.start + 16]));
+            assert!(read_sub(&small, 1) == want[1].data, "level 1 has its texels again, the upload before done: {done}");
+            drop(before);
+        }
         // Where a write may go unseen, a level found to be zeros is looked at again, and all of the
         // texture goes up, also what nobody saw written to a level with pages.
         decommit(&l1);
