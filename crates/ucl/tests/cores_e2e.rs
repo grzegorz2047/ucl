@@ -79,6 +79,16 @@ fn the_exit_code_of_the_core_is_that_of_ucl() {
 }
 
 #[test]
+fn a_title_that_restarts_gets_a_new_process() {
+    let dir = TempDir::with_core("again");
+    let output = dir.run(&[], "again");
+    let out = String::from_utf8_lossy(&output.stdout).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(out.matches("The title restarts.").count(), 1, "{out}");
+    assert!(dir.log().contains("ended with 0 after 3 frames"), "{}", dir.log());
+}
+
+#[test]
 fn a_missing_or_wrong_core_is_named() {
     let dir = TempDir::new("missing");
     let output = dir.run(&[], "");
