@@ -4191,6 +4191,7 @@ struct D3D11ContextXV2Obj {
     cb_shadow: *mut [[(RetainedChild, RetainedPc); 14]; 6], // immediate-context bound CBs per stage (for slot 159 remap)
     ce_ring_base: *mut u32,                // owned CE ring buffer base (CE_RING_DWORDS u32s)
     ce_inline_vbs: [(*mut c_void, u32); 16], // dynamic PC VBs for inline raw-VA CE vertex buffers
+    ce_inline_vbs_small: [[*mut c_void; 4]; 16], // lazy 4/16/64/128 KiB dynamic PC VBs per slot
     ce_gpu_vbs: [CeGpuVb; 16],             // default PC VBs for GPU-forwarded dirty memexport VBs
     ce_inline_uavs: [CeInlineUav; 8],      // structured GPU+staging buffers for inline CS UAVs
     ce_uav_seeds: [Vec<u8>; 8],            // pre-dispatch baseline bytes for diff-only UAV readback
@@ -4736,6 +4737,7 @@ unsafe fn wrap_context_x_mode(inner: *mut c_void, dev_wrapper: *mut c_void, is_d
             },
             ce_ring_base,
             ce_inline_vbs: [(ptr::null_mut(), 0); 16],
+            ce_inline_vbs_small: [[ptr::null_mut(); 4]; 16],
             ce_gpu_vbs: [CeGpuVb::EMPTY; 16],
             ce_inline_uavs: [CeInlineUav::EMPTY; 8],
             ce_uav_seeds: std::array::from_fn(|_| Vec::new()),
@@ -4839,15 +4841,7 @@ unsafe extern "system" fn ctx_release(this: *mut c_void) -> u32 {
                 drop(Box::from_raw((*v2).cb_shadow));
                 (*v2).cb_shadow = ptr::null_mut();
             }
-            for (b, cap) in &mut (*v2).ce_inline_vbs {
-                if !b.is_null() {
-                    let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
-                        std::mem::transmute(pc_slot(*b, 2));
-                    rel_b(*b);
-                    *b = ptr::null_mut();
-                    *cap = 0;
-                }
-            }
+            release_ce_inline_vbs(v2);
             for vb in &mut (*v2).ce_gpu_vbs {
                 if !vb.buf.is_null() {
                     let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -6351,6 +6345,68 @@ unsafe extern "system" fn ctx_end_resource_batch(
     used
 }
 
+const CE_VB_SMALL_CLASSES: [u32; 4] = [4096, 16384, 65536, 131072];
+
+#[inline(always)]
+const fn ce_vb_small_class(len: usize) -> Option<(usize, u32)> {
+    if len == 0 {
+        None
+    } else if len <= 4096 {
+        Some((0, CE_VB_SMALL_CLASSES[0]))
+    } else if len <= 16384 {
+        Some((1, CE_VB_SMALL_CLASSES[1]))
+    } else if len <= 65536 {
+        Some((2, CE_VB_SMALL_CLASSES[2]))
+    } else if len <= 131072 {
+        Some((3, CE_VB_SMALL_CLASSES[3]))
+    } else {
+        None
+    }
+}
+
+/// Zero-allocation fallback when creating a small size-class buffer fails:
+/// reuse any larger existing small-class buffer or adequate growable buffer on the same slot.
+unsafe fn find_existing_ce_inline_vb(
+    v2: &D3D11ContextXV2Obj,
+    slot_idx: usize,
+    min_small_cls: usize,
+    len: usize,
+) -> *mut c_void {
+    for j in min_small_cls..CE_VB_SMALL_CLASSES.len() {
+        let p = v2.ce_inline_vbs_small[slot_idx][j];
+        if !p.is_null() {
+            return p;
+        }
+    }
+    let (p, cap) = v2.ce_inline_vbs[slot_idx];
+    if !p.is_null() && (cap as usize) >= len {
+        return p;
+    }
+    ptr::null_mut()
+}
+
+unsafe fn release_ce_inline_vbs(v2: *mut D3D11ContextXV2Obj) {
+    for (b, cap) in &mut (*v2).ce_inline_vbs {
+        if !b.is_null() {
+            let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(pc_slot(*b, 2));
+            rel_b(*b);
+            *b = ptr::null_mut();
+            *cap = 0;
+        }
+    }
+    for classes in &mut (*v2).ce_inline_vbs_small {
+        for b in classes {
+            if !b.is_null() {
+                let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(*b, 2));
+                rel_b(*b);
+                *b = ptr::null_mut();
+            }
+        }
+    }
+}
+
 unsafe fn upload_and_bind_ce_inline_vb_imm(
     this: *mut c_void,
     inner: *mut c_void,
@@ -6367,19 +6423,10 @@ unsafe fn upload_and_bind_ce_inline_vb_imm(
     if v2.dev_wrapper.is_null() {
         return false;
     }
-    // Clear any stale tracked placement VB on this slot.
-    let entry = &mut v2.bound_vbs[slot_idx];
-    if !entry.child.is_null() {
-        cancel_vertex_range(entry);
-        child_release(entry.child);
-        *entry = BoundPlacementBuf::EMPTY;
-    }
-    let (mut pc_buf, mut cap) = v2.ce_inline_vbs[slot_idx];
-    if pc_buf.is_null() || (cap as usize) < len {
-        let needed = (len as u32).next_power_of_two().max(4096);
+    let create_dyn_vb = |byte_width: u32| -> *mut c_void {
         let pc_dev = unwrap_pc_device(v2.dev_wrapper);
         let desc = D3D11_BUFFER_DESC {
-            ByteWidth: needed,
+            ByteWidth: byte_width,
             Usage: D3D11_USAGE_DYNAMIC,
             BindFlags: D3D11_BIND_VERTEX_BUFFER.0 as u32,
             CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
@@ -6395,18 +6442,47 @@ unsafe fn upload_and_bind_ce_inline_vb_imm(
         let mut new_buf: *mut c_void = ptr::null_mut();
         let hr = create_buf(pc_dev, &desc, ptr::null(), &mut new_buf);
         if hr < 0 || new_buf.is_null() {
-            return false;
+            ptr::null_mut()
+        } else {
+            new_buf
         }
-        if !pc_buf.is_null() {
-            let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
-                std::mem::transmute(pc_slot(pc_buf, 2));
-            rel(pc_buf);
+    };
+    let pc_buf = if let Some((ci, cls_cap)) = ce_vb_small_class(len) {
+        let existing = v2.ce_inline_vbs_small[slot_idx][ci];
+        if !existing.is_null() {
+            existing
+        } else {
+            let new_buf = create_dyn_vb(cls_cap);
+            if !new_buf.is_null() {
+                v2.ce_inline_vbs_small[slot_idx][ci] = new_buf;
+                new_buf
+            } else {
+                let fb = find_existing_ce_inline_vb(v2, slot_idx, ci + 1, len);
+                if fb.is_null() {
+                    return false;
+                }
+                fb
+            }
         }
-        v2.ce_inline_vbs[slot_idx] = (new_buf, needed);
-        pc_buf = new_buf;
-        cap = needed;
-    }
-    let _ = cap;
+    } else {
+        let (old_buf, old_cap) = v2.ce_inline_vbs[slot_idx];
+        if !old_buf.is_null() && (old_cap as usize) >= len {
+            old_buf
+        } else {
+            let needed = (len as u32).next_power_of_two().max(4096);
+            let new_buf = create_dyn_vb(needed);
+            if new_buf.is_null() {
+                return false;
+            }
+            if !old_buf.is_null() {
+                let rel: unsafe extern "system" fn(*mut c_void) -> u32 =
+                    std::mem::transmute(pc_slot(old_buf, 2));
+                rel(old_buf);
+            }
+            v2.ce_inline_vbs[slot_idx] = (new_buf, needed);
+            new_buf
+        }
+    };
     let map_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32, *mut D3D11_MAPPED_SUBRESOURCE) -> HRESULT =
         std::mem::transmute(pc_slot(inner, 14));
     let unmap_fn: unsafe extern "system" fn(*mut c_void, *mut c_void, u32) =
@@ -6418,11 +6494,7 @@ unsafe fn upload_and_bind_ce_inline_vb_imm(
     }
     ptr::copy_nonoverlapping(data.as_ptr(), mapped.pData as *mut u8, len);
     unmap_fn(inner, pc_buf, 0);
-    let offset = 0u32;
-    let set_vb: unsafe extern "system" fn(*mut c_void, u32, u32, *const *mut c_void, *const u32, *const u32) =
-        std::mem::transmute(pc_slot(inner, 18));
-    set_vb(inner, slot, 1, &pc_buf, &stride, &offset);
-    STAT_FAST_VB.fetch_add(1, Ordering::Relaxed);
+    bind_ce_vb(v2, inner, slot, pc_buf, stride);
     true
 }
 
@@ -18271,15 +18343,7 @@ mod tests {
                 drop(Box::from_raw((*v2).cb_shadow));
                 (*v2).cb_shadow = ptr::null_mut();
             }
-            for (b, cap) in &mut (*v2).ce_inline_vbs {
-                if !b.is_null() {
-                    let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
-                        std::mem::transmute(pc_slot(*b, 2));
-                    rel_b(*b);
-                    *b = ptr::null_mut();
-                    *cap = 0;
-                }
-            }
+            release_ce_inline_vbs(v2);
             for vb in &mut (*v2).ce_gpu_vbs {
                 if !vb.buf.is_null() {
                     let rel_b: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -21421,5 +21485,315 @@ mod tests {
         }
         jh.join().unwrap();
         assert_eq!(mctx.uavs, vec![(1, 0, 0xFFFF_FFFF)]);
+    }
+
+    #[test]
+    fn ce_vb_small_class_boundaries() {
+        assert_eq!(ce_vb_small_class(0), None);
+        assert_eq!(ce_vb_small_class(1), Some((0, 4096)));
+        assert_eq!(ce_vb_small_class(4096), Some((0, 4096)));
+        assert_eq!(ce_vb_small_class(4097), Some((1, 16384)));
+        assert_eq!(ce_vb_small_class(16384), Some((1, 16384)));
+        assert_eq!(ce_vb_small_class(16385), Some((2, 65536)));
+        assert_eq!(ce_vb_small_class(65536), Some((2, 65536)));
+        assert_eq!(ce_vb_small_class(65537), Some((3, 131072)));
+        assert_eq!(ce_vb_small_class(131072), Some((3, 131072)));
+        assert_eq!(ce_vb_small_class(131073), None);
+    }
+
+    #[test]
+    fn ce_inline_vb_size_classes_lazy_fallback_isolation_replay_and_release() {
+        #[repr(C)]
+        struct MockBuf {
+            vtbl: *const [usize; 3],
+            cap: u32,
+            released: *mut usize,
+            data: Vec<u8>,
+        }
+        #[repr(C)]
+        struct MockDev {
+            vtbl: *const [usize; 4],
+            fail_create: bool,
+            created_caps: Vec<u32>,
+            released: usize,
+        }
+        #[repr(C)]
+        struct MockCtx {
+            vtbl: *const [usize; 20],
+            fail_map: bool,
+            binds: Vec<(u32, usize, u32, u32)>,
+        }
+        #[repr(C)]
+        struct MockChildInner {
+            vtbl: *const [usize; 3],
+            released: *mut usize,
+        }
+
+        unsafe extern "system" fn buf_release(this: *mut c_void) -> u32 {
+            let b = Box::from_raw(this as *mut MockBuf);
+            *b.released += 1;
+            0
+        }
+        unsafe extern "system" fn child_inner_release(this: *mut c_void) -> u32 {
+            let b = Box::from_raw(this as *mut MockChildInner);
+            *b.released += 1;
+            0
+        }
+        unsafe extern "system" fn dev_create_buf(
+            this: *mut c_void,
+            desc: *const D3D11_BUFFER_DESC,
+            _init: *const c_void,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            let d = &mut *(this as *mut MockDev);
+            if d.fail_create {
+                *out = ptr::null_mut();
+                return -1;
+            }
+            let cap = (*desc).ByteWidth;
+            d.created_caps.push(cap);
+            let bv = BUF_VT.get_or_init(|| [0usize, 0, buf_release as usize]);
+            let buf = Box::into_raw(Box::new(MockBuf {
+                vtbl: bv,
+                cap,
+                released: ptr::addr_of_mut!(d.released),
+                data: vec![0u8; cap as usize],
+            }));
+            *out = buf.cast();
+            S_OK
+        }
+        unsafe extern "system" fn ctx_map(
+            this: *mut c_void,
+            res: *mut c_void,
+            _sub: u32,
+            map_type: u32,
+            _flags: u32,
+            mapped: *mut D3D11_MAPPED_SUBRESOURCE,
+        ) -> HRESULT {
+            let c = &mut *(this as *mut MockCtx);
+            assert_eq!(map_type, D3D11_MAP_WRITE_DISCARD.0 as u32);
+            if c.fail_map {
+                (*mapped).pData = ptr::null_mut();
+                return -1;
+            }
+            let b = &mut *(res as *mut MockBuf);
+            (*mapped).pData = b.data.as_mut_ptr().cast();
+            (*mapped).RowPitch = b.cap;
+            (*mapped).DepthPitch = b.cap;
+            S_OK
+        }
+        unsafe extern "system" fn ctx_unmap(_this: *mut c_void, _res: *mut c_void, _sub: u32) {}
+        unsafe extern "system" fn ctx_set_vb(
+            this: *mut c_void,
+            start: u32,
+            num: u32,
+            pp: *const *mut c_void,
+            strides: *const u32,
+            offsets: *const u32,
+        ) {
+            let c = &mut *(this as *mut MockCtx);
+            assert_eq!(num, 1);
+            c.binds.push((start, *pp as usize, *strides, *offsets));
+        }
+
+        static BUF_VT: OnceLock<[usize; 3]> = OnceLock::new();
+        static CHILD_VT: OnceLock<[usize; 3]> = OnceLock::new();
+        static DEV_VT: OnceLock<[usize; 4]> = OnceLock::new();
+        static CTX_VT: OnceLock<[usize; 20]> = OnceLock::new();
+        let dev_vt = DEV_VT.get_or_init(|| [0usize, 0, 0, dev_create_buf as usize]);
+        let ctx_vt = CTX_VT.get_or_init(|| {
+            let mut v = [0usize; 20];
+            v[14] = ctx_map as usize;
+            v[15] = ctx_unmap as usize;
+            v[18] = ctx_set_vb as usize;
+            v
+        });
+        let child_vt = CHILD_VT.get_or_init(|| [0usize, 0, child_inner_release as usize]);
+
+        let make_child = |counter: *mut usize| -> *mut c_void {
+            unsafe {
+                let child_inner = Box::into_raw(Box::new(MockChildInner {
+                    vtbl: child_vt,
+                    released: counter,
+                }));
+                Box::into_raw(Box::new(D3D11ChildObj {
+                    vtbl: ptr::null(),
+                    refs: AtomicU32::new(1),
+                    kind: 0,
+                    dev_wrapper: ptr::null_mut(),
+                    inner: child_inner.cast(),
+                    xbox_data: [0; 12],
+                    placement_va: ptr::null_mut(),
+                    placement_size: 0,
+                    placement_bind: 0,
+                    sc_owner: ptr::null_mut(),
+                    default_pc_srv: AtomicUsize::new(0),
+                    view_w: 0,
+                    view_h: 0,
+                    view_ms: 0,
+                    has_cb_sizes: 0,
+                    placement_fast_ok: 0,
+                    view_owns_res_ref: 0,
+                    mem_export: 0,
+                    cb_sizes: [0; 14],
+                    view_bind: 0,
+                    pending_texture: None,
+                    placement_context: ptr::null_mut(),
+                    vertex_upload: None,
+                    dma_written: AtomicBool::new(false),
+                    trident_data: Mutex::new(trident::ResourceData::default()),
+                    inline_tail: [0; 0x28],
+                    lazy: None,
+                    cs_uav_mask: 0,
+                    views: None,
+                    table_shader: RetainedPc(ptr::null_mut()),
+                })).cast()
+            }
+        };
+
+        unsafe {
+            let mut mdev = Box::new(MockDev {
+                vtbl: dev_vt,
+                fail_create: false,
+                created_caps: Vec::new(),
+                released: 0,
+            });
+            let mut dev_wrap = Box::new(D3D11DeviceXObj {
+                vtbl: ptr::null(),
+                refs: AtomicU32::new(1),
+                abi_v2: 1,
+                magic: DEVICE_WRAPPER_MAGIC,
+                inner: ptr::addr_of_mut!(*mdev).cast(),
+                ctx_wrapper: ptr::null_mut(),
+            });
+            let mut mctx = Box::new(MockCtx {
+                vtbl: ctx_vt,
+                fail_map: false,
+                binds: Vec::new(),
+            });
+            let mut ctx = Box::new(D3D11ContextXV2Obj::test_context());
+            ctx.abi_v2 = 1;
+            ctx.dev_wrapper = ptr::addr_of_mut!(*dev_wrap).cast();
+            ctx.inner = ptr::addr_of_mut!(*mctx).cast();
+            let this_ptr = ptr::addr_of_mut!(*ctx).cast::<c_void>();
+            let inner_ptr = ptr::addr_of_mut!(*mctx).cast::<c_void>();
+
+            // (a) Cold CreateBuffer failure on slot 0 preserves bound_vbs[0].
+            let mut rel0 = 0usize;
+            let child0 = make_child(ptr::addr_of_mut!(rel0));
+            ctx.bound_vbs[0] = BoundPlacementBuf { child: child0, ..BoundPlacementBuf::EMPTY };
+            mdev.fail_create = true;
+            assert!(!upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 0, &[1u8; 64], 16));
+            assert_eq!(ctx.bound_vbs[0].child, child0);
+            assert_eq!(rel0, 0);
+            assert!(ctx.ce_inline_vbs_small[0][0].is_null());
+            assert!(mctx.binds.is_empty());
+
+            // (b) Map failure after lazy CreateBuffer(4096) caches 4K buffer and preserves bound_vbs[0].
+            mdev.fail_create = false;
+            mctx.fail_map = true;
+            assert!(!upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 0, &[2u8; 64], 16));
+            assert_eq!(mdev.created_caps, vec![4096]);
+            assert_eq!(ctx.bound_vbs[0].child, child0);
+            assert_eq!(rel0, 0);
+            assert!(!ctx.ce_inline_vbs_small[0][0].is_null());
+            assert!(mctx.binds.is_empty());
+
+            // (c) Success reuses 4K buffer, releases bound_vbs[0], binds offset 0 with copied bytes.
+            mctx.fail_map = false;
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 0, &[0xABu8; 64], 16));
+            assert_eq!(mdev.created_caps, vec![4096]);
+            assert!(ctx.bound_vbs[0].child.is_null());
+            assert_eq!(rel0, 1);
+            let b0_4k = ctx.ce_inline_vbs_small[0][0];
+            assert_eq!(mctx.binds.last().copied(), Some((0, b0_4k as usize, 16, 0)));
+            assert_eq!(&(&(*(b0_4k as *const MockBuf)).data)[..64], &[0xABu8; 64]);
+
+            // Lazy 16K upload on slot 0 allocates alongside 4K without releasing 4K.
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 0, &[0xCDu8; 5000], 20));
+            assert_eq!(mdev.created_caps, vec![4096, 16384]);
+            assert_eq!(mdev.released, 0);
+            assert_eq!(ctx.ce_inline_vbs_small[0][0], b0_4k);
+            assert!(!ctx.ce_inline_vbs_small[0][1].is_null());
+
+            // (d1) Large -> small same-slot CreateBuffer failure falls back to existing growable buffer.
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 2, &[0xEFu8; 131073], 32));
+            let b2_grow = ctx.ce_inline_vbs[2].0;
+            assert_eq!(ctx.ce_inline_vbs[2].1, 262144);
+            assert_eq!(mdev.created_caps, vec![4096, 16384, 262144]);
+            let mut rel2 = 0usize;
+            let child2 = make_child(ptr::addr_of_mut!(rel2));
+            ctx.bound_vbs[2] = BoundPlacementBuf { child: child2, ..BoundPlacementBuf::EMPTY };
+            mdev.fail_create = true;
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 2, &[0x33u8; 64], 16));
+            assert_eq!(mdev.created_caps.len(), 3);
+            assert!(ctx.ce_inline_vbs_small[2][0].is_null());
+            assert!(ctx.bound_vbs[2].child.is_null());
+            assert_eq!(rel2, 1);
+            assert_eq!(mctx.binds.last().copied(), Some((2, b2_grow as usize, 16, 0)));
+            assert_eq!(&(&(*(b2_grow as *const MockBuf)).data)[..64], &[0x33u8; 64]);
+
+            // Map failure on fallback preserves a newly installed bound_vbs[2].
+            let mut rel2_fail = 0usize;
+            let child2_fail = make_child(ptr::addr_of_mut!(rel2_fail));
+            ctx.bound_vbs[2] = BoundPlacementBuf { child: child2_fail, ..BoundPlacementBuf::EMPTY };
+            mctx.fail_map = true;
+            assert!(!upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 2, &[0x77u8; 64], 16));
+            assert_eq!(ctx.bound_vbs[2].child, child2_fail);
+            assert_eq!(rel2_fail, 0);
+            child_release(child2_fail);
+            ctx.bound_vbs[2] = BoundPlacementBuf::EMPTY;
+            assert_eq!(rel2_fail, 1);
+
+            // (d2) Larger-small -> smaller-small same-slot fallback (64K reused for 64 B).
+            mdev.fail_create = false;
+            mctx.fail_map = false;
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 3, &[0x11u8; 20000], 24));
+            let b3_64k = ctx.ce_inline_vbs_small[3][2];
+            assert!(!b3_64k.is_null());
+            assert_eq!(mdev.created_caps, vec![4096, 16384, 262144, 65536]);
+            mdev.fail_create = true;
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 3, &[0x44u8; 64], 8));
+            assert_eq!(mdev.created_caps.len(), 4);
+            assert!(ctx.ce_inline_vbs_small[3][0].is_null());
+            assert_eq!(mctx.binds.last().copied(), Some((3, b3_64k as usize, 8, 0)));
+            assert_eq!(&(&(*(b3_64k as *const MockBuf)).data)[..64], &[0x44u8; 64]);
+
+            // (e) Cross-slot isolation: slot 4 never borrows from slots 0, 2, or 3.
+            let mut rel4 = 0usize;
+            let child4 = make_child(ptr::addr_of_mut!(rel4));
+            ctx.bound_vbs[4] = BoundPlacementBuf { child: child4, ..BoundPlacementBuf::EMPTY };
+            assert!(!upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 4, &[0x99u8; 64], 16));
+            assert_eq!(ctx.bound_vbs[4].child, child4);
+            assert_eq!(rel4, 0);
+            mdev.fail_create = false;
+            assert!(upload_and_bind_ce_inline_vb_imm(this_ptr, inner_ptr, 4, &[0x88u8; 64], 16));
+            let b4_4k = ctx.ce_inline_vbs_small[4][0];
+            assert_ne!(b4_4k, b0_4k);
+            assert!(ctx.bound_vbs[4].child.is_null());
+            assert_eq!(rel4, 1);
+            assert_eq!(&(&(*(b4_4k as *const MockBuf)).data)[..64], &[0x88u8; 64]);
+            assert_eq!(&(&(*(b0_4k as *const MockBuf)).data)[..64], &[0xABu8; 64]);
+
+            // (f) Replay path uses small size classes (always on) and writes expected bytes.
+            let cmds = [RecCmd::UploadAndBindDynamicVb {
+                slot: 5,
+                stride: 12,
+                data: vec![0x5Au8; 32],
+            }];
+            replay_recorded_cmds(this_ptr, &cmds, 0, false);
+            let b5_4k = ctx.ce_inline_vbs_small[5][0];
+            assert!(!b5_4k.is_null());
+            assert!(ctx.ce_inline_vbs[5].0.is_null());
+            assert_eq!(mdev.created_caps, vec![4096, 16384, 262144, 65536, 4096, 4096]);
+            assert_eq!(mctx.binds.last().copied(), Some((5, b5_4k as usize, 12, 0)));
+            assert_eq!(&(&(*(b5_4k as *const MockBuf)).data)[..32], &[0x5Au8; 32]);
+
+            // (g) release_ce_inline_vbs frees every buffer in both arrays with zero leaks.
+            release_ce_inline_vbs(ptr::addr_of_mut!(*ctx));
+            assert_eq!(mdev.released, mdev.created_caps.len());
+            assert!(ctx.ce_inline_vbs.iter().all(|&(p, c)| p.is_null() && c == 0));
+            assert!(ctx.ce_inline_vbs_small.iter().flatten().all(|&p| p.is_null()));
+        }
     }
 }
