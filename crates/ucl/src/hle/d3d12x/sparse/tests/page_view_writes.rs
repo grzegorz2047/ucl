@@ -837,6 +837,7 @@ fn land_shader_copies_env_and_range_subtraction() {
 
 #[test]
 fn shader_written_copy_lands_preserving_cpu_chunks_and_skipping_page_views() {
+    use std::time::{Duration, Instant};
     unsafe {
         let Some(mut v) = Views::new(4) else {
             return crate::gpu::recomp::runner::skip_test("no reserved buffers");
@@ -888,7 +889,12 @@ fn shader_written_copy_lands_preserving_cpu_chunks_and_skipping_page_views() {
             );
         }
 
-        let _ = v.s.drain_readbacks(Drain::TitleDone);
+        let t0 = Instant::now();
+        while !v.s.readbacks.lock().unwrap().rb_jobs.is_empty() {
+            let _ = v.s.drain_readbacks(Drain::TitleDone);
+            assert!(t0.elapsed() < Duration::from_secs(5), "the copy did not land");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let c0_chunk0 = std::slice::from_raw_parts(c0 as *const u8, CHUNK);
         let c0_chunk1 = std::slice::from_raw_parts((c0 + CHUNK) as *const u8, CHUNK);
         let c1_chunk0 = std::slice::from_raw_parts(c1 as *const u8, CHUNK);
