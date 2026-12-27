@@ -3616,6 +3616,7 @@ pub fn end_title(code: u32) -> ! {
         let now_ms = ordering_now_ms();
         SUBMIT_ORDER_COUNTERS.maybe_log("submit_order", now_ms, true);
         REFRESH_ORDER_COUNTERS.maybe_log("refresh_order", now_ms, true);
+        crate::stall_watch::log_frame_times_summary();
         crate::log::flush();
         // the title's threads stop first: with its fences at the maximum a running title thinks
         // the GPU is done and resets command allocators the GPU still runs (game B: a device

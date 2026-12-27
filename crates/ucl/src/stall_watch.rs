@@ -2,6 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,10 +13,353 @@ pub enum Api {
 }
 
 /// Frames presented so far for the active graphics API.
+/// D3D12 follows UCL `PresentX` calls; D3D11 follows `era_winrt::note_present()`.
 pub fn frames_shown(api: Api) -> u64 {
     match api {
         Api::D3D12 => crate::hle::d3d12x::present::activity().0,
         Api::D3D11 => crate::hle::era_winrt::presented(),
+    }
+}
+
+/// Draws issued so far for the active graphics API (D3D12 includes executed `DRAWS_PC`).
+pub fn draws_shown(api: Api) -> u64 {
+    match api {
+        Api::D3D12 => crate::hle::d3d12x::bind::draws_including_pc(),
+        Api::D3D11 => crate::hle::d3d11x::stall_activity().0,
+    }
+}
+
+pub const FRAME_TIMES_DEFAULT_MS: u64 = 33;
+pub const FRAME_TIMES_SUMMARY_EVERY: u64 = 600;
+
+// Fixed-size histogram: zero heap growth and O(1) insert inside Present.
+// Precision: 0.1 ms in [0, 200 ms), 1 ms in [200, 2000 ms), 10 ms in [2000, 10000 ms),
+// overflow bucket reported at 10000 ms.
+const HIST_B0: usize = 2000; // 0..200 ms @ 100 us
+const HIST_B1: usize = 1800; // 200..2000 ms @ 1000 us
+const HIST_B2: usize = 800; // 2000..10000 ms @ 10000 us
+const HIST_LEN: usize = HIST_B0 + HIST_B1 + HIST_B2 + 1;
+
+static FRAME_TIMES_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FRAME_TIMES_START: OnceLock<Instant> = OnceLock::new();
+static FRAME_TIMES_STATE: Mutex<Option<FrameTimeRecorder>> = Mutex::new(None);
+
+/// Parse `UCL_FRAME_TIMES`: `1` means `33 ms`, `0`/empty/invalid means disabled.
+pub fn parse_frame_times_ms(val: &str) -> Option<u64> {
+    match val.trim().parse::<u64>() {
+        Ok(0) | Err(_) => None,
+        Ok(1) => Some(FRAME_TIMES_DEFAULT_MS),
+        Ok(ms) => Some(ms),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LongFrame {
+    pub frame: u64,
+    pub dt_us: u64,
+    pub draws: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameTimeSummary {
+    pub count: u64,
+    pub gaps: u64,
+    pub median_us: u64,
+    pub p90_us: u64,
+    pub p99_us: u64,
+    pub over_25ms: u64,
+    pub over_33ms: u64,
+    pub over_50ms: u64,
+}
+
+fn hist_bucket(dt_us: u64) -> usize {
+    if dt_us < 200_000 {
+        (dt_us / 100) as usize
+    } else if dt_us < 2_000_000 {
+        HIST_B0 + ((dt_us - 200_000) / 1_000) as usize
+    } else if dt_us < 10_000_000 {
+        HIST_B0 + HIST_B1 + ((dt_us - 2_000_000) / 10_000) as usize
+    } else {
+        HIST_LEN - 1
+    }
+}
+
+fn hist_bucket_us(idx: usize) -> u64 {
+    if idx < HIST_B0 {
+        idx as u64 * 100
+    } else if idx < HIST_B0 + HIST_B1 {
+        200_000 + (idx - HIST_B0) as u64 * 1_000
+    } else if idx < HIST_B0 + HIST_B1 + HIST_B2 {
+        2_000_000 + (idx - HIST_B0 - HIST_B1) as u64 * 10_000
+    } else {
+        10_000_000
+    }
+}
+
+struct WindowCounts {
+    hist: Box<[u64; HIST_LEN]>,
+    count: u64,
+    over_25ms: u64,
+    over_33ms: u64,
+    over_50ms: u64,
+}
+
+impl WindowCounts {
+    fn new() -> Self {
+        Self {
+            hist: Box::new([0u64; HIST_LEN]),
+            count: 0,
+            over_25ms: 0,
+            over_33ms: 0,
+            over_50ms: 0,
+        }
+    }
+
+    fn push(&mut self, dt_us: u64) {
+        self.count += 1;
+        if dt_us > 25_000 {
+            self.over_25ms += 1;
+        }
+        if dt_us > 33_000 {
+            self.over_33ms += 1;
+        }
+        if dt_us > 50_000 {
+            self.over_50ms += 1;
+        }
+        self.hist[hist_bucket(dt_us)] += 1;
+    }
+
+    fn quantile_us(&self, rank_0based: u64) -> u64 {
+        let mut seen = 0u64;
+        for (idx, &n) in self.hist.iter().enumerate() {
+            if n == 0 {
+                continue;
+            }
+            seen += n;
+            if seen > rank_0based {
+                return hist_bucket_us(idx);
+            }
+        }
+        0
+    }
+
+    fn summarize(&self) -> Option<FrameTimeSummary> {
+        if self.count == 0 {
+            return None;
+        }
+        let n = self.count;
+        let median_us = if n % 2 == 0 {
+            (self.quantile_us(n / 2 - 1) + self.quantile_us(n / 2)) / 2
+        } else {
+            self.quantile_us(n / 2)
+        };
+        let p90_us = self.quantile_us(((n - 1) * 90) / 100);
+        let p99_us = self.quantile_us(((n - 1) * 99) / 100);
+        Some(FrameTimeSummary {
+            count: n,
+            gaps: 0,
+            median_us,
+            p90_us,
+            p99_us,
+            over_25ms: self.over_25ms,
+            over_33ms: self.over_33ms,
+            over_50ms: self.over_50ms,
+        })
+    }
+
+    fn clear(&mut self) {
+        self.hist.fill(0);
+        self.count = 0;
+        self.over_25ms = 0;
+        self.over_33ms = 0;
+        self.over_50ms = 0;
+    }
+}
+
+/// Pure frame-time collector; takes frame ID, monotonic timestamp, and draw count.
+/// Uses bounded fixed-size histograms (0.1 ms < 200 ms, 1 ms < 2 s, 10 ms < 10 s).
+pub struct FrameTimeRecorder {
+    threshold_us: u64,
+    prev: Option<(u64, u64, u64)>, // (frame, now_us, draws)
+    gaps: u64,
+    logged_at_count: u64,
+    total: WindowCounts,
+    window: WindowCounts,
+}
+
+impl FrameTimeRecorder {
+    pub fn new(threshold_ms: u64) -> Self {
+        Self {
+            threshold_us: threshold_ms.saturating_mul(1000),
+            prev: None,
+            gaps: 0,
+            logged_at_count: 0,
+            total: WindowCounts::new(),
+            window: WindowCounts::new(),
+        }
+    }
+
+    /// Record one presented frame. Ignores late or duplicate frame IDs without rewinding `prev`.
+    /// On a forward gap (`frame > prev + 1`), rebaselines without recording a multi-frame interval.
+    /// Returns a long-frame record when `dt` exceeds the threshold and a `(total, window)`
+    /// summary every `FRAME_TIMES_SUMMARY_EVERY` intervals.
+    pub fn record(
+        &mut self,
+        frame: u64,
+        now_us: u64,
+        draws: u64,
+    ) -> (Option<LongFrame>, Option<(FrameTimeSummary, FrameTimeSummary)>) {
+        let Some((prev_frame, prev_us, prev_draws)) = self.prev else {
+            self.prev = Some((frame, now_us, draws));
+            return (None, None);
+        };
+        if frame <= prev_frame {
+            return (None, None);
+        }
+        if frame > prev_frame.saturating_add(1) {
+            self.gaps += 1;
+            self.prev = Some((frame, now_us, draws));
+            return (None, None);
+        }
+        let dt_us = now_us.saturating_sub(prev_us);
+        let frame_draws = draws.saturating_sub(prev_draws);
+        self.prev = Some((frame, now_us, draws));
+        self.total.push(dt_us);
+        self.window.push(dt_us);
+        let long = (dt_us > self.threshold_us).then_some(LongFrame {
+            frame,
+            dt_us,
+            draws: frame_draws,
+        });
+        let summary = if self.window.count >= FRAME_TIMES_SUMMARY_EVERY {
+            let pair = self.total_summary().zip(self.window.summarize());
+            self.logged_at_count = self.total.count;
+            self.window.clear();
+            pair
+        } else {
+            None
+        };
+        (long, summary)
+    }
+
+    /// Emit the final total summary once if intervals have arrived since the last summary.
+    pub fn flush_summary(&mut self) -> Option<FrameTimeSummary> {
+        if self.total.count == 0 || self.total.count == self.logged_at_count {
+            return None;
+        }
+        self.logged_at_count = self.total.count;
+        self.total_summary()
+    }
+
+    pub fn total_summary(&self) -> Option<FrameTimeSummary> {
+        self.total.summarize().map(|mut s| {
+            s.gaps = self.gaps;
+            s
+        })
+    }
+}
+
+pub fn format_long_frame(lf: &LongFrame) -> String {
+    format!(
+        "frame time long: frame={}, dt={:.2}ms, draws={}",
+        lf.frame,
+        lf.dt_us as f64 / 1000.0,
+        lf.draws
+    )
+}
+
+pub fn format_frame_time_summary(label: &str, s: &FrameTimeSummary) -> String {
+    if s.gaps > 0 {
+        format!(
+            "frame times ({label}, n={}): median={:.2}ms, p90={:.2}ms, p99={:.2}ms, >25ms={}, >33ms={}, >50ms={}, gaps={}",
+            s.count,
+            s.median_us as f64 / 1000.0,
+            s.p90_us as f64 / 1000.0,
+            s.p99_us as f64 / 1000.0,
+            s.over_25ms,
+            s.over_33ms,
+            s.over_50ms,
+            s.gaps
+        )
+    } else {
+        format!(
+            "frame times ({label}, n={}): median={:.2}ms, p90={:.2}ms, p99={:.2}ms, >25ms={}, >33ms={}, >50ms={}",
+            s.count,
+            s.median_us as f64 / 1000.0,
+            s.p90_us as f64 / 1000.0,
+            s.p99_us as f64 / 1000.0,
+            s.over_25ms,
+            s.over_33ms,
+            s.over_50ms
+        )
+    }
+}
+
+fn init_frame_times(api: Api) {
+    let Some(threshold_ms) = std::env::var("UCL_FRAME_TIMES")
+        .ok()
+        .and_then(|v| parse_frame_times_ms(&v))
+    else {
+        return;
+    };
+    let _ = FRAME_TIMES_START.set(Instant::now());
+    if let Ok(mut guard) = FRAME_TIMES_STATE.lock() {
+        *guard = Some(FrameTimeRecorder::new(threshold_ms));
+    }
+    FRAME_TIMES_ACTIVE.store(true, Ordering::Release);
+    crate::xlog_info!(
+        "frame times: enabled (api={api:?}, threshold={threshold_ms}ms, summary_every={FRAME_TIMES_SUMMARY_EVERY}, hist=0.1ms<200ms/1ms<2s/10ms<10s)"
+    );
+}
+
+/// Record a presented frame with its actual increment ID when `UCL_FRAME_TIMES` is enabled.
+/// Single relaxed load when off.
+#[inline]
+pub fn note_frame(api: Api, frame: u64) {
+    if !FRAME_TIMES_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    record_frame_slow(api, frame);
+}
+
+#[cold]
+fn record_frame_slow(api: Api, frame: u64) {
+    let Some(start) = FRAME_TIMES_START.get() else {
+        return;
+    };
+    // Lock before sampling timestamp and draws so concurrent callers cannot record out of order.
+    let (long, summary) = {
+        let Ok(mut guard) = FRAME_TIMES_STATE.lock() else {
+            return;
+        };
+        let Some(rec) = guard.as_mut() else {
+            return;
+        };
+        let now_us = start.elapsed().as_micros() as u64;
+        let draws = draws_shown(api);
+        rec.record(frame, now_us, draws)
+    };
+    if let Some(lf) = long {
+        crate::xlog_info!("{}", format_long_frame(&lf));
+    }
+    if let Some((total, window)) = summary {
+        crate::xlog_info!("{}", format_frame_time_summary("total", &total));
+        crate::xlog_info!("{}", format_frame_time_summary("last600", &window));
+    }
+}
+
+/// Log the final cumulative frame-time summary once on exit if any new intervals were recorded.
+pub fn log_frame_times_summary() {
+    if !FRAME_TIMES_ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let summary = FRAME_TIMES_STATE
+        .lock()
+        .ok()
+        .and_then(|mut g| g.as_mut().and_then(|r| r.flush_summary()));
+    if let Some(s) = summary {
+        crate::xlog_info!("{}", format_frame_time_summary("total", &s));
+        crate::log::flush();
     }
 }
 
@@ -448,8 +793,9 @@ fn format_hud_line(api: Api, presents: u64, fps: f64, ms: f64, vram_bytes: (u64,
 }
 
 /// Start the stall watchdog (unless `UCL_NO_STALL_WATCH` is set) and, independently,
-/// `UCL_PAUSE_TRACE` when enabled.
+/// `UCL_FRAME_TIMES` and `UCL_PAUSE_TRACE` when enabled.
 pub fn start(api: Api) {
+    init_frame_times(api);
     start_pause_trace(api);
     if std::env::var_os("UCL_NO_STALL_WATCH").is_some() {
         return;
@@ -927,5 +1273,153 @@ mod tests {
         assert_eq!(lines[5], "  thread 1 'idle' cpu=0.0ms [2x]: wait");
         let ongoing = b.format_report(&after, 1_000, 10_000, true, 2);
         assert!(ongoing.starts_with("PAUSE TRACE #2 (ongoing): began=1000ms, duration=10000ms, threads=3"));
+    }
+
+    #[test]
+    fn frame_times_parser() {
+        assert_eq!(parse_frame_times_ms(""), None);
+        assert_eq!(parse_frame_times_ms("0"), None);
+        assert_eq!(parse_frame_times_ms("abc"), None);
+        assert_eq!(parse_frame_times_ms("1"), Some(33));
+        assert_eq!(parse_frame_times_ms(" 1 "), Some(33));
+        assert_eq!(parse_frame_times_ms("25"), Some(25));
+    }
+
+    #[test]
+    fn frame_times_tracks_long_frames_and_summary() {
+        let mut r = FrameTimeRecorder::new(33);
+        // Baseline frame produces no interval.
+        assert_eq!(r.record(1, 0, 10), (None, None));
+        assert_eq!(r.record(2, 16_000, 50), (None, None));
+        assert_eq!(r.record(3, 42_000, 150), (None, None)); // 26 ms (>25, <=33)
+        let (long, summary) = r.record(4, 76_000, 320); // 34 ms (>33, <=50)
+        assert_eq!(
+            long,
+            Some(LongFrame {
+                frame: 4,
+                dt_us: 34_000,
+                draws: 170,
+            })
+        );
+        assert!(summary.is_none());
+        let (long2, _) = r.record(5, 136_000, 520); // 60 ms (>50)
+        assert_eq!(
+            long2,
+            Some(LongFrame {
+                frame: 5,
+                dt_us: 60_000,
+                draws: 200,
+            })
+        );
+        let s = r.total_summary().unwrap();
+        assert_eq!(s.count, 4);
+        assert_eq!(s.median_us, 30_000); // avg of 26_000 and 34_000
+        assert_eq!(s.p90_us, 34_000);
+        assert_eq!(s.p99_us, 34_000);
+        assert_eq!((s.over_25ms, s.over_33ms, s.over_50ms), (3, 2, 1));
+        assert_eq!(
+            format_long_frame(&long2.unwrap()),
+            "frame time long: frame=5, dt=60.00ms, draws=200"
+        );
+        assert_eq!(
+            format_frame_time_summary("total", &s),
+            "frame times (total, n=4): median=30.00ms, p90=34.00ms, p99=34.00ms, >25ms=3, >33ms=2, >50ms=1"
+        );
+    }
+
+    #[test]
+    fn frame_times_flushes_at_599_600_601_without_duplicate() {
+        // 599 intervals: no periodic summary; exit flush emits n=599 once.
+        let mut r599 = FrameTimeRecorder::new(33);
+        let mut now = 0u64;
+        assert_eq!(r599.record(1, now, 0), (None, None));
+        for i in 2..=600 {
+            now += 16_000;
+            assert!(r599.record(i, now, i).1.is_none());
+        }
+        assert_eq!(r599.flush_summary().unwrap().count, 599);
+        assert!(r599.flush_summary().is_none());
+
+        // 600 intervals: periodic summary emitted; exit flush emits nothing.
+        let mut r600 = FrameTimeRecorder::new(33);
+        now = 0;
+        assert_eq!(r600.record(1, now, 0), (None, None));
+        let mut emitted = None;
+        for i in 2..=601 {
+            now += if i == 100 { 40_000 } else { 16_000 };
+            let (_, s) = r600.record(i, now, i);
+            if s.is_some() {
+                emitted = s;
+            }
+        }
+        let (total, window) = emitted.expect("summary at 600 intervals");
+        assert_eq!(total.count, FRAME_TIMES_SUMMARY_EVERY);
+        assert_eq!(window.count, FRAME_TIMES_SUMMARY_EVERY);
+        assert_eq!((total.over_25ms, total.over_33ms, total.over_50ms), (1, 1, 0));
+        assert!(r600.flush_summary().is_none());
+
+        // 601 intervals: periodic emitted at 600; exit flush emits n=601 once.
+        assert!(r600.record(602, now + 16_000, 602).1.is_none());
+        assert_eq!(r600.flush_summary().unwrap().count, 601);
+        assert!(r600.flush_summary().is_none());
+    }
+
+    #[test]
+    fn frame_times_total_quantiles_do_not_freeze_after_120k() {
+        let mut r = FrameTimeRecorder::new(33);
+        let mut now = 0u64;
+        assert_eq!(r.record(1, now, 0), (None, None));
+        let mut frame = 2u64;
+        for _ in 0..120_000 {
+            now += 16_000;
+            let _ = r.record(frame, now, frame);
+            frame += 1;
+        }
+        for _ in 0..1_800 {
+            now += 60_000;
+            let _ = r.record(frame, now, frame);
+            frame += 1;
+        }
+        let s = r.total_summary().unwrap();
+        assert_eq!(s.count, 121_800);
+        assert_eq!(s.over_50ms, 1_800);
+        assert_eq!(s.median_us, 16_000);
+        assert_eq!(s.p99_us, 60_000);
+    }
+
+    #[test]
+    fn frame_times_ignores_stale_or_duplicate_frame_ids() {
+        let mut r = FrameTimeRecorder::new(33);
+        assert_eq!(r.record(10, 100_000, 100), (None, None));
+        assert_eq!(r.record(10, 150_000, 120), (None, None)); // duplicate ID
+        assert_eq!(r.record(9, 160_000, 130), (None, None)); // stale ID
+        // Next valid frame measures from frame 10 baseline without rewinding.
+        let (long, _) = r.record(11, 140_000, 150);
+        assert_eq!(
+            long,
+            Some(LongFrame {
+                frame: 11,
+                dt_us: 40_000,
+                draws: 50,
+            })
+        );
+        assert_eq!(r.total_summary().unwrap().count, 1);
+    }
+
+    #[test]
+    fn frame_times_rebaselines_on_gap_and_ignores_late_id() {
+        let mut r = FrameTimeRecorder::new(33);
+        assert_eq!(r.record(10, 100_000, 100), (None, None));
+        // Forward gap (10 -> 12): rebaseline, no spurious 33.334 ms long frame.
+        assert_eq!(r.record(12, 133_334, 200), (None, None));
+        // Late ID (11 < 12): ignored without rewinding prev.
+        assert_eq!(r.record(11, 133_335, 150), (None, None));
+        assert!(r.total_summary().is_none());
+        // Next contiguous ID measures from frame 12 baseline.
+        let (long, _) = r.record(13, 150_000, 260);
+        assert!(long.is_none());
+        let s = r.total_summary().unwrap();
+        assert_eq!((s.count, s.gaps, s.median_us), (1, 1, 16_600));
+        assert!(format_frame_time_summary("total", &s).ends_with(", gaps=1"));
     }
 }

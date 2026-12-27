@@ -4194,6 +4194,7 @@ unsafe fn present_now(
         }
     }
     let n = PRESENTS.fetch_add(1, Ordering::Relaxed);
+    crate::stall_watch::note_frame(crate::stall_watch::Api::D3D12, n + 1);
     compile_overlay::note_present(n + 1);
     if (n + 1) % 300 == 0 {
         super::va_checks::summary("present");
