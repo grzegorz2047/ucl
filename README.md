@@ -1,6 +1,6 @@
 # UCL
 
-UCL is an emulator for Xbox one, Xbox Series X|S GDK titles. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 11, 12. Tested in multiple titles.
+UCL is an emulator for Xbox, Xbox one, Xbox Series. It runs x64 game code on the host CPU and translates console GPU programs for Direct3D 11, 12.
 
 ## Run a title on your PC
 
