@@ -1,6 +1,7 @@
 //! ERA's x64 compatibility runtime uses 32-bit byte offsets into a guest
 //! window. Its physical pages can have several live CPU aliases, even with
 //! UMA disabled. Keep page identifiers private to UCL and map shared views.
+use crate::hle::d3d11x::tex_watch;
 use super::{fnd, mem, thr, sanitize_protect, BOOL, HANDLE, PHYS_PAGE};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
@@ -241,6 +242,9 @@ struct Region {
     changed: Vec<usize>,
 }
 
+/// Mapping more than this ends the watch of all pages.
+const MOST_BACKING: usize = 32 << 20;
+
 // More changes than this are not followed: the alias index is made anew.
 const MOST_CHANGES: usize = 1 << 15;
 
@@ -347,6 +351,15 @@ impl Region {
         split
     }
 
+    /// `[start, end)` with the rest of the views that it cuts. `unmap` takes these away for a
+    /// moment.
+    fn with_cut_views(&self, start: usize, end: usize) -> (usize, usize) {
+        let view = |at: usize| self.parts.range(..=at).next_back().filter(|p| p.1.1.is_some());
+        let lo = view(start).map_or(start, |(&at, _)| at);
+        let hi = view(end.saturating_sub(1)).map_or(end, |(_, &(limit, _))| limit.max(end));
+        (lo, hi)
+    }
+
     unsafe fn unmap(&mut self, start: usize, end: usize) -> Result<()> {
         if !start.is_multiple_of(SMALL) || !end.is_multiple_of(SMALL) {
             return Err(INVALID);
@@ -442,8 +455,38 @@ impl Space {
         (all.len() <= MOST_CHANGES).then_some(all)
     }
 
+    /// The memory behind `pages`. None if some of it is unknown, or if it is a lot.
+    fn backings(&self, pages: &[usize], unit: usize) -> Option<Vec<(usize, usize, usize)>> {
+        if pages.len() > MOST_BACKING / unit { return None; }
+        Some(self.runs(pages, unit, true).ok()?.iter().map(|r| (r.section.handle, r.offset, r.len)).collect())
+    }
+
+    unsafe fn unmap(&mut self, addr: usize, len: usize) -> Result<()> {
+        let region = self.region(addr, len).ok_or(INVALID)?;
+        tex_watch::before_unmap(addr, addr + len);
+        tex_watch::before_map_change(region.with_cut_views(addr, addr + len), Some(&[]));
+        region.unmap(addr, addr + len)
+    }
+
+    unsafe fn protect(&mut self, addr: usize, len: usize, p: u32, old: *mut u32) -> Result<()> {
+        let region = self.region(addr, len).ok_or(INVALID)?;
+        tex_watch::before_map_change((addr, addr + len), Some(&[]));
+        // Windows writes to `old`, and no handler sees it fail there.
+        if !old.is_null() { tex_watch::before_kernel_write(old as usize, size_of::<u32>()); }
+        region.protect(addr, addr + len, p, old)
+    }
+
+    /// Commits pages that are there already, which gives them new rights.
+    unsafe fn commit(&mut self, addr: usize, len: usize, kind: u32, p: u32) -> *mut c_void {
+        tex_watch::before_map_change((addr, addr + len), Some(&[]));
+        mem::VirtualAlloc(addr as _, len, kind, p)
+    }
+
     /// Ends the region and its views.
     fn release(&mut self, base: usize) {
+        let Some(r) = self.regions.get(&base) else { return };
+        tex_watch::before_unmap(r.base, r.end);
+        tex_watch::before_map_change((r.base, r.end), Some(&[]));
         let Some(r) = self.regions.remove(&base) else { return };
         let views = r.parts.iter().filter(|(_, p)| p.1.is_some()).map(|(&at, _)| at);
         for at in r.changed.iter().copied().chain(views) {
@@ -531,6 +574,12 @@ impl Space {
         let mirror = addr == 0 && pages.len() == COUNT && unit == PHYS_PAGE;
         let runs = self.runs(pages, unit, mirror)?;
         let len = pages.len() * unit;
+        let backings = self.backings(pages, unit);
+        let range = self.region(addr, len).map_or((addr, addr), |r| {
+            tex_watch::before_unmap(addr, addr + len);
+            r.with_cut_views(addr, addr + len)
+        });
+        tex_watch::before_map_change(range, backings.as_deref());
         if addr != 0 {
             if let Some(region) = self.region(addr, len) {
                 if replace {
@@ -642,16 +691,14 @@ pub(super) unsafe fn map_title(addr: usize, n: usize, p: u32, arr: *mut usize) -
     let mut space = SPACE.get().unwrap().lock().unwrap();
     if arr.is_null() {
         let len = n * PHYS_PAGE;
-        let region = space.region(addr, len).ok_or(INVALID)?;
+        space.region(addr, len).ok_or(INVALID)?;
         MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-        crate::hle::d3d11x::tex_watch::unprotect_all();
-        let res = region.unmap(addr, addr + len);
+        let res = space.unmap(addr, len);
         MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         res?;
         return Ok(addr as _);
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = space.map(addr, std::slice::from_raw_parts(arr, n), PHYS_PAGE, p);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     if let Err(err) = result {
@@ -671,7 +718,6 @@ pub(crate) unsafe extern "system" fn NtMapUserPhysicalPages(
     }
     let mut g = space.lock().unwrap();
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    crate::hle::d3d11x::tex_watch::unprotect_all();
     let result = g.map_ex(*addr, std::slice::from_raw_parts(arr, n), SMALL, sanitize_protect(p), true);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     match result {
@@ -701,7 +747,6 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
         return Some(boolean(Err(fnd::ERROR_INVALID_ADDRESS)));
     }
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    crate::hle::d3d11x::tex_watch::unprotect_all();
     space.release(addr);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(1)
@@ -709,20 +754,32 @@ pub(super) unsafe fn release(addr: usize, size: usize) -> Option<BOOL> {
 
 pub(super) unsafe fn decommit(addr: usize, len: usize) -> Option<BOOL> {
     let mut space = SPACE.get()?.lock().unwrap();
-    let region = space.region(addr, len)?;
+    space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    crate::hle::d3d11x::tex_watch::unprotect_all();
-    let res = region.unmap(addr, addr + len);
+    let res = space.unmap(addr, len);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(boolean(res))
 }
 
+/// `VirtualAlloc` of `kind`, which commits and does not reserve, in a region of the guest. None if
+/// it is elsewhere.
+pub(super) unsafe fn commit(addr: usize, len: usize, kind: u32, p: u32) -> Option<*mut c_void> {
+    let mut space = SPACE.get()?.lock().unwrap();
+    space.region(addr, len)?;
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    let res = space.commit(addr, len, kind, p);
+    let err = fnd::GetLastError();
+    MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    drop(space);
+    fnd::SetLastError(err);
+    Some(res)
+}
+
 pub(super) unsafe fn protect(addr: usize, len: usize, p: u32, old: *mut u32) -> Option<BOOL> {
     let mut space = SPACE.get()?.lock().unwrap();
-    let region = space.region(addr, len)?;
+    space.region(addr, len)?;
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-    crate::hle::d3d11x::tex_watch::unprotect_all();
-    let res = region.protect(addr, addr + len, p, old);
+    let res = space.protect(addr, len, p, old);
     MAP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
     Some(boolean(res))
 }
@@ -1061,6 +1118,145 @@ mod tests {
                 }
             }
             assert!(done > 200, "{done} changes were made");
+        }
+    }
+
+    /// Random changes of the address space with a watch on some pages. A page whose watch goes on
+    /// must be read-only at every address where it can be seen after the change.
+    #[test]
+    fn a_watched_page_has_no_writable_alias_after_a_change() {
+        use tex_watch::tests as watch;
+        let _g = watch::lock();
+        unsafe {
+            let mut s = Space::default();
+            let first = s.allocate(8).unwrap();
+            let frame = first * (PHYS_PAGE / SMALL);
+            let (rw, ro) = (mem::PAGE_READWRITE, mem::PAGE_READONLY);
+            let all: Vec<usize> = (first..first + 8).collect();
+            let full = s.map(0, &all, PHYS_PAGE, rw).unwrap();
+            let window = Region::new(0, 8 * PHYS_PAGE).unwrap();
+            let (base, small) = (window.base, 8 * PHYS_PAGE / SMALL);
+            s.regions.insert(base, window);
+            let mut seed = 0x1234_5677u32;
+            let mut next = |n: usize| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as usize % n
+            };
+            let (mut extra, mut kept, mut ended) = (Vec::new(), 0, 0);
+            for step in 0..600 {
+                let index = AliasIndex::new(&s);
+                let mut toks = Vec::new();
+                for _ in 0..12 {
+                    let va = full + next(small) * SMALL;
+                    let info = aliases_in(&index, va, SMALL).unwrap();
+                    let bk = info[0].0;
+                    if let Some(t) = watch::watch_aliases(va, SMALL, info) { toks.push((bk, va, t)); }
+                }
+                toks.retain(|t| watch::still_clean(&t.2));
+                match next(8) {
+                    0..=2 => {
+                        let n = 1 + next(20);
+                        let at = base + next(small - n) * SMALL;
+                        let pages: Vec<usize> = (0..n).map(|_| frame + next(small)).collect();
+                        let _ = s.map_ex(at, &pages, SMALL, if next(3) == 0 { ro } else { rw }, true);
+                    }
+                    3 => {
+                        let at = base + next(8) * PHYS_PAGE;
+                        let _ = s.map_ex(at, &[first + next(8)], PHYS_PAGE, rw, true);
+                    }
+                    4 => {
+                        let n = 1 + next(30);
+                        let _ = s.unmap(base + next(small - n) * SMALL, n * SMALL);
+                    }
+                    5 => {
+                        let (n, mut old) = (1 + next(20), 0);
+                        let _ = s.protect(base + next(small - n) * SMALL, n * SMALL, if next(2) == 0 { ro } else { rw }, &mut old);
+                    }
+                    6 => extra.push(s.map(0, &all[..1 + next(8)], PHYS_PAGE, rw).unwrap()),
+                    _ => if let Some(at) = extra.pop() { s.release(at); },
+                }
+                let index = AliasIndex::new(&s);
+                for (bk, va, tok) in toks {
+                    if !watch::still_clean(&tok) { ended += 1; continue; }
+                    let info = aliases_in(&index, va, SMALL).unwrap();
+                    assert_eq!(info[0].0, bk);
+                    for &a in &info[0].1 {
+                        let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                        assert_ne!(mem::VirtualQuery(a as _, &mut m, std::mem::size_of_val(&m)), 0);
+                        // (another test can end the watch in between)
+                        assert!(m.Protect == ro || !watch::still_clean(&tok), "step {step}: {a:#x} is {:#x}", m.Protect);
+                    }
+                    kept += 1;
+                }
+            }
+            assert!(kept > 500 && ended > 100, "{kept} watches went on, {ended} ended");
+            tex_watch::unprotect_all();
+        }
+    }
+
+    /// A watch on one page. (Another test can end it at any time.)
+    fn watched(s: &Space, at: usize) -> tex_watch::WatchToken {
+        use tex_watch::tests as watch;
+        let once = || watch::watch_aliases(at, SMALL, aliases_in(&AliasIndex::new(s), at, SMALL)?);
+        (0..200).find_map(|_| once().filter(watch::still_clean)).expect("the watch never lasted")
+    }
+
+    /// An unmap takes the whole view away for a moment, with the rights that a page has then.
+    #[test]
+    fn unmap_ends_the_watches_in_the_rest_of_the_view() {
+        use tex_watch::tests as watch;
+        let _g = watch::lock();
+        unsafe {
+            let mut s = Space::default();
+            let first = s.allocate(2).unwrap();
+            // Each of the two pages has a view of its own.
+            let a = s.map(0, &[first, first + 1], PHYS_PAGE, mem::PAGE_READWRITE).unwrap();
+            let view = PHYS_PAGE / SMALL;
+            let cut = |s: &mut Space, lo: usize, hi: usize| {
+                let (lo, hi) = s.region(a, 1).unwrap().with_cut_views(a + lo * SMALL, a + hi * SMALL);
+                ((lo - a) / SMALL, (hi - a) / SMALL)
+            };
+            assert_eq!((cut(&mut s, 3, 4), cut(&mut s, 3, view + 1)), ((0, view), (0, 2 * view)));
+            let toks = [watched(&s, a), watched(&s, a + PHYS_PAGE - SMALL)];
+            assert_eq!(s.unmap(a + 3 * SMALL, SMALL), Ok(()));
+            assert!(toks.iter().all(|t| !watch::still_clean(t)));
+            assert_eq!([cut(&mut s, 3, 4), cut(&mut s, 1, 2), cut(&mut s, 3, 5)], [(3, 4), (0, 3), (3, view)]);
+        }
+    }
+
+    #[test]
+    fn protect_and_commit_end_the_watch_of_what_they_write() {
+        use tex_watch::tests as watch;
+        let _g = watch::lock();
+        unsafe {
+            let mut s = Space::default();
+            let first = s.allocate(1).unwrap();
+            let (rw, ro) = (mem::PAGE_READWRITE, mem::PAGE_READONLY);
+            let a = s.map(0, &[first], PHYS_PAGE, rw).unwrap();
+            let b = s.map(0, &[first], PHYS_PAGE, rw).unwrap();
+            let rights = |at: usize| {
+                let mut m: mem::MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                assert_ne!(mem::VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)), 0);
+                m.Protect
+            };
+            // The old rights go to a watched page.
+            let old = (a + 2 * SMALL + 8) as *mut u32;
+            let t = watched(&s, a + 2 * SMALL);
+            assert_eq!(s.protect(a + SMALL, SMALL, ro, old), Ok(()));
+            assert!(!watch::still_clean(&t));
+            assert_eq!((old.read(), rights(a + SMALL)), (rw, ro));
+            // A commit makes pages writable that are read-only for a watch, or for the title.
+            let t = watched(&s, b + 3 * SMALL);
+            assert_eq!(s.commit(a + 3 * SMALL + 5, 1, mem::MEM_COMMIT, rw) as usize, a + 3 * SMALL);
+            assert!(!watch::still_clean(&t));
+            assert_eq!((rights(a + 3 * SMALL), rights(b + 3 * SMALL)), (rw, rw));
+            assert!(s.commit(a + SMALL, SMALL, mem::MEM_COMMIT | mem::MEM_RESET, rw).is_null());
+            assert_eq!(rights(a + SMALL), ro);
+            let t = watched(&s, b + SMALL);
+            assert_eq!(s.commit(a + SMALL, SMALL, mem::MEM_COMMIT, rw) as usize, a + SMALL);
+            assert!(!watch::still_clean(&t));
+            assert_eq!((rights(a + SMALL), rights(b + SMALL)), (rw, rw));
+            assert!(s.region(a, PHYS_PAGE + 1).is_none());
         }
     }
 

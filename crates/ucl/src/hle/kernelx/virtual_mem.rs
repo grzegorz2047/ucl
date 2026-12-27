@@ -505,7 +505,9 @@ pub unsafe extern "system" fn VirtualAlloc(addr: *const c_void, size: usize, t: 
     }
     let alloc_type = sanitize_alloc_type(t);
     let protection = sanitize_protect(p);
-    let mut q = commit_cpu_alloc(addr, size, alloc_type, protection);
+    let commit_only = alloc_type & (mem::MEM_COMMIT | mem::MEM_RESERVE) == mem::MEM_COMMIT && !addr.is_null() && size != 0;
+    let guest = if commit_only { super::era32::commit(addr as usize, size, alloc_type, protection) } else { None };
+    let mut q = guest.unwrap_or_else(|| commit_cpu_alloc(addr, size, alloc_type, protection));
     // ERA can commit into a free part of its guest window. Reserve only the
     // exact requested range, never rounding the base down over a neighbour.
     let reserve_guest = q.is_null() && t == mem::MEM_COMMIT && !addr.is_null() && size != 0
