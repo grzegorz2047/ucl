@@ -1135,6 +1135,26 @@ fn is_live_child(p: *mut c_void) -> bool {
             .is_some_and(|set| set.lock().unwrap().contains(&(p as usize)))
 }
 
+/// The wrapper that a view descriptor names beside its host view `srv`: the view itself, or the
+/// resource it was composed from. The title can keep a descriptor longer than the wrapper, and
+/// another object can have its address by then. Null if it is gone or doesn't belong to `srv`.
+unsafe fn view_owner(wrap: *mut c_void, srv: *mut c_void) -> *mut c_void {
+    if !is_live_child(wrap) { return ptr::null_mut(); }
+    let child = &*(wrap as *const D3D11ChildObj);
+    let inner = child_inner_slot(child).load(Ordering::Acquire);
+    let owns = match child_kind_of(wrap) {
+        Some(ChildKind::View) => inner == srv,
+        Some(ChildKind::Resource) => child.default_pc_srv.load(Ordering::Acquire) == srv as usize || {
+            let get_res: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) = std::mem::transmute(pc_slot(srv, 7));
+            let mut res = RetainedPc(ptr::null_mut());
+            get_res(srv, &mut res.0);
+            !inner.is_null() && res.as_ptr() == inner
+        },
+        _ => false,
+    };
+    if owns { wrap } else { ptr::null_mut() }
+}
+
 struct SrvLifetimePool {
     quarantine: VecDeque<usize>,
     evicted: HashSet<usize>,
@@ -10396,7 +10416,7 @@ unsafe fn replay_ce_packets(
                         } else {
                             ptr::null_mut()
                         };
-                        let aux_ptr = if is_live_child(raw_aux) { raw_aux } else { ptr::null_mut() };
+                        let aux_ptr = view_owner(raw_aux, bind_srv);
                         if let Some(rec) = ctx_recorder(this) {
                             rec.cmds.push(RecCmd::BindSrvSingle {
                                 pc_slot: pc_srv_slot,
@@ -18199,6 +18219,41 @@ mod tests {
             packet[2] ^= 1 << 16;
             ctx_set_fast_resources_from_batch_debug(ctx, packet.as_ptr().cast(), 36);
             assert_eq!(CALLS.lock().unwrap().as_slice(), &[(8, 1, pc_srv_sentinel as usize)]);
+
+            // The wrapper is gone, and another view with guest memory has its address now.
+            static ASKED: AtomicU32 = AtomicU32::new(0);
+            static RESOURCE: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "system" fn other_get_resource(_: *mut c_void, out: *mut *mut c_void) {
+                ASKED.fetch_add(1, Ordering::Relaxed);
+                *out = RESOURCE.load(Ordering::Relaxed) as *mut c_void;
+            }
+            let mut other_vtbl = obj_vtbl;
+            other_vtbl[7] = other_get_resource as usize;
+            let mut mock_other = MockObj { vtbl: other_vtbl.as_ptr() };
+            let other = wrap_child(&mut mock_other as *mut _ as *mut c_void, ChildKind::View, ptr::null_mut());
+            let guest = [0u8; 64];
+            (*(other as *mut D3D11ChildObj)).placement_va = guest.as_ptr() as _;
+            (*(other as *mut D3D11ChildObj)).placement_size = 64;
+            ptr::copy_nonoverlapping((srv_wrap as *const u8).add(0x30), srv.as_mut_ptr().cast(), 32);
+            packet[1..].copy_from_slice(&srv);
+            ptr::write_unaligned(packet.as_mut_ptr().add(5).cast(), other as usize as u64);
+            CALLS.lock().unwrap().clear();
+            ctx_set_fast_resources_from_batch_debug(ctx, packet.as_ptr().cast(), 36);
+            assert_eq!(CALLS.lock().unwrap().as_slice(), &[(8, 1, pc_srv_sentinel as usize)]);
+            assert_eq!(ASKED.load(Ordering::Relaxed), 0, "the memory of the other view was uploaded");
+            // A resource owns the views made from it.
+            let pc_other = &mut mock_other as *mut _ as *mut c_void;
+            let resource = &*(cb_wrap as *const D3D11ChildObj);
+            assert_eq!(view_owner(srv_wrap, pc_srv_sentinel), srv_wrap);
+            assert!(view_owner(cb_wrap, pc_other).is_null());
+            RESOURCE.store(pc_cb_sentinel as usize, Ordering::Relaxed);
+            assert_eq!(view_owner(cb_wrap, pc_other), cb_wrap);
+            RESOURCE.store(0, Ordering::Relaxed);
+            resource.default_pc_srv.store(pc_other as usize, Ordering::Relaxed);
+            assert_eq!(view_owner(cb_wrap, pc_other), cb_wrap);
+            resource.default_pc_srv.store(0, Ordering::Relaxed);
+            child_release(other);
+            assert!(view_owner(other, pc_other).is_null());
 
             // An image descriptor that can't become a texture (no device here) empties the slot.
             packet[1..].copy_from_slice(&[0x0039_2bb0, 0x0250_0000, 0x4017_c05e, 0x9080_0fac, 0, 0, 0, 0]);
