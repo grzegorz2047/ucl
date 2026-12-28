@@ -288,22 +288,36 @@ impl Inner {
     }
 
     /// Call it after ranges have become clean. Writes the values that waited only for these.
-    unsafe fn settled(&mut self) {
-        self.dirty = self.ranges.iter().filter(|r| r.dirty).count();
+    /// Returns `true` if `dirty`, `fences`, `flush_requested`, or `queued` changed.
+    unsafe fn settled(&mut self) -> bool {
+        let mut changed = false;
+        let dirty = self.ranges.iter().filter(|r| r.dirty).count();
+        if dirty != self.dirty {
+            self.dirty = dirty;
+            changed = true;
+        }
         if !self.ranges.iter().any(|r| r.dirty && r.own.is_none()) {
             self.dirty_draws = 0;
         }
         if self.dirty == 0 {
-            self.fences.clear();
-            self.flush_requested = false;
+            if !self.fences.is_empty() {
+                self.fences.clear();
+                changed = true;
+            }
+            if self.flush_requested {
+                self.flush_requested = false;
+                changed = true;
+            }
         }
         while let Some(w) = self.queued.front() {
-            if self.ranges.iter().any(|r| r.dirty && r.first_gen < w.before) { return; }
+            if self.ranges.iter().any(|r| r.dirty && r.first_gen < w.before) { return changed; }
             // The title may have freed the page in the meantime. Ask again before giving up, as
             // `tex_watch` can protect a page between its release and the check.
             if (0..3).any(|_| w.writable()) { write_value(w.dst, w.val, w.is64); }
             self.queued.pop_front();
+            changed = true;
         }
+        changed
     }
 
     /// The earliest fence that may still have to wait, 0 if there is none.
@@ -322,15 +336,16 @@ impl Inner {
         if self.dirty != 0 { self.fences.push((fence, now)); }
     }
 
-    /// Whether exports before `fence` are still on their way to guest memory. Never waits for the
-    /// GPU. `None`: they need a flush, as no copy that has been started holds them.
-    unsafe fn poll_fence(&mut self, fence: u64) -> Option<bool> {
+    /// Whether exports before `fence` are still on their way to guest memory, plus whether the
+    /// poll mutated dirty/fence/queued state that must be republished to `DIRTY`. Never waits for
+    /// the GPU. `None`: they need a flush, as no copy that has been started holds them.
+    unsafe fn poll_fence(&mut self, fence: u64) -> Option<(bool, bool)> {
         if !MT_PROTECTED.load(Ordering::Acquire) { return None; }
         let before = self.fences.iter().filter(|f| f.0 <= fence).map(|f| f.1).max()?;
         // The context must not be used here during a draw. The thread can't be suspended during such
         // a dispatch, so that is over soon, and the next poll goes on.
         if self.drawing.is_some() {
-            return self.dispatching().then(|| self.ranges.iter().any(|r| r.dirty && r.first_gen < before));
+            return self.dispatching().then(|| (self.ranges.iter().any(|r| r.dirty && r.first_gen < before), false));
         }
         let held = |g: &Inner| g.ranges.iter().any(|r| r.dirty && r.first_gen < before);
         let started = |r: &Range| r.copies.iter().any(|c| c.next_gen == 0 || c.next_gen >= before);
@@ -338,17 +353,17 @@ impl Inner {
         // context. Another thread would wait for it here with `Inner` locked, so it leaves the
         // copies to the helper.
         let mine = self.owner_tid == 0 || self.owner_tid == cur_tid();
-        if mine && held(self) { land_ready(self); }
+        let changed = if mine && held(self) { land_ready(self) } else { false };
         if !held(self) {
             self.fences.retain(|f| f.1 > before);
-            return Some(false);
+            return Some((false, true));
         }
         if self.ranges.iter().any(|r| r.dirty && r.first_gen < before && !started(r)) { return None; }
         if !mine {
             let helper = helper().filter(|_| self.multithread.is_some())?;
             self.asked = true;
             helper.unpark();
-            return Some(true);
+            return Some((true, changed));
         }
         // The title may do nothing but ask from now on.
         if !self.submitted {
@@ -357,7 +372,7 @@ impl Inner {
             self.flushed_us = now_us();
             self.left_out = false;
         }
-        Some(true)
+        Some((true, changed))
     }
 
     fn on_its_way(&self) -> bool {
@@ -466,6 +481,93 @@ fn sync_dirty_entry(
     }
     refresh_dirty_bounds(&reg);
     DIRTY_COUNT.store(reg.len(), Ordering::Release);
+}
+
+struct DirtySnap {
+    state: Arc<Mutex<Inner>>,
+    ctx: usize,
+    owner_tid: u32,
+    earliest_fence: u64,
+    seq: u64,
+}
+
+enum DirtySnapshot {
+    Empty,
+    One(DirtySnap),
+    Many(Vec<DirtySnap>),
+}
+
+impl DirtySnapshot {
+    fn push(&mut self, item: DirtySnap) {
+        match self {
+            Self::Empty => *self = Self::One(item),
+            Self::One(_) => {
+                let Self::One(first) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+                *self = Self::Many(vec![first, item]);
+            }
+            Self::Many(items) => items.push(item),
+        }
+    }
+}
+
+struct DirtySnapshotIter {
+    one: Option<DirtySnap>,
+    many: std::vec::IntoIter<DirtySnap>,
+}
+
+impl Iterator for DirtySnapshotIter {
+    type Item = DirtySnap;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.one.take().or_else(|| self.many.next())
+    }
+}
+
+impl IntoIterator for DirtySnapshot {
+    type Item = DirtySnap;
+    type IntoIter = DirtySnapshotIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => DirtySnapshotIter { one: None, many: Vec::new().into_iter() },
+            Self::One(item) => DirtySnapshotIter { one: Some(item), many: Vec::new().into_iter() },
+            Self::Many(items) => DirtySnapshotIter { one: None, many: items.into_iter() },
+        }
+    }
+}
+
+#[cfg(test)]
+static TEST_SNAP_INLINE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_SNAP_SPILLED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_POLL_SYNC_SKIPPED: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_POLL_SYNC_FULL: AtomicUsize = AtomicUsize::new(0);
+
+fn snapshot_dirty_entries(filter_fence: Option<u64>) -> DirtySnapshot {
+    if DIRTY_COUNT.load(Ordering::Acquire) == 0 { return DirtySnapshot::Empty; }
+    let mut snap = DirtySnapshot::Empty;
+    let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+    for e in reg.iter() {
+        if filter_fence.is_none_or(|f| e.earliest_fence != 0 && e.earliest_fence <= f) {
+            snap.push(DirtySnap {
+                state: Arc::clone(&e.state),
+                ctx: e.ctx,
+                owner_tid: e.owner_tid,
+                earliest_fence: e.earliest_fence,
+                seq: e.seq,
+            });
+        }
+    }
+    drop(reg);
+    #[cfg(test)]
+    match &snap {
+        DirtySnapshot::Empty => {}
+        DirtySnapshot::One(_) => { TEST_SNAP_INLINE.fetch_add(1, Ordering::Relaxed); }
+        DirtySnapshot::Many(_) => { TEST_SNAP_SPILLED.fetch_add(1, Ordering::Relaxed); }
+    }
+    snap
 }
 
 fn snapshot_dirty(filter_fence: Option<u64>) -> Vec<Arc<Mutex<Inner>>> {
@@ -704,18 +806,21 @@ unsafe fn flush_dirty_inner(
 
 /// Writes the copies that the GPU has finished to guest memory, and then the values that waited
 /// only for these. Never waits for the GPU, unless the title has changed a range in between.
-unsafe fn land_ready(g: &mut Inner) {
-    if g.inner.is_null() || g.dirty == 0 { return; }
+/// Returns `true` if any stale range was discarded, any copy was popped/settled, or `settled` changed state.
+unsafe fn land_ready(g: &mut Inner) -> bool {
+    if g.inner.is_null() || g.dirty == 0 { return false; }
     let inner = g.inner;
     // `u64::MAX` after the loss of the device. `Map` fails then, and nothing waits any longer.
     let done = g.fence.as_ref().map_or(0, |f| f.fence.GetCompletedValue());
     let mut settled = false;
+    let mut changed = false;
     for r in g.ranges.iter_mut().filter(|r| r.dirty) {
         let host_now = Some(r.epoch());
         if r.host != host_now {
             r.dirty = false;
             r.host = None;
             r.discard();
+            changed = true;
             continue;
         }
         while let Some(c) = r.copies.front() {
@@ -723,12 +828,16 @@ unsafe fn land_ready(g: &mut Inner) {
             if r.own.is_some()
                 && r.copies.get(1).is_some_and(|n| n.fence != 0 && n.fence <= done)
             {
-                if let Some(old) = r.copies.pop_front() { r.idle.push(old.buf); }
+                if let Some(old) = r.copies.pop_front() {
+                    r.idle.push(old.buf);
+                    changed = true;
+                }
                 continue;
             }
             let (staging, last) = (c.buf.as_ptr(), c.last);
             if !r.land(inner, staging, D3D11_MAP_FLAG_DO_NOT_WAIT, last) { break; }
             let Some(c) = r.copies.pop_front() else { break };
+            changed = true;
             r.idle.push(c.buf);
             r.dirty = c.next_gen != 0;
             r.first_gen = c.next_gen;
@@ -742,7 +851,8 @@ unsafe fn land_ready(g: &mut Inner) {
         }
     }
     if settled { g.submitted = false; }
-    g.settled();
+    changed |= g.settled();
+    changed
 }
 
 /// Starts to read back all dirty ranges. False if there is no staging buffer for one of them, or
@@ -1351,12 +1461,12 @@ fn flush_registry_matching(
     let tid = cur_tid();
     let mut pending = 0i32;
     let _no_suspend = enter_no_suspend();
-    for arc in snapshot_dirty(filter_fence) {
-        if skip.is_some_and(|s| Arc::ptr_eq(s, &arc)) { continue; }
-        let mut g = arc.lock().unwrap_or_else(|e| e.into_inner());
+    for snap in snapshot_dirty_entries(filter_fence) {
+        if skip.is_some_and(|s| Arc::ptr_eq(s, &snap.state)) { continue; }
+        let mut g = snap.state.lock().unwrap_or_else(|e| e.into_inner());
         let fence_ok = filter_fence.is_none_or(|f| (1..=f).contains(&g.dirty_fence()));
         let polled = filter_fence.filter(|_| g.dirty != 0 && fence_ok).and_then(|f| unsafe { g.poll_fence(f) });
-        if let Some(waits) = polled {
+        if let Some((waits, _)) = polled {
             pending |= i32::from(waits);
         } else if g.dirty != 0 && fence_ok {
             if can_touch_inner(g.owner_tid, tid) {
@@ -1368,7 +1478,22 @@ fn flush_registry_matching(
                 pending = 1;
             }
         }
-        sync_dirty_entry(&arc, entry_meta(&mut g));
+        let unchanged_entry = matches!(polled, Some((true, false)))
+            && !g.detached
+            && g.dirty != 0
+            && snap.seq != 0
+            && snap.seq == g.meta_seq
+            && snap.ctx == g.ctx
+            && snap.owner_tid == g.owner_tid
+            && snap.earliest_fence == g.dirty_fence();
+        if unchanged_entry {
+            #[cfg(test)]
+            TEST_POLL_SYNC_SKIPPED.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        #[cfg(test)]
+        TEST_POLL_SYNC_FULL.fetch_add(1, Ordering::Relaxed);
+        sync_dirty_entry(&snap.state, entry_meta(&mut g));
     }
     pending
 }
@@ -5016,6 +5141,225 @@ mod tests {
         assert!(overlaps_dirty(base_b, 64));
         unregister_arc(&arc_b);
         assert!(!overlaps_dirty(base_b, 64));
+    }
+
+    fn take_poll_stats() -> (usize, usize, usize, usize) {
+        (
+            TEST_SNAP_INLINE.swap(0, Ordering::Relaxed),
+            TEST_SNAP_SPILLED.swap(0, Ordering::Relaxed),
+            TEST_POLL_SYNC_SKIPPED.swap(0, Ordering::Relaxed),
+            TEST_POLL_SYNC_FULL.swap(0, Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn fence_poll_unchanged_skips_dirty_sync_and_allocation() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            note_fence(rig.this(), 10);
+            let seq0 = rig.state().lock().unwrap().meta_seq;
+
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+            assert_eq!(rig.state().lock().unwrap().meta_seq, seq0);
+            assert_eq!(&rig.gpu.ops[..], b"CSF");
+
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+            assert_eq!(rig.state().lock().unwrap().meta_seq, seq0);
+            assert_eq!(&rig.gpu.ops[..], b"CSF");
+
+            rig.gpu.done = 1;
+            assert_eq!(flush_for_fence(10), 0);
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            assert_eq!(rig.title().0, 1);
+            assert_eq!(dirty_count(), 0);
+            assert!(rig.state().lock().unwrap().meta_seq > seq0);
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn fence_poll_partial_readiness_and_queued_write_triggers_full_sync() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            rig.eop(77);
+            note_fence(rig.this(), 10);
+            rig.draw(2);
+            note_fence(rig.this(), 12);
+
+            let state = rig.state();
+            let seq0 = state.lock().unwrap().meta_seq;
+            let spans_before = {
+                let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.iter().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap().spans.len()
+            };
+            assert_eq!(spans_before, 2);
+
+            rig.gpu.done = 1;
+            take_poll_stats();
+            assert_eq!(flush_for_fence(12), 1);
+            assert_eq!(rig.title(), (1, 77));
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            let seq1 = state.lock().unwrap().meta_seq;
+            assert!(seq1 > seq0);
+            let spans_after = {
+                let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                reg.iter().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap().spans.len()
+            };
+            assert_eq!(spans_after, 1);
+
+            // Stale-host discard on a second dirty range while the first still holds the fence
+            // must also trigger a full DIRTY sync.
+            let mut guest2 = Box::new([0u8; 8]);
+            let mut r2 = mock_range([guest2.as_mut_ptr() as usize, 0], 8, 1, Some(overwritten_epoch(true)));
+            r2.dword = true;
+            r2.dirty = true;
+            r2.first_gen = 1;
+            r2.range_gen = 1;
+            r2.idle = vec![RetainedPc(mock_staging())];
+            {
+                let mut g = state.lock().unwrap();
+                g.ranges.push(r2);
+                g.dirty = g.ranges.iter().filter(|r| r.dirty).count();
+                let meta = entry_meta(&mut g);
+                sync_dirty_entry(&state, meta);
+            }
+            let seq2 = state.lock().unwrap().meta_seq;
+            OVERWRITTEN[1].fetch_add(1, Ordering::Release);
+            take_poll_stats();
+            assert_eq!(flush_for_fence(12), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            assert!(state.lock().unwrap().meta_seq > seq2);
+            assert_eq!(state.lock().unwrap().dirty, 1);
+
+            rig.gpu.done = 2;
+            assert_eq!(flush_for_fence(12), 0);
+            assert_eq!(rig.title(), (2, 77));
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn fence_poll_stale_publication_or_owner_mismatch_triggers_full_sync() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig = Rig::new(true);
+            rig.draw(1);
+            note_fence(rig.this(), 10);
+            let state = rig.state();
+
+            // Sub-case A: stale published seq.
+            {
+                let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                let e = reg.iter_mut().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap();
+                e.seq = e.seq.wrapping_sub(1);
+            }
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            {
+                let g = state.lock().unwrap();
+                let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                let e = reg.iter().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap();
+                assert_eq!(e.seq, g.meta_seq);
+            }
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+
+            // Sub-case B: owner_tid drift via `unchanged` without republishing DIRTY.
+            let other_tid = cur_tid().wrapping_add(1);
+            {
+                let mut g = state.lock().unwrap();
+                g.owner_tid = other_tid;
+                let meta = entry_meta(&mut g);
+                sync_dirty_entry(&state, meta);
+            }
+            assert!(!unchanged(rig.this(), &mut []));
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            {
+                let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                let e = reg.iter().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap();
+                assert_eq!(e.owner_tid, cur_tid());
+            }
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+
+            // Sub-case C: earliest_fence mismatch.
+            {
+                let mut reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                let e = reg.iter_mut().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap();
+                e.earliest_fence = 5;
+            }
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 0, 1));
+            {
+                let reg = DIRTY.lock().unwrap_or_else(|e| e.into_inner());
+                let e = reg.iter().find(|e| Arc::ptr_eq(&e.state, &state)).unwrap();
+                assert_eq!(e.earliest_fence, 10);
+            }
+            detach(rig.this());
+        }
+    }
+
+    #[test]
+    fn fence_poll_two_contexts_one_ready_one_pending_and_non_owner_helper() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let mut rig_a = Rig::new(true);
+            let mut rig_b = Rig::new(true);
+            rig_a.draw(1);
+            note_fence(rig_a.this(), 10);
+            rig_b.draw(2);
+            note_fence(rig_b.this(), 10);
+            assert_eq!(dirty_count(), 2);
+
+            rig_a.gpu.done = 1;
+            rig_b.gpu.done = 0;
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (0, 1, 1, 1));
+            assert_eq!(rig_a.title().0, 1);
+            assert_eq!(rig_b.title().0, 0);
+            assert_eq!(dirty_count(), 1);
+            assert_eq!(&rig_b.gpu.ops[..], b"CSF");
+
+            take_poll_stats();
+            assert_eq!(flush_for_fence(10), 1);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+
+            let used = {
+                let state_b = rig_b.state();
+                let mut g = state_b.lock().unwrap();
+                g.asked = false;
+                g.used_us
+            };
+            take_poll_stats();
+            let pending = std::thread::spawn(|| flush_for_fence(10)).join().unwrap();
+            assert_eq!(pending, 1);
+            assert!(rig_b.state().lock().unwrap().asked);
+            assert_eq!(take_poll_stats(), (1, 0, 1, 0));
+
+            rig_b.gpu.done = 1;
+            assert!(!land_idle(used));
+            assert_eq!(rig_b.title().0, 2);
+            assert_eq!(dirty_count(), 0);
+            let after = std::thread::spawn(|| flush_for_fence(10)).join().unwrap();
+            assert_eq!(after, 0);
+
+            detach(rig_a.this());
+            detach(rig_b.this());
+        }
     }
 
     /// Device, context, fence and compute view in one object, as their slots don't collide.
