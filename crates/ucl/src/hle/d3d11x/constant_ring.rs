@@ -965,11 +965,12 @@ unsafe fn refresh_pair(
         for b in entries(&hosts[t].data) {
             if n < ENTRIES { blocks[n] = b; n += 1; }
         }
-        blocks[..n].sort_unstable();
         if append {
             let view = hosts[ring].fill_ring(inner, &blocks[..n]);
             if !view.is_null() { return view; }
         }
+        // `Host::refresh` (`Host::update`) requires ascending block numbers for gap merging; `fill_ring` indexes disjoint blocks directly.
+        blocks[..n].sort_unstable();
         hosts[ring].refresh(inner, blocks[..n].iter().copied());
     } else {
         let count = hosts[ring].known.len();
@@ -2621,5 +2622,176 @@ mod tests {
             log
         };
         assert_eq!(run(true), run(false));
+    }
+
+    fn make_table(ids: &[u16]) -> Vec<u8> {
+        let mut t = vec![0u8; ENTRIES * 2];
+        for (i, &id) in ids.iter().take(ENTRIES).enumerate() {
+            t[i * 2..i * 2 + 2].copy_from_slice(&id.to_le_bytes());
+        }
+        t
+    }
+
+    #[test]
+    fn lazy_sort_fill_ring_matches_sorted_baseline_for_shuffled_repeats_oob_and_partial_tail() {
+        let run = |ids_seq: &[Vec<u16>], sorted: bool, tail_len: usize, mutate_step: Option<(usize, usize, u8)>| {
+            let mut snap = Vec::new();
+            unsafe { with_host(|h| {
+                let mut guest: Vec<u8> = (0..tail_len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(5)).collect();
+                let mut ring = h.ring(&guest);
+                ring.data = vec![0u8; RING];
+                ring.known = vec![false; RING.div_ceil(BLOCK)];
+                let tbl = h.table(&vec![0u8; ENTRIES * 2]);
+                let mut hosts = vec![ring, tbl];
+                for (step, ids) in ids_seq.iter().enumerate() {
+                    if let Some((ms, off, val)) = mutate_step {
+                        if step == ms { guest[off] = val; }
+                    }
+                    let mut raw_ids = ids.clone();
+                    if sorted { raw_ids.sort_unstable(); }
+                    hosts[1].data = make_table(&raw_ids);
+                    let view = if sorted {
+                        let mut blocks = [0usize; ENTRIES];
+                        let mut n = 0usize;
+                        for b in entries(&hosts[1].data) { if n < ENTRIES { blocks[n] = b; n += 1; } }
+                        blocks[..n].sort_unstable();
+                        hosts[0].fill_ring(h.inner, &blocks[..n])
+                    } else {
+                        refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true)
+                    };
+                    assert_eq!(view, h.ring_view);
+                    snap.push((
+                        h.take_calls(),
+                        (*h.ctx).ring_buffer.to_vec(),
+                        hosts[0].data.clone(),
+                        hosts[0].known.clone(),
+                        hosts[0].buffer.written.clone(),
+                    ));
+                }
+            }) }
+            snap
+        };
+
+        // Descending, repeated [2,0,2,1,0,3,1], out-of-range IDs, initial DISCARD, unchanged, NO_OVERWRITE, and DISCARD on write.
+        let desc = [3, 2, 1, 0];
+        let reps = [2, 0, 2, 1, 0, 3, 1];
+        let oob = [99, 65535, 4, 2, 99, 0, 3];
+        let subset = [2, 0];
+        let superset = [3, 2, 1, 0];
+        let cases = [
+            (vec![desc.to_vec(), desc.to_vec()], RING, None),
+            (vec![reps.to_vec(), reps.to_vec()], RING, Some((1, BLOCK + 7, 0xA5))),
+            (vec![oob.to_vec(), oob.to_vec()], RING, None),
+            (vec![subset.to_vec(), superset.to_vec()], RING, None),
+            (vec![reps.to_vec(), oob.to_vec()], 3 * BLOCK + 17, Some((1, 3 * BLOCK + 5, 0x5A))),
+        ];
+        for (seq, tail_len, mut_step) in cases {
+            let got = run(&seq, false, tail_len, mut_step);
+            let want = run(&seq, true, tail_len, mut_step);
+            assert_eq!(got, want, "tail_len={tail_len} mut={mut_step:?}");
+        }
+    }
+
+    #[test]
+    fn lazy_sort_fallback_paths_always_sort_ascending_for_host_update() {
+        // [3, 0, 3, 99] would underflow `lo - r.1` in `Host::update` if passed unsorted.
+        let ids = [3u16, 0, 3, 99, 2, 0, 3];
+        let guest: Vec<u8> = (0..RING).map(|i| (i as u8).wrapping_add(11)).collect();
+        let expect_blocks = |h: &Rig| unsafe {
+            for b in [0usize, 2, 3] { assert_eq!(h.in_ring_title(b), guest[b * BLOCK], "block {b}"); }
+        };
+
+        // (a) append == false
+        unsafe { with_host(|h| {
+            let mut tbl = h.table(&vec![0u8; ENTRIES * 2]);
+            tbl.data = make_table(&ids);
+            let mut hosts = vec![h.ring(&guest), tbl];
+            assert!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, false).is_null());
+            assert_eq!(h.take_calls(), [(48, h.ring), (48, h.ring)]);
+            expect_blocks(h);
+        }) }
+
+        // (b) append == true, dynamic buffer unavailable (`appends = false`)
+        unsafe { with_host(|h| {
+            (*h.dev).appends = false;
+            let mut tbl = h.table(&vec![0u8; ENTRIES * 2]);
+            tbl.data = make_table(&ids);
+            let mut hosts = vec![h.ring(&guest), tbl];
+            assert!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true).is_null());
+            assert!(hosts[0].buffer.failed);
+            assert_eq!(h.take_calls(), [(48, h.ring), (48, h.ring)]);
+            expect_blocks(h);
+        }) }
+
+        // (c) append == true, Map fails mid-draw (`map_hr = -1`), and next draw stays on fallback
+        unsafe { with_host(|h| {
+            (*h.ctx).map_hr = -1;
+            let mut guest2 = guest.clone();
+            let mut tbl = h.table(&vec![0u8; ENTRIES * 2]);
+            tbl.data = make_table(&ids);
+            let mut hosts = vec![h.ring(&guest2), tbl];
+            assert!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true).is_null());
+            assert!(hosts[0].buffer.failed);
+            assert_eq!(h.take_calls(), [(14, h.ring_buffer), (48, h.ring), (48, h.ring)]);
+            expect_blocks(h);
+            guest2[2 * BLOCK] = 0x7E;
+            assert!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true).is_null());
+            assert_eq!(h.take_calls(), [(48, h.ring)]);
+            assert_eq!(h.in_ring_title(2), 0x7E);
+        }) }
+
+        // (d) table == None (`0..count`)
+        unsafe { with_host(|h| {
+            let mut hosts = vec![h.ring(&guest)];
+            assert!(refresh_pair(&mut hosts, h.inner, 0, None, true, true).is_null());
+            assert_eq!(h.take_calls(), [(48, h.ring)]);
+            for b in 0..4 { assert_eq!(h.in_ring_title(b), guest[b * BLOCK], "block {b}"); }
+        }) }
+    }
+
+    #[test]
+    fn lazy_sort_handles_endian_swap_and_context_switch() {
+        let ids = [3u16, 1, 0, 2];
+        let guest: Vec<u8> = (0..RING).map(|i| (i as u8).wrapping_mul(13).wrapping_add(3)).collect();
+        let run = |sorted: bool| {
+            let mut out = None;
+            unsafe { with_host(|h| {
+                let mut ring = h.ring(&guest);
+                ring.endian = 2;
+                let mut tbl = h.table(&vec![0u8; ENTRIES * 2]);
+                let mut raw_ids = ids.to_vec();
+                if sorted { raw_ids.sort_unstable(); }
+                tbl.data = make_table(&raw_ids);
+                let mut hosts = vec![ring, tbl];
+                let view = if sorted {
+                    let mut blocks = [0usize; ENTRIES];
+                    let mut n = 0usize;
+                    for b in entries(&hosts[1].data) { if n < ENTRIES { blocks[n] = b; n += 1; } }
+                    blocks[..n].sort_unstable();
+                    hosts[0].fill_ring(h.inner, &blocks[..n])
+                } else {
+                    refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true)
+                };
+                assert_eq!(view, h.ring_view);
+                out = Some((h.take_calls(), (*h.ctx).ring_buffer.to_vec(), hosts[0].known.clone(), hosts[0].buffer.written.clone()));
+            }) }
+            out.unwrap()
+        };
+        assert_eq!(run(false), run(true));
+
+        // Context switch resets `known`/`written` and uploads all requested blocks via DISCARD.
+        unsafe { with_host(|h| {
+            let mut tbl = h.table(&vec![0u8; ENTRIES * 2]);
+            tbl.data = make_table(&ids);
+            let mut hosts = vec![h.ring(&guest), tbl];
+            assert_eq!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true), h.ring_view);
+            assert_eq!(h.take_calls(), [(14, h.ring_buffer)]);
+            assert!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true).is_null() == false);
+            assert!(h.take_calls().is_empty());
+            hosts[0].buffer.filled_by = (h.inner as usize).wrapping_add(0x100);
+            assert_eq!(refresh_pair(&mut hosts, h.inner, 0, Some(1), true, true), h.ring_view);
+            assert_eq!(h.take_calls(), [(14, h.ring_buffer)]);
+            for b in 0..4 { assert_eq!(h.in_ring_buffer(b), guest[b * BLOCK], "block {b}"); }
+        }) }
     }
 }
