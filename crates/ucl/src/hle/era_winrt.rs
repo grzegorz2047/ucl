@@ -272,7 +272,8 @@ const FPS_TIMER: usize = 0x5C1;
 static PRESENTED: AtomicU64 = AtomicU64::new(0);
 
 pub(super) fn note_present() {
-    PRESENTED.fetch_add(1, Ordering::Relaxed);
+    let frame = PRESENTED.fetch_add(1, Ordering::Relaxed) + 1;
+    crate::stall_watch::note_frame(crate::stall_watch::Api::D3D11, frame);
 }
 
 pub fn presented() -> u64 {

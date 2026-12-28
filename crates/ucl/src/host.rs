@@ -907,6 +907,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
     crate::hle::d3d12x::bvh_tile_demand::log_summary();
     crate::hle::d3d12x::title_textures::log_fence_wait_telemetry();
     crate::hle::d3d12x::bind::log_slicer_va_summary(true);
+    crate::stall_watch::log_frame_times_summary();
     crate::log::flush();
     crate::hle::d3d12x::pso_async::shutdown_used();
     crate::hle::d3d12x::real::shutdown_indirect_split_records(std::time::Duration::from_millis(500));
@@ -1118,6 +1119,7 @@ pub mod bench {
             crate::ram_telemetry::flush_final("bench_exit");
             crate::gpu::recomp::pso::log_final_telemetry();
             crate::hle::d3d12x::bvh_tile_demand::log_summary();
+            crate::stall_watch::log_frame_times_summary();
             crate::log::flush();
             finish(&out, &mut summary, 0);
         });

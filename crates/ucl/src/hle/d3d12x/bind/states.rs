@@ -220,6 +220,11 @@ pub(super) fn activity_snapshot() -> [u64; 5] {
 pub fn activity() -> (u64, u64) {
     (COUNTS.total(DRAWS), COUNTS.total(DISPATCHES))
 }
+
+/// total draws executed, including untranslated `DRAWS_PC` draws.
+pub fn draws_including_pc() -> u64 {
+    COUNTS.total(DRAWS).saturating_add(COUNTS.total(DRAWS_PC))
+}
 pub(super) const DRAWS: usize = 0;
 pub(super) const DRAWS_SKIPPED: usize = 1;
 pub(super) const DRAWS_PC: usize = 2;

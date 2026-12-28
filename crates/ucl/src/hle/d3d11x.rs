@@ -17097,7 +17097,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
                 let dev_wrap = LAST_DEV_WRAPPER.load(Ordering::Acquire) as *mut c_void;
                 drain_info_queue(unwrap_pc_device(dev_wrap), 10);
                 crate::xlog_info!(
-                    "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}) -> {hr:#x} [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, fastVB={}, sync={}({}MB), batch={}, cl={}/{}, buf={}, tex={}, shd={}, map={}/{}]",
+                    "d3d11x: DXGIXPresentArray(#{c}, n={num_swap_chains}, sync={sync_interval}) -> {hr:#x} [draw={}, drawIdx={}, drawIdxInst={}, fastCB={}, fastVB={}, sync={}({}MB), batch={}, cl={}/{}, buf={}, tex={}, shd={}, map={}/{}, presented_before={}]",
                     STAT_DRAW.load(Ordering::Relaxed),
                     STAT_DRAW_IDX.load(Ordering::Relaxed),
                     STAT_DRAW_IDX_INST.load(Ordering::Relaxed),
@@ -17113,6 +17113,7 @@ pub unsafe extern "system" fn DXGIXPresentArray(
                     STAT_CREATE_SHD.load(Ordering::Relaxed),
                     STAT_MAP_OK.load(Ordering::Relaxed),
                     STAT_MAP_ERR.load(Ordering::Relaxed),
+                    super::era_winrt::presented(),
                 );
             }
         }
