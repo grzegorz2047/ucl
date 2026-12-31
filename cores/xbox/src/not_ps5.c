@@ -23,6 +23,7 @@ unsigned nc_ff_mul(void) { return 1; }
 void nc_ff_off(const char *why) { (void)why; }
 uint64_t rx_now_ms(void) { return host_ns() / 1000000u; }
 
+#ifndef XOG_LARGE_PAGES
 /* Memory: no block of 16 KiB is reached in another way than the rest. */
 static uint8_t g_no_block[1u << 18];
 uint8_t *g_va_soft = g_no_block;
@@ -30,13 +31,16 @@ void rx_vm_mark_table(uint32_t pa) { (void)pa; }
 bool rx_vm_is_table(uint32_t pa) { (void)pa; return false; }
 void rx_soft_dump_pa(uint32_t pa) { (void)pa; }
 void rx_shadow_sync(void) {}
+#endif
 volatile int rx_pf_depth;
 
 /* Numbers for its statistics. */
 volatile uint32_t g_xog_idle;
 volatile uint64_t g_xog_hdd_write_ms;
+#ifndef XOG_LARGE_PAGES
 void nc_soft_report(void) {}
 void nc_fault_kinds(uint32_t *out, unsigned n) { memset(out, 0, n * sizeof(*out)); }
+#endif
 void xog_prof_thread(const char *name) { (void)name; }
 
 /* Files: the process writes its own, and a disc image is as it is. */

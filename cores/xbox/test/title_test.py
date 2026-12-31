@@ -16,7 +16,7 @@ import zlib
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-LINES = 10  # that the title says
+LINES = 12  # that the title says
 
 
 def make(folder):

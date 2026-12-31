@@ -60,6 +60,15 @@ static void crashed(const void *context, const void *address)
     nc_kernel_dump_threads(&ucl_xbox_core.kernel, -1);
 }
 
+/* The processor's trap after each instruction. */
+#define TRAP_FLAG 0x100
+/* native/core/vmblocks_ps5.inc: an instruction whose memory the host can't map runs by itself, over
+ * copies of its pages, which are put back when it is through. */
+#ifdef XOG_LARGE_PAGES
+extern volatile uint32_t g_steps_n;
+void rx_steps_end(NcVm *vm);
+#endif
+
 #ifdef _WIN32
 
 /* Of the fault this thread is handling: its state, and the way back into on_exception. */
@@ -88,6 +97,14 @@ void ucl_xbox_leave_fault(const uint64_t *env)
 static LONG CALLBACK on_exception(EXCEPTION_POINTERS *exception)
 {
     const EXCEPTION_RECORD *record = exception->ExceptionRecord;
+#ifdef XOG_LARGE_PAGES
+    if (record->ExceptionCode == EXCEPTION_SINGLE_STEP && g_steps_n) {
+        exception->ContextRecord->EFlags &= ~TRAP_FLAG;
+        own_float_units();
+        rx_steps_end(&ucl_xbox_core.vm);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
     if (record->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -107,6 +124,13 @@ static LONG CALLBACK on_exception(EXCEPTION_POINTERS *exception)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+#ifdef XOG_LARGE_PAGES
+void nc_cpu_fault_step(void *context)
+{
+    ((EXCEPTION_POINTERS *)context)->ContextRecord->EFlags |= TRAP_FLAG;
+}
+#endif
+
 void ucl_xbox_take_faults(void)
 {
     AddVectoredExceptionHandler(1, on_exception);
@@ -124,8 +148,29 @@ static void on_signal(int signal_number, siginfo_t *info, void *context)
     signal(signal_number, SIG_DFL); /* it happens again */
 }
 
+#ifdef XOG_LARGE_PAGES
+#include <ucontext.h>
+
+void nc_cpu_fault_step(void *context)
+{
+    ((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] |= TRAP_FLAG;
+}
+
+static void on_step(int signal_number, siginfo_t *info, void *context)
+{
+    (void)signal_number, (void)info;
+    ((ucontext_t *)context)->uc_mcontext.gregs[REG_EFL] &= ~(greg_t)TRAP_FLAG;
+    own_float_units();
+    rx_steps_end(&ucl_xbox_core.vm);
+}
+#endif
+
 void ucl_xbox_take_faults(void)
 {
+#ifdef XOG_LARGE_PAGES
+    struct sigaction step = {.sa_sigaction = on_step, .sa_flags = SA_SIGINFO};
+    sigaction(SIGTRAP, &step, NULL);
+#endif
     struct sigaction action = {.sa_sigaction = on_signal, .sa_flags = SA_SIGINFO};
     sigaction(SIGSEGV, &action, NULL);
     sigaction(SIGBUS, &action, NULL);

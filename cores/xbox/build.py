@@ -35,15 +35,15 @@ def pins():
     return dict(line.split("=", 1) for line in lines if "=" in line and not line.startswith("#"))
 
 
-def checkout(tree, url, rev, only=None):
-    """A clean checkout of the revision; `only`: this folder of it."""
+def checkout(tree, url, rev, only=()):
+    """A clean checkout of the revision; `only`: these folders of it."""
     if not (tree / ".git").exists():
         tree.mkdir(parents=True, exist_ok=True)
         run("git", "init", "-q", cwd=tree)
         run("git", "config", "core.autocrlf", "false", cwd=tree)
         run("git", "remote", "add", "origin", url, cwd=tree)
     if only:
-        run("git", "sparse-checkout", "set", only, cwd=tree)
+        run("git", "sparse-checkout", "set", *only, cwd=tree)
     if subprocess.run(["git", "cat-file", "-e", rev + "^{commit}"], cwd=tree, stderr=subprocess.DEVNULL).returncode:
         run("git", "fetch", "-q", "--depth", "1", *(["--filter=blob:none"] if only else []), "origin", rev, cwd=tree)
     run("git", "checkout", "-q", "--force", rev, cwd=tree)
@@ -54,7 +54,7 @@ def prepare(work):
     for name, folder in LIBRARIES.items():
         checkout(work / "deps" / folder, pin[name + "_URL"], pin[name + "_REV"])
     tree = work / "src"
-    checkout(tree, pin["HAKUX_URL"], pin["HAKUX_REV"], only="core")
+    checkout(tree, pin["HAKUX_URL"], pin["HAKUX_REV"], only=("core", "ps5/src"))
     for patch in sorted((HERE / "patches").glob("*.patch")):
         run("git", "apply", "--whitespace=nowarn", patch, cwd=tree)
     return pin["HAKUX_REV"]
@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--out", type=Path, default=ROOT / "target" / "cores" / "out")
     parser.add_argument("--prepare-only", action="store_true", help="fetch and patch the sources, build nothing")
     parser.add_argument("--host", action="store_true", help="build test/run.c for this Linux instead, for the tests")
+    parser.add_argument("--ps5", action="store_true", help="for Wine on a PlayStation 5, with its pages of 16 KiB")
     args = parser.parse_args()
     work, out = args.work.resolve(), args.out.resolve()
 
@@ -75,7 +76,7 @@ def main():
     target = "x86_64-unknown-linux-gnu" if args.host else "x86_64-pc-windows-gnu"
     cargo = dict(os.environ, CARGO_TARGET_DIR=str(work / "cargo"))
     run("cargo", "build", "--release", "--locked", "--target", target, cwd=HERE / "cpu", env=cargo)
-    build = work / ("build-host" if args.host else "build")
+    build = work / ("build" + ("-host" if args.host else "") + ("-ps5" if args.ps5 else ""))
     configure = [
         "-DCMAKE_BUILD_TYPE=Release",
         f"-DHAKUX_DIR={(work / 'src' / 'core').as_posix()}",
@@ -83,6 +84,8 @@ def main():
         f"-DHAKUX_REV={rev[:9]}",
         f"-DUCL_XBOX_CPU={(work / 'cargo' / target / 'release' / 'libucl_xbox_cpu.a').as_posix()}",
     ]
+    if args.ps5:
+        configure.append("-DUCL_XBOX_PS5=ON")
     if not args.host and sys.platform != "win32":
         configure.append(f"-DCMAKE_TOOLCHAIN_FILE={(HERE / 'win' / 'mingw.cmake').as_posix()}")
     run("cmake", "-S", HERE, "-B", build, "-G", "Ninja", *configure)
