@@ -1,0 +1,326 @@
+Kernel, GPU: ended threads, the first notification and two smaller things
+
+- A thread whose handles the title has closed is found by its address, so that a wait for its end is not
+  refused (Battlefield 3 waits for one as it loads).
+- The sign-in notification for new listeners comes after their first poll. Naruto: The Broken Bond crashed on
+  it earlier, before the object that takes it exists.
+- Above 1x, a line in the log for every picture Kinect titles look for the player in, many times a second, is
+  one for the first four and every 4096th.
+- Converted indices take pages of 2 MiB, not 12, which a slip in the size asked for.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 20, 28, 154 and 224
+(BSD-3-Clause, the last after Xenia Edge, https://github.com/has207/xenia-edge).
+
+diff --git a/src/xenia/gpu/d3d12/d3d12_render_target_cache.cc b/src/xenia/gpu/d3d12/d3d12_render_target_cache.cc
+index 0b66998a..adaf67da 100644
+--- a/src/xenia/gpu/d3d12/d3d12_render_target_cache.cc
++++ b/src/xenia/gpu/d3d12/d3d12_render_target_cache.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "xenia/gpu/d3d12/d3d12_render_target_cache.h"
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <cstring>
+ 
+@@ -1409,7 +1410,14 @@ bool D3D12RenderTargetCache::Resolve(const Memory& memory,
+       !copy_native &&
+       resolve_info.rb_copy_control.copy_command ==
+           xenos::CopyCommand::kConvertTo1111) {
+-    XELOGW("Resolve copy command 2 is not supported with resolution scaling");
++    // UCL: Kinect titles ask for this many times a second.
++    static std::atomic<uint32_t> skipped{0};
++    if (const uint32_t count = skipped++; count < 4 || !(count & 0xFFF)) {
++      XELOGW(
++          "Resolve copy command 2 is not supported with resolution scaling ({} "
++          "so far)",
++          count + 1);
++    }
+     // Skip the copy, but still perform the clears.
+     resolve_info.copy_dest_extent_length = 0;
+   }
+diff --git a/src/xenia/gpu/primitive_processor.h b/src/xenia/gpu/primitive_processor.h
+index c96d456b..646adbfb 100644
+--- a/src/xenia/gpu/primitive_processor.h
++++ b/src/xenia/gpu/primitive_processor.h
+@@ -205,8 +205,8 @@ class PrimitiveProcessor {
+   // Also include padding for co-alignment of the source and the destination for
+   // SIMD.
+   static constexpr uint32_t kMinRequiredConvertedIndexBufferSize =
+-      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 *
+-      +XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
++      sizeof(uint32_t) * (UINT16_MAX - 2) * 3 +
++      XE_GPU_PRIMITIVE_PROCESSOR_SIMD_SIZE;
+ 
+   PrimitiveProcessor(const RegisterFile& register_file, Memory& memory,
+                      TraceWriter& trace_writer, SharedMemory& shared_memory)
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index b7712ed8..55f0bb2d 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -1357,6 +1357,16 @@ void KernelState::RegisterThread(XThread* thread) {
+   threads_by_id_[thread->thread_id()] = thread;
+ }
+ 
++object_ref<XThread> KernelState::GetThreadByGuestObject(uint32_t guest_object) {
++  auto global_lock = global_critical_region_.Acquire();
++  for (const auto& [thread_id, thread] : threads_by_id_) {
++    if (thread && thread->guest_object() == guest_object) {
++      return retain_object(thread);
++    }
++  }
++  return nullptr;
++}
++
+ void KernelState::UnregisterThread(XThread* thread) {
+   auto global_lock = global_critical_region_.Acquire();
+   auto it = threads_by_id_.find(thread->thread_id());
+@@ -1500,8 +1510,9 @@ void KernelState::RegisterNotifyListener(XNotifyListener* listener) {
+     const auto signed_in_players =
+         xam_state()->profile_manager()->GetUsedUserSlots().to_ulong();
+ 
+-    listener->EnqueueNotification(kXNotificationSystemSignInChanged,
+-                                  signed_in_players);
++    // UCL: 55530825 crashes on it in its first poll.
++    listener->EnqueueAfterFirstPoll(kXNotificationSystemSignInChanged,
++                                    signed_in_players);
+   }
+ }
+ 
+diff --git a/src/xenia/kernel/kernel_state.h b/src/xenia/kernel/kernel_state.h
+index 3edbb7a0..bd002a4a 100644
+--- a/src/xenia/kernel/kernel_state.h
++++ b/src/xenia/kernel/kernel_state.h
+@@ -307,6 +307,8 @@ class KernelState {
+   void OnThreadExecute(XThread* thread);
+   void OnThreadExit(XThread* thread);
+   object_ref<XThread> GetThreadByID(uint32_t thread_id);
++  // UCL
++  object_ref<XThread> GetThreadByGuestObject(uint32_t guest_object);
+   std::vector<uint32_t> GetAllThreadIDs();
+ 
+   void RegisterNotifyListener(XNotifyListener* listener);
+diff --git a/src/xenia/kernel/xam/xam_notify.cc b/src/xenia/kernel/xam/xam_notify.cc
+index 349379b4..380a12ec 100644
+--- a/src/xenia/kernel/xam/xam_notify.cc
++++ b/src/xenia/kernel/xam/xam_notify.cc
+@@ -82,6 +82,7 @@ dword_result_t XNotifyGetNext_entry(dword_t handle, dword_t match_id,
+     // Just get next.
+     dequeued = listener->DequeueNotification(&id, &param);
+   }
++  listener->Polled();  // UCL
+ 
+   *id_ptr = dequeued ? id : 0;
+   // param_ptr may be null - 555307F0 Demo explicitly passes nullptr in the
+diff --git a/src/xenia/kernel/xevent.cc b/src/xenia/kernel/xevent.cc
+index 219607d7..aeaf9516 100644
+--- a/src/xenia/kernel/xevent.cc
++++ b/src/xenia/kernel/xevent.cc
+@@ -68,6 +68,15 @@ void XEvent::InitializeNative(void* native_ptr,
+   SetNativePointer(memory()->HostToGuestVirtual(native_ptr), true);
+ }
+ 
++void XEvent::InitializeEndedThread(void* native_ptr) {
++  assert_false(event_);
++  manual_reset_ = host_signaled_ = ended_thread_ = true;
++  event_ = xe::threading::Event::CreateManualResetEvent(true);
++  assert_not_null(event_);
++  reinterpret_cast<X_DISPATCH_HEADER*>(native_ptr)->signal_state = 1;
++  SetNativePointer(memory()->HostToGuestVirtual(native_ptr), true);
++}
++
+ // Returns the signal state before the set, as KeSetEvent does.
+ int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
+   set_priority_increment(priority_increment);
+@@ -115,7 +124,7 @@ void XEvent::WaitCallback() {
+ }
+ 
+ void XEvent::SyncFromGuest() {
+-  if (!guest_object()) {
++  if (!guest_object() || ended_thread_) {
+     return;
+   }
+ 
+diff --git a/src/xenia/kernel/xevent.h b/src/xenia/kernel/xevent.h
+index 7bd027c1..9163b2cc 100644
+--- a/src/xenia/kernel/xevent.h
++++ b/src/xenia/kernel/xevent.h
+@@ -34,6 +34,9 @@ class XEvent : public XObject {
+ 
+   void Initialize(bool manual_reset, bool initial_state);
+   void InitializeNative(void* native_ptr, const X_DISPATCH_HEADER* header);
++  // UCL: signaled for good, in place of a thread that has ended, at the thread's
++  // own header.
++  void InitializeEndedThread(void* native_ptr);
+ 
+   int32_t Set(uint32_t priority_increment, bool wait);
+   int32_t Pulse(uint32_t priority_increment, bool wait);
+@@ -62,6 +65,7 @@ class XEvent : public XObject {
+ 
+   std::mutex state_lock_;
+   bool host_signaled_ = false;
++  bool ended_thread_ = false;  // UCL
+ };
+ 
+ }  // namespace kernel
+diff --git a/src/xenia/kernel/xnotifylistener.cc b/src/xenia/kernel/xnotifylistener.cc
+index 6937637b..1a08e811 100644
+--- a/src/xenia/kernel/xnotifylistener.cc
++++ b/src/xenia/kernel/xnotifylistener.cc
+@@ -9,6 +9,8 @@
+ 
+ #include "xenia/kernel/xnotifylistener.h"
+ 
++#include <utility>
++
+ #include "xenia/base/assert.h"
+ #include "xenia/base/byte_stream.h"
+ #include "xenia/base/logging.h"
+@@ -50,6 +52,20 @@ void XNotifyListener::EnqueueNotification(XNotificationID id, uint32_t data) {
+   wait_handle_->Set();
+ }
+ 
++void XNotifyListener::EnqueueAfterFirstPoll(XNotificationID id, uint32_t data) {
++  auto global_lock = global_critical_region_.Acquire();
++  after_first_poll_.emplace_back(id, data);
++  wait_handle_->Set();
++}
++
++void XNotifyListener::Polled() {
++  auto global_lock = global_critical_region_.Acquire();
++  const auto held = std::exchange(after_first_poll_, {});
++  for (const auto& [id, data] : held) {
++    EnqueueNotification(id, data);
++  }
++}
++
+ bool XNotifyListener::DequeueNotification(XNotificationID* out_id,
+                                           uint32_t* out_data) {
+   auto global_lock = global_critical_region_.Acquire();
+diff --git a/src/xenia/kernel/xnotifylistener.h b/src/xenia/kernel/xnotifylistener.h
+index a489ba2e..d6ab9961 100644
+--- a/src/xenia/kernel/xnotifylistener.h
++++ b/src/xenia/kernel/xnotifylistener.h
+@@ -56,6 +56,10 @@ class XNotifyListener : public XObject {
+   void EnqueueNotification(XNotificationID id, uint32_t data);
+   bool DequeueNotification(XNotificationID* out_id, uint32_t* out_data);
+   bool DequeueNotification(XNotificationID id, uint32_t* out_data);
++  // UCL: for a listener that nothing has asked yet. It is signaled at once, but
++  // gives this only once its first poll is over (Polled).
++  void EnqueueAfterFirstPoll(XNotificationID id, uint32_t data);
++  void Polled();
+ 
+   bool Save(ByteStream* stream) override;
+   static object_ref<XNotifyListener> Restore(KernelState* kernel_state,
+@@ -70,6 +74,7 @@ class XNotifyListener : public XObject {
+   std::unique_ptr<xe::threading::Event> wait_handle_;
+   xe::global_critical_region global_critical_region_;
+   std::vector<std::pair<XNotificationID, uint32_t>> notifications_;
++  std::vector<std::pair<XNotificationID, uint32_t>> after_first_poll_;  // UCL
+   uint64_t mask_ = 0;
+   uint32_t is_system_ = 0;
+   uint32_t max_version_ = 0;
+diff --git a/src/xenia/kernel/xobject.cc b/src/xenia/kernel/xobject.cc
+index f7701d20..101ca7f3 100644
+--- a/src/xenia/kernel/xobject.cc
++++ b/src/xenia/kernel/xobject.cc
+@@ -576,7 +576,9 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+     type = header->type;
+   }
+ 
+-  if (header->wait_list.flink_ptr == kXObjSignature) {
++  // UCL
++  bool create = header->wait_list.flink_ptr != kXObjSignature;
++  if (!create) {
+     // Already initialized.
+     // TODO: assert if the type of the object != as_type
+     uint32_t handle = header->wait_list.blink_ptr;
+@@ -586,8 +588,17 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+       // The only place the guest hands us a raw dispatch header, so the only
+       // place a direct write to it can be picked up.
+       result->SyncFromGuest();
++    } else if (kernel_state->object_table()->LookupObject<XObject>(handle,
++                                                                   true)) {
++      // UCL: the title closed the object this header named, and its handle is
++      // another object's now.
++      XELOGW("Kernel object {:08X} (type {}): its handle {:08X} is another's",
++             kernel_state->memory()->HostToGuestVirtual(native_ptr),
++             uint32_t(type), handle);
++      create = true;
+     }
+-  } else {
++  }
++  if (create) {
+     // First use, create new.
+     // https://www.nirsoft.net/kernel_struct/vista/KOBJECTS.html
+     switch (type) {
+@@ -616,9 +627,20 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+         timer->InitializeNative(native_ptr, header);
+         result = timer;
+       } break;
++      // UCL: a thread whose handles the title closed. 45410950 waits for one.
++      case X_OBJECT_TYPES::ThreadObject:
++        result = kernel_state
++                     ->GetThreadByGuestObject(
++                         kernel_state->memory()->HostToGuestVirtual(native_ptr))
++                     .release();
++        if (!result && header->type == X_OBJECT_TYPES::ThreadObject) {
++          auto ended = new XEvent(kernel_state);
++          ended->InitializeEndedThread(native_ptr);
++          result = ended;
++        }
++        break;
+       case X_OBJECT_TYPES::ProcessObject:
+       case X_OBJECT_TYPES::QueueObject:
+-      case X_OBJECT_TYPES::ThreadObject:
+       case X_OBJECT_TYPES::Spare1Object:
+       case X_OBJECT_TYPES::ApcObject:
+       case X_OBJECT_TYPES::DpcObject:
+@@ -632,7 +654,7 @@ object_ref<XObject> XObject::GetNativeObject(KernelState* kernel_state,
+     }
+     // Stash pointer in struct.
+     // FIXME: This assumes the object contains a dispatch header (some don't!)
+-    if (result) {
++    if (result && !result->handles().empty()) {
+       StashHandle(header, result->handle());
+     }
+   }
+diff --git a/src/xenia/kernel/xobject.h b/src/xenia/kernel/xobject.h
+index ae013476..2aff36e9 100644
+--- a/src/xenia/kernel/xobject.h
++++ b/src/xenia/kernel/xobject.h
+@@ -15,6 +15,7 @@
+ #include <cstddef>
+ #include <optional>
+ #include <string>
++#include <type_traits>
+ 
+ #include "xenia/base/threading.h"
+ #include "xenia/kernel/kernel.h"
+@@ -31,6 +32,7 @@ namespace kernel {
+ constexpr fourcc_t kXObjSignature = make_fourcc('X', 'E', 'N', '\0');
+ 
+ class KernelState;
++class XThread;  // UCL
+ namespace util {
+ class ObjectTable;
+ }  // namespace util
+@@ -431,9 +433,15 @@ template <typename T>
+ object_ref<T> XObject::GetNativeObject(KernelState* kernel_state,
+                                        void* native_ptr, X_OBJECT_TYPES as_type,
+                                        bool already_locked) {
+-  return object_ref<T>(reinterpret_cast<T*>(
+-      GetNativeObject(kernel_state, native_ptr, as_type, already_locked)
+-          .release()));
++  auto object =
++      GetNativeObject(kernel_state, native_ptr, as_type, already_locked);
++  // UCL: an event can stand for a thread that has ended.
++  if constexpr (std::is_same_v<T, XThread>) {
++    if (object && object->type() != XObject::Type::Thread) {
++      return nullptr;
++    }
++  }
++  return object_ref<T>(reinterpret_cast<T*>(object.release()));
+ }
+ 
+ }  // namespace kernel

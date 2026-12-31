@@ -35,6 +35,8 @@ Usage:
       --game prepares the title with the active profile/preset and launches directly.
   ucl inspect <file.exe|file.dll> [--json]
       Analysis without running: imports and what UCL has for them (HLE / Windows / stub).
+      For an original Xbox or Xbox 360 file (.xbe, .xex, disc image, content package): the
+      console, the title ID and the name.
   ucl disasm <file> [--offset N] [--length N] [--all] [--hex] [--fssm FILE]
       Disassembler for console GPU code (RDNA2) – e.g. for shaders saved in <data>\\shaders\\.
       Console containers (XDAT/XBCH/FSSM) are unpacked; --fssm saves the unpacked FSSM.
@@ -106,6 +108,7 @@ fn main() {
             };
             ucl::launcher::run_with(&PathBuf::from(&args[target]), &rest, in_process)
         }
+        Some("core-host") if args.len() == 2 => ucl::cores::host_main(&PathBuf::from(&args[1])),
         Some("inspect") if args.len() >= 2 => {
             let json = args.iter().any(|a| a == "--json");
             ucl::inspect::run(&PathBuf::from(&args[1]), json)
@@ -149,7 +152,7 @@ fn main() {
             }
         }
     };
-    std::process::exit(code);
+    ucl::cores::exit(code);
 }
 
 /// ucl.exe opened from Explorer: the console is its own (from a terminal, the shell shares it).

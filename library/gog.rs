@@ -33,6 +33,8 @@ pub enum PeLaunchKind {
     XboxSeries,
     /// Standard Windows PC executable (e.g. GOG DRM-free game) — best launched via prospero-win
     PcNative { is_64bit: bool, prefer_opengl: bool, has_gamepad_api: bool },
+    /// An original Xbox or Xbox 360 title: run by the console's own emulator core (`cores`).
+    OlderXbox(xbox_formats::Generation),
 }
 
 impl PeLaunchKind {
@@ -41,7 +43,13 @@ impl PeLaunchKind {
             PeLaunchKind::XboxSeries => "XSX",
             PeLaunchKind::PcNative { is_64bit: true, .. } => "PC64",
             PeLaunchKind::PcNative { is_64bit: false, .. } => "PC32",
+            PeLaunchKind::OlderXbox(xbox_formats::Generation::Xbox) => "XBOX",
+            PeLaunchKind::OlderXbox(xbox_formats::Generation::Xbox360) => "X360",
         }
+    }
+
+    pub fn is_pc(self) -> bool {
+        matches!(self, PeLaunchKind::PcNative { .. })
     }
 }
 
@@ -861,7 +869,10 @@ fn is_legacy_ddraw_only_pe32(exe_path: &Path, use_local_ddraw: bool) -> bool {
 /// whether it is a native Xbox Series X|S binary or a standard Windows PC/GOG game.
 pub fn detect_pe_kind(exe_path: &Path) -> PeLaunchKind {
     let Some((is_64bit, imports)) = read_pe_imports(exe_path) else {
-        return PeLaunchKind::XboxSeries;
+        return match xbox_formats::identify(exe_path) {
+            Ok(Some(title)) => PeLaunchKind::OlderXbox(title.generation),
+            _ => PeLaunchKind::XboxSeries,
+        };
     };
 
     let is_console = imports.iter().any(|dll| {

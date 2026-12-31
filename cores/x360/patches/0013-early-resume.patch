@@ -1,0 +1,184 @@
+Kernel: a resume that comes just before the suspension
+
+A thread that says it is idle and then suspends itself can be resumed in between. On Windows it was then
+suspended for ever, although its count was 0 again. It waits for the count to fall to 0 now, and a resume
+of the last 10 ms that found nothing to resume ends its suspension at once. Ninja Gaiden II and Virtua
+Tennis 3 stopped that way.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 71 and 151
+(BSD-3-Clause, their rules MIT), which are for the PS5. Written anew for Windows.
+
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+index 15640a9..5d49166 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_threading.cc
+@@ -261,8 +261,9 @@ dword_result_t NtSuspendThread_entry(dword_t handle,
+       auto current_pcr = context->TranslateVirtualGPR<X_KPCR*>(context->r[13]);
+ 
+ #if XE_PLATFORM_WIN32
+-      if (current_pcr->prcb_data.current_thread == thread->guest_object() ||
+-          !thread->guest_object<X_KTHREAD>()->terminated) {
++      if (current_pcr->prcb_data.current_thread == thread->guest_object()) {
++        result = thread->SelfSuspend(&suspend_count);
++      } else if (!thread->guest_object<X_KTHREAD>()->terminated) {
+         result = thread->Suspend(&suspend_count);
+       } else {
+         return X_STATUS_THREAD_IS_TERMINATING;
+@@ -309,6 +310,12 @@ dword_result_t KeSuspendThread_entry(pointer_t<X_KTHREAD> kthread,
+     suspend_count_out = thread->suspend_count();
+ 
+     uint32_t discarded_new_suspend_count = 0;
++#if XE_PLATFORM_WIN32
++    if (XThread::IsInThread(thread.get())) {
++      thread->SelfSuspend(&discarded_new_suspend_count);
++      return suspend_count_out;
++    }
++#endif
+     thread->Suspend(&discarded_new_suspend_count);
+   }
+ 
+diff --git a/src/xenia/kernel/xthread.cc b/src/xenia/kernel/xthread.cc
+index fa7962c..40c1fc6 100644
+--- a/src/xenia/kernel/xthread.cc
++++ b/src/xenia/kernel/xthread.cc
+@@ -931,25 +931,34 @@ X_STATUS XThread::Resume(uint32_t* out_suspend_count) {
+   // KeResumeThread leaves a count of 0 alone and returns 0.
+   auto suspend_count =
+       reinterpret_cast<std::atomic_uint8_t*>(&guest_thread->suspend_count);
+-  uint8_t previous_suspend_count = suspend_count->load();
+-  while (previous_suspend_count &&
+-         !suspend_count->compare_exchange_weak(previous_suspend_count,
+-                                               previous_suspend_count - 1)) {
++  uint8_t previous_suspend_count;
++  for (;;) {
++    previous_suspend_count = suspend_count->load();
++    while (previous_suspend_count &&
++           !suspend_count->compare_exchange_weak(previous_suspend_count,
++                                                 previous_suspend_count - 1)) {
++    }
++    if (previous_suspend_count) {
++      break;
++    }
++    // UCL: it may be about to suspend itself. If it did just now, without
++    // seeing this, try again.
++    early_resume_ = Clock::QueryHostUptimeMillis();
++    if (!suspend_count->load() || !early_resume_.exchange(0)) {
++      break;
++    }
+   }
+ 
+   if (out_suspend_count) {
+     *out_suspend_count = previous_suspend_count;
+   }
+ 
+-  if (!previous_suspend_count) {
+-    return X_STATUS_SUCCESS;
+-  }
+-
+-  if (thread_->Resume(&unused_host_suspend_count)) {
+-    return X_STATUS_SUCCESS;
+-  } else {
+-    return X_STATUS_UNSUCCESSFUL;
++  if (previous_suspend_count == 1) {
++    resumed_->Set();
++    // Suspended by another thread, if at all.
++    thread_->Resume(&unused_host_suspend_count);
+   }
++  return X_STATUS_SUCCESS;
+ #else
+   // Use mutex to protect suspend_count access and coordinate with SelfSuspend.
+   bool should_resume_host = false;
+@@ -994,25 +1003,60 @@ X_STATUS XThread::Suspend(uint32_t* out_suspend_count) {
+     *out_suspend_count = previous_suspend_count;
+   }
+ 
+-#if !XE_PLATFORM_WIN32
+   // Resume only resumes the host thread once the count is back to 0, so only
+   // suspend it when the count leaves 0.
+   if (previous_suspend_count) {
+     return X_STATUS_SUCCESS;
+   }
+-#endif
+ 
+   // If we are suspending ourselves, we can't hold the lock.
+   uint32_t unused_host_suspend_count = 0;
+ 
+   if (thread_->Suspend(&unused_host_suspend_count)) {
++#if XE_PLATFORM_WIN32
++    // UCL: resumed before it was suspended.
++    if (!suspend_count->load()) {
++      thread_->Resume(&unused_host_suspend_count);
++    }
++#endif
+     return X_STATUS_SUCCESS;
+   } else {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+ }
+ 
+-#if !XE_PLATFORM_WIN32
++#if XE_PLATFORM_WIN32
++// UCL: a thread that says it is idle and then suspends itself can be resumed in
++// between. SuspendThread would then suspend it with no one left to resume it.
++X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {
++  constexpr uint64_t kEarlyMillis = 10;
++  auto suspend_count = reinterpret_cast<std::atomic_uint8_t*>(
++      &guest_object<X_KTHREAD>()->suspend_count);
++  uint8_t previous = suspend_count->load();
++  do {
++    if (previous >= kMaxSuspendCount) {
++      return X_STATUS_SUSPEND_COUNT_EXCEEDED;
++    }
++  } while (!suspend_count->compare_exchange_weak(previous, previous + 1));
++
++  if (out_suspend_count) {
++    *out_suspend_count = previous;
++  }
++
++  const uint64_t early = early_resume_.exchange(0);
++  if (early && Clock::QueryHostUptimeMillis() - early <= kEarlyMillis) {
++    // That was for this suspension, unless another resume has ended it already.
++    uint8_t current = suspend_count->load();
++    while (current &&
++           !suspend_count->compare_exchange_weak(current, current - 1)) {
++    }
++  }
++  while (suspend_count->load()) {
++    xe::threading::Wait(resumed_.get(), false);
++  }
++  return X_STATUS_SUCCESS;
++}
++#else
+ X_STATUS XThread::SelfSuspend(uint32_t* out_suspend_count) {
+   auto guest_thread = guest_object<X_KTHREAD>();
+   std::unique_lock<std::mutex> lock(suspend_mutex_);
+diff --git a/src/xenia/kernel/xthread.h b/src/xenia/kernel/xthread.h
+index 971ad4b..711fc80 100644
+--- a/src/xenia/kernel/xthread.h
++++ b/src/xenia/kernel/xthread.h
+@@ -502,6 +502,10 @@ class XThread : public XObject, public cpu::Thread {
+ 
+   X_STATUS Resume(uint32_t* out_suspend_count = nullptr);
+   X_STATUS Suspend(uint32_t* out_suspend_count = nullptr);
++#if XE_PLATFORM_WIN32
++  // UCL: the current thread suspends itself.
++  X_STATUS SelfSuspend(uint32_t* out_suspend_count);
++#endif
+   X_STATUS Delay(uint32_t processor_mode, uint32_t alertable,
+                  uint64_t interval);
+ 
+@@ -556,7 +560,13 @@ class XThread : public XObject, public cpu::Thread {
+   int32_t boost_amount_ = 0;   // accumulated priority boost above base
+   uint64_t quantum_start_ms_ = 0;  // host uptime (ms) when quantum last reset
+ 
+-#if !XE_PLATFORM_WIN32
++#if XE_PLATFORM_WIN32
++  // UCL: set when the suspend count falls to 0.
++  std::unique_ptr<xe::threading::Event> resumed_ =
++      xe::threading::Event::CreateAutoResetEvent(false);
++  // When a resume last found nothing to resume, in ms of the host; 0: never.
++  std::atomic<uint64_t> early_resume_{0};
++#else
+   // Condition variable for thread self-suspension.
+   std::mutex suspend_mutex_;
+   std::condition_variable suspend_cv_;

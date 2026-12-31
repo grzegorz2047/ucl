@@ -270,6 +270,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "testcore"
+version = "0.2.0"
+
+[[package]]
 name = "testgame-mw"
 version = "0.2.0"
 
@@ -330,6 +334,7 @@ dependencies = [
  "windows",
  "windows-core",
  "windows-sys 0.61.2",
+ "xbox-formats",
 ]
 
 [[package]]
@@ -571,6 +576,14 @@ name = "winnow"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
+
+[[package]]
+name = "x86-jit"
+version = "0.2.0"
+
+[[package]]
+name = "xbox-formats"
+version = "0.2.0"
 
 [[package]]
 name = "zmij"

@@ -1,0 +1,44 @@
+Direct3D 12: the fastest graphics card
+
+With d3d12_adapter = -1, the default, Xenia takes the first card that Windows lists. In a laptop with
+two that is the one built into the processor. Xenia relies on variables its executable exports to
+change that, which do nothing in a library.
+
+diff --git a/src/xenia/ui/d3d12/d3d12_provider.cc b/src/xenia/ui/d3d12/d3d12_provider.cc
+index 2e2c02e..15875e9 100644
+--- a/src/xenia/ui/d3d12/d3d12_provider.cc
++++ b/src/xenia/ui/d3d12/d3d12_provider.cc
+@@ -267,7 +267,22 @@ bool D3D12Provider::Initialize() {
+   // Choose the adapter.
+   uint32_t adapter_index = 0;
+   IDXGIAdapter1* adapter = nullptr;
+-  while (dxgi_factory->EnumAdapters1(adapter_index, &adapter) == S_OK) {
++  // UCL: the fastest one unless the user chose. The first in the plain order
++  // is the one with the display, which in many laptops is the slow one. (The
++  // exported variables that ask the drivers for the other work only in an
++  // executable, and this is a library.)
++  IDXGIFactory6* dxgi_factory6 = nullptr;
++  if (cvars::d3d12_adapter == -1) {
++    dxgi_factory->QueryInterface(IID_PPV_ARGS(&dxgi_factory6));
++  }
++  auto enum_adapter = [&](uint32_t index) {
++    return dxgi_factory6
++               ? dxgi_factory6->EnumAdapterByGpuPreference(
++                     index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
++                     IID_PPV_ARGS(&adapter))
++               : dxgi_factory->EnumAdapters1(index, &adapter);
++  };
++  while (enum_adapter(adapter_index) == S_OK) {
+     DXGI_ADAPTER_DESC1 adapter_desc;
+     if (SUCCEEDED(adapter->GetDesc1(&adapter_desc))) {
+       if (SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0,
+@@ -291,6 +306,9 @@ bool D3D12Provider::Initialize() {
+     adapter = nullptr;
+     ++adapter_index;
+   }
++  if (dxgi_factory6) {
++    dxgi_factory6->Release();
++  }
+   if (adapter == nullptr) {
+     XELOGE(
+         "Failed to get an adapter supporting Direct3D 12 with the feature "

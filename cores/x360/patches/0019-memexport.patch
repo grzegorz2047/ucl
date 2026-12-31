@@ -1,0 +1,201 @@
+GPU: read back what shaders export where a title needs it
+
+readback_memexport is off by default, as it costs waits for the GPU, but some titles do not work without
+it: Battlefield 3 hangs, and Call of Duty: Black Ops draws its characters wrong. Now draws that export
+little are read back in any case, and so are shaders whose data was seen to get lost
+(src/gpu/export_loss.h).
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 30 and 48
+(BSD-3-Clause). The reading itself, which waits once for many draws, is Xenia Canary's own.
+
+diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
+index a5989a7..ffbb6df 100644
+--- a/src/xenia/gpu/command_processor.cc
++++ b/src/xenia/gpu/command_processor.cc
+@@ -17,6 +17,7 @@
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/profiling.h"
++#include "xenia/gpu/draw_util.h"
+ #include "xenia/gpu/gpu_flags.h"
+ #include "xenia/gpu/graphics_system.h"
+ #include "xenia/gpu/packet_disassembler.h"
+@@ -141,6 +142,16 @@ DEFINE_bool(
+     "awaited at the guest's next sync point (fence, interrupt or swap) rather "
+     "than after every export draw, but each such wait is still costly.",
+     "GPU");
++DEFINE_uint32(
++    readback_memexport_small, 64 * 1024,
++    "Do what readback_memexport does for draws that export at most this many "
++    "bytes, also when that is off. 0: for none.",
++    "GPU");
++DEFINE_bool(
++    readback_memexport_lost, true,
++    "Do what readback_memexport does for shaders whose data was lost because "
++    "the CPU wrote beside it, also when that is off.",
++    "GPU");
+ 
+ namespace xe {
+ namespace gpu {
+@@ -836,6 +847,21 @@ void CommandProcessor::ShutdownResolveReadWatch() {
+   resolve_read_watch_skips_.clear();
+ }
+ 
++bool CommandProcessor::IsMemexportReadbackNeeded(
++    const SharedMemory& shared_memory,
++    const std::vector<draw_util::MemExportRange>& ranges, uint32_t total_size,
++    uint64_t shader) const {
++  if (GetGPUSetting(GPUSetting::ReadbackMemexport) ||
++      total_size <= cvars::readback_memexport_small) {
++    return true;
++  }
++  return cvars::readback_memexport_lost &&
++         std::ranges::any_of(ranges, [&](const auto& range) {
++           return shared_memory.IsExportReadbackNeeded(
++               range.base_address_dwords << 2, range.size_bytes, shader);
++         });
++}
++
+ uint32_t CommandProcessor::AddMemexportReadbackRange(uint32_t address,
+                                                      uint32_t size) {
+   for (const MemexportReadbackRange& range : memexport_readback_pending_) {
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index 977e032..e82ccd5 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -83,6 +83,9 @@ constexpr size_t kFastZPDCacheMaxEntries = 1024;
+ class GraphicsSystem;
+ class Shader;
+ class SharedMemory;
++namespace draw_util {
++struct MemExportRange;
++}
+ 
+ struct SwapState {
+   // Lock must be held when changing data in this structure.
+@@ -283,6 +286,12 @@ class CommandProcessor {
+            length <= half_size - memexport_readback_pending_size_;
+   }
+ 
++  // UCL: whether the CPU gets what a draw exports.
++  bool IsMemexportReadbackNeeded(
++      const SharedMemory& shared_memory,
++      const std::vector<draw_util::MemExportRange>& ranges, uint32_t total_size,
++      uint64_t shader) const;
++
+   // Returns the snapshot offset, or UINT32_MAX if a pending range contains it.
+   uint32_t AddMemexportReadbackRange(uint32_t address, uint32_t size);
+   void AddResolveReadback(uint32_t address, uint32_t length, uint64_t key,
+diff --git a/src/xenia/gpu/d3d12/d3d12_command_processor.cc b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+index 96fb729..a7a8f5b 100644
+--- a/src/xenia/gpu/d3d12/d3d12_command_processor.cc
++++ b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+@@ -2719,12 +2719,19 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
+   uint32_t memexport_total_size = 0;
+   bool memexport_readback = false;
+ 
+-  if (memexport_used && GetGPUSetting(GPUSetting::ReadbackMemexport)) {
++  const uint64_t memexport_shader =
++      !memexport_used ? 0
++                      : (memexport_used_vertex ? vertex_shader : pixel_shader)
++                            ->ucode_data_hash();
++
++  if (memexport_used) {
+     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+       memexport_total_size += memexport_range.size_bytes;
+     }
+ 
+-    if (memexport_total_size != 0) {
++    if (memexport_total_size != 0 &&
++        IsMemexportReadbackNeeded(*shared_memory_, memexport_ranges_,
++                                  memexport_total_size, memexport_shader)) {
+       if (!MemexportReadbackFits(memexport_total_size,
+                                  memexport_readback_buffer_size_ / 2)) {
+         FlushReadbackIfPending();
+@@ -3307,6 +3314,9 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type,
+     for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+       shared_memory_->RangeWrittenByGpu(
+           memexport_range.base_address_dwords << 2, memexport_range.size_bytes);
++      shared_memory_->RangeExported(memexport_range.base_address_dwords << 2,
++                                    memexport_range.size_bytes,
++                                    memexport_shader, memexport_readback);
+     }
+   }
+ 
+diff --git a/src/xenia/gpu/shared_memory.cc b/src/xenia/gpu/shared_memory.cc
+index dd0d417..5b8553c 100644
+--- a/src/xenia/gpu/shared_memory.cc
++++ b/src/xenia/gpu/shared_memory.cc
+@@ -27,6 +27,7 @@ bool SharedMemory::InitializeCommon() {
+   size_t num_system_page_flags_entries =
+       ((kBufferSize >> page_size_log2_) + 63) / 64;
+   num_system_page_flags_ = static_cast<uint32_t>(num_system_page_flags_entries);
++  export_loss_.Resize(kBufferSize >> page_size_log2_);
+ 
+   // in total on windows the page flags take up 2048 entries per fields, with 3
+   // fields and 8 bytes per entry thats 49152 bytes. having page alignment for
+@@ -422,6 +423,18 @@ bool SharedMemory::RequestRange(uint32_t start, uint32_t length) {
+     return true;
+   }
+ 
++  for (unsigned int i = 0; i < current_upload_range; ++i) {
++    const uint32_t lost = export_loss_.Uploaded(
++        uploads[i].first, uploads[i].first + uploads[i].second - 1);
++    if (lost && export_losses_logged_ < 16) {
++      ++export_losses_logged_;
++      XELOGI(
++          "Data that a shader exported was lost in {} pages from 0x{:08X} on. "
++          "Its exports are read back from now on.",
++          lost, uploads[i].first << page_size_log2_);
++    }
++  }
++
+   return UploadRanges(uploads, current_upload_range);
+ }
+ 
+diff --git a/src/xenia/gpu/shared_memory.h b/src/xenia/gpu/shared_memory.h
+index 2b56757..0b4736c 100644
+--- a/src/xenia/gpu/shared_memory.h
++++ b/src/xenia/gpu/shared_memory.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_GPU_SHARED_MEMORY_H_
+ #define XENIA_GPU_SHARED_MEMORY_H_
+ 
++#include "gpu/export_loss.h"
+ #include "xenia/memory.h"
+ 
+ namespace xe {
+@@ -105,6 +106,23 @@ class SharedMemory {
+   // regions in those pages.
+   void RangeWrittenByGpu(uint32_t start, uint32_t length);
+ 
++  // UCL: whether the CPU needs a copy of what this shader exports there, and
++  // that the shader did. Both on the GPU's thread.
++  bool IsExportReadbackNeeded(uint32_t start, uint32_t length,
++                              uint64_t shader) const {
++    return length && export_loss_.ReadBackNeeded(
++                         start >> page_size_log2_,
++                         (start + length - 1) >> page_size_log2_, shader);
++  }
++  void RangeExported(uint32_t start, uint32_t length, uint64_t shader,
++                     bool read_back) {
++    if (length) {
++      export_loss_.Exported(start >> page_size_log2_,
++                            (start + length - 1) >> page_size_log2_, shader,
++                            read_back);
++    }
++  }
++
+  protected:
+   SharedMemory(Memory& memory);
+   // Call in implementation-specific initialization.
+@@ -273,6 +291,9 @@ class SharedMemory {
+   WatchRange* watch_range_first_free_ = nullptr;
+   WatchNode* watch_node_first_free_ = nullptr;
+ 
++  ucl::gpu::ExportLoss export_loss_;
++  uint32_t export_losses_logged_ = 0;
++
+   // GPU-written memory downloading for traces. <Start address, length>.
+   std::vector<std::pair<uint32_t, uint32_t>> trace_download_ranges_;
+   uint32_t trace_download_page_count_ = 0;

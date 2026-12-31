@@ -1,0 +1,240 @@
+Players and the network in UCL (written for UCL):
+- a player for each controller, with XUIDs of this computer (src/titles/players.cc);
+- offline until the player turns System Link or Xbox Live on under Netplay > Settings, and no request to any
+  server before that;
+- no updater of Xenia, and what the branch lost from Xenia Canary's xam_net.cc.
+
+The public server instead of an address on nobody's network follows TrinityX360 v1.0.10, fix 22 (MIT,
+https://github.com/grzegorz2047/TrinityX360).
+
+diff --git a/src/xenia/app/emulator_window.cc b/src/xenia/app/emulator_window.cc
+index c404ebc2..9a06dce8 100644
+--- a/src/xenia/app/emulator_window.cc
++++ b/src/xenia/app/emulator_window.cc
+@@ -294,13 +294,6 @@ void EmulatorWindow::ShutdownGraphicsSystemPresenterPainting() {
+ }
+ 
+ void EmulatorWindow::OnEmulatorInitialized() {
+-  auto profile_manager =
+-      emulator_->kernel_state()->xam_state()->profile_manager();
+-  if (ucl::embed::host && !profile_manager->GetAccountCount()) {
+-    // Each title has a content folder of its own, so asking would mean asking
+-    // for each. The same XUID in all of them keeps saves movable.
+-    profile_manager->CreateProfile("Player", true, true);
+-  }
+   if (!emulator_->kernel_state()
+            ->xam_state()
+            ->profile_manager()
+@@ -1042,11 +1035,13 @@ bool EmulatorWindow::Initialize() {
+         MenuItem::Type::kString, "&Manager", "",
+         std::bind(&EmulatorWindow::ToggleFriendsDialog, this)));
+ 
+-    Netplay_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
++    if (!ucl::embed::host) {
++      Netplay_menu->AddChild(MenuItem::Create(MenuItem::Type::kSeparator));
+ 
+-    Netplay_menu->AddChild(MenuItem::Create(
+-        MenuItem::Type::kString, "&Update Checker",
+-        std::bind(&EmulatorWindow::ToggleUpdaterDialog, this)));
++      Netplay_menu->AddChild(MenuItem::Create(
++          MenuItem::Type::kString, "&Update Checker",
++          std::bind(&EmulatorWindow::ToggleUpdaterDialog, this)));
++    }
+   }
+   main_menu->AddChild(std::move(Netplay_menu));
+ 
+diff --git a/src/xenia/app/netplay_settings_dialog.cc b/src/xenia/app/netplay_settings_dialog.cc
+index 7eee8616..3198b907 100644
+--- a/src/xenia/app/netplay_settings_dialog.cc
++++ b/src/xenia/app/netplay_settings_dialog.cc
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include "xenia/app/netplay_settings_dialog.h"
++#include "ucl_embed.h"
+ #include "xenia/app/discord/discord_presence.h"
+ #include "xenia/app/emulator_window.h"
+ #include "xenia/base/logging.h"
+@@ -141,6 +142,7 @@ void NetplaySettingsDialog::OnDraw(ImGuiIO& io) {
+                      network_modes_, std::size(network_modes_))) {
+       if (xlive_api->SelectNetworkMode(selected_network_mode_index_)) {
+         xlive_api->SetNetworkMode(selected_network_mode_index_);
++        ucl::titles::GoLive();
+       } else {
+         selected_network_mode_index_ = cvars::network_mode;
+       }
+diff --git a/src/xenia/app/xenia_main.cc b/src/xenia/app/xenia_main.cc
+index 4fe72d75..0c87832d 100644
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -635,7 +635,10 @@ void EmulatorApp::OnDestroy() {
+   // Delete sessions on shutdown.
+   emulator_->GetXboxLiveAPI()->DeleteAllSessionsByMac();
+ 
+-  emulator_->GetXboxLiveAPI()->~XLiveAPI();
++  if (!ucl::embed::host) {
++    // In UCL the title's threads still run and use it until the process ends.
++    emulator_->GetXboxLiveAPI()->~XLiveAPI();
++  }
+ 
+   // Causes crash if multiplexing connections haven't finished.
+   // XLiveAPI should destroy the multiplexing handles before cleanup.
+@@ -872,6 +875,12 @@ void EmulatorApp::EmulatorThread() {
+     }
+   });
+ 
++  if (ucl::embed::host) {
++    // Before the title asks who is there.
++    app_context().CallInUIThreadSynchronous(
++        [this]() { ucl::titles::StartPlayers(emulator_.get()); });
++  }
++
+   // Enable emulator input now that the emulator is properly loaded.
+   app_context().CallInUIThread(
+       [this]() { emulator_window_->OnEmulatorInitialized(); });
+diff --git a/src/xenia/kernel/XLiveAPI.cpp b/src/xenia/kernel/XLiveAPI.cpp
+index 37815b3e..39a86bde 100644
+--- a/src/xenia/kernel/XLiveAPI.cpp
++++ b/src/xenia/kernel/XLiveAPI.cpp
+@@ -30,7 +30,9 @@
+ 
+ #include "version.h"
+ 
+-DEFINE_string(api_address, "192.168.0.1:36000/",
++// UCL: the public server that Xenia names itself. The address here is on
++// nobody's network, and System Link waited for it.
++DEFINE_string(api_address, "https://openxbl.org/",
+               "Xenia Server Address e.g. IP:PORT", "Live");
+ 
+ DEFINE_string(
+@@ -41,7 +43,8 @@ DEFINE_string(
+ DEFINE_bool(log_mask_ips, true, "Do not include P2P IPs inside the log",
+             "Live");
+ 
+-DEFINE_int32(network_mode, 2,
++// UCL: nothing goes to a server that the player did not turn on.
++DEFINE_int32(network_mode, 0,
+              "Network mode types: 0 - Offline, 1 - Systemlink, 2 - Xbox Live.",
+              "Live");
+ 
+@@ -529,6 +532,14 @@ void XLiveAPI::clearXnaddrCache() {
+ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::Get(std::string endpoint,
+                                                       uint32_t timeout) {
+   response_data chunk = {};
++
++  // UCL: nothing leaves the computer offline, whoever asks. Turning the network
++  // on starts with this one request.
++  if (cvars::network_mode == NETWORK_MODE::OFFLINE &&
++      !endpoint.ends_with("/whoami")) {
++    return PraseResponse(chunk);
++  }
++
+   CURL* curl_handle = curl_easy_init();
+   CURLcode result;
+ 
+@@ -726,6 +737,10 @@ std::unique_ptr<HTTPResponseObjectJSON> XLiveAPI::SendDelete(
+ 
+ std::vector<HTTPResponseObjectJSON> XLiveAPI::GetMulti(
+     std::vector<std::string> urls, uint32_t per_request_timeout) {
++  if (cvars::network_mode == NETWORK_MODE::OFFLINE) {
++    return {};  // UCL
++  }
++
+   CURLM* curl_multi_handle = curl_multi_init();
+   CURLMcode result;
+ 
+diff --git a/src/xenia/kernel/xam/profile_manager.cc b/src/xenia/kernel/xam/profile_manager.cc
+index 1dd0007d..76b3256e 100644
+--- a/src/xenia/kernel/xam/profile_manager.cc
++++ b/src/xenia/kernel/xam/profile_manager.cc
+@@ -12,6 +12,7 @@
+ #include "xenia/kernel/xam/content_manager.h"
+ #include "xenia/kernel/xam/profile_manager.h"
+ 
++#include "ucl_embed.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/emulator.h"
+ #include "xenia/hid/input_system.h"
+@@ -576,8 +577,10 @@ std::filesystem::path ProfileManager::GetProfilePath(
+ 
+ bool ProfileManager::CreateProfile(const std::string gamertag, bool autologin,
+                                    bool default_xuid, uint32_t reserved_flags,
+-                                   uint64_t* out_xuid) {
+-  const auto xuid = !default_xuid ? GenerateXuid() : 0xB13EBABEBABEBABE;
++                                   uint64_t* out_xuid, uint64_t wanted_xuid) {
++  const auto xuid = wanted_xuid     ? wanted_xuid
++                    : !default_xuid ? GenerateXuid()
++                                    : 0xB13EBABEBABEBABE;
+ 
+   const auto profile_path = GetProfilePath(xuid);
+   if (!std::filesystem::create_directories(profile_path)) {
+@@ -818,12 +821,14 @@ bool ProfileManager::ConvertToXboxLiveEnabledProfile(const uint64_t xuid) {
+   // settings initially.
+   user_tracker_->SetupDefaultProfileSettings(xuid);
+ 
+-  auto run = [this](X_XAMACCOUNTINFO& account_info) {
++  auto run = [this, xuid](X_XAMACCOUNTINFO& account_info) {
+     SetDefaultXboxLiveEnabledAccountSettings(account_info);
+ 
+     // Set default settings and online XUID once
+     if (!account_info.xuid_online) {
+-      account_info.xuid_online = GenerateXuidOnline();
++      // UCL: the same in each title, or a player's friends lose them.
++      const uint64_t known = ucl::titles::OnlineXuid(xuid);
++      account_info.xuid_online = known ? known : GenerateXuidOnline();
+     }
+ 
+     return true;
+diff --git a/src/xenia/kernel/xam/profile_manager.h b/src/xenia/kernel/xam/profile_manager.h
+index bb3b3e2e..015037d0 100644
+--- a/src/xenia/kernel/xam/profile_manager.h
++++ b/src/xenia/kernel/xam/profile_manager.h
+@@ -98,7 +98,9 @@ class ProfileManager {
+ 
+   bool CreateProfile(const std::string gamertag, bool autologin,
+                      bool default_xuid = false, uint32_t reserved_flags = 0,
+-                     uint64_t* out_xuid = nullptr);
++                     uint64_t* out_xuid = nullptr,
++                     // UCL: the XUID it shall have, or 0.
++                     uint64_t wanted_xuid = 0);
+   bool CreateProfile(const X_XAMACCOUNTINFO* account_info, uint64_t xuid);
+ 
+   bool DeleteProfile(const uint64_t xuid);
+diff --git a/src/xenia/kernel/xam/xam_net.cc b/src/xenia/kernel/xam/xam_net.cc
+index 1a88882d..5a0ece49 100644
+--- a/src/xenia/kernel/xam/xam_net.cc
++++ b/src/xenia/kernel/xam/xam_net.cc
+@@ -1896,11 +1896,22 @@ DECLARE_XAM_EXPORT1(NetDll_XHttpCrackUrl, kNetworking, kImplemented);
+ 
+ dword_result_t NetDll_XHttpDoWork_entry(dword_t caller, dword_t handle,
+                                         dword_t unk) {
+-  XThread::SetLastError(X_ERROR_SUCCESS);
++  // UCL: as in Xenia Canary. NetDll_XHttpOpen never gives a session.
++  XThread::SetLastError(12018);  // ERROR_XHTTP_INCORRECT_HANDLE_TYPE
+ 
+   return 0;
+ }
+-DECLARE_XAM_EXPORT1(NetDll_XHttpDoWork, kNetworking, kStub);
++DECLARE_XAM_EXPORT2(NetDll_XHttpDoWork, kNetworking, kStub, kHighFrequency);
++
++dword_result_t NetDll_XHttpOpen_entry(dword_t caller, lpstring_t user_agent,
++                                      dword_t access_type,
++                                      lpstring_t proxy_name,
++                                      lpstring_t proxy_bypass, dword_t flags) {
++  // UCL: Xenia Canary has this one, its netplay branch lost it.
++  XThread::SetLastError(X_ERROR_NOT_SUPPORTED);
++  return 0;
++}
++DECLARE_XAM_EXPORT1(NetDll_XHttpOpen, kNetworking, kStub);
+ 
+ dword_result_t NetDll_XHttpOpenRequest_entry(
+     dword_t caller, dword_t connect_handle, lpstring_t verb, lpstring_t path,
+@@ -1951,7 +1962,7 @@ DECLARE_XAM_EXPORT1(NetDll_XHttpSendRequest, kNetworking, kStub);
+ dword_result_t NetDll_XHttpConnect_entry(dword_t caller, dword_t hSession,
+                                          lpstring_t host, dword_t port,
+                                          dword_t flags) {
+-  // XThread::SetLastError(XHTTP_ERROR_CONNECTION_ERROR);
++  XThread::SetLastError(12018);  // ERROR_XHTTP_INCORRECT_HANDLE_TYPE
+   return 0;
+ }
+ DECLARE_XAM_EXPORT1(NetDll_XHttpConnect, kNetworking, kStub);

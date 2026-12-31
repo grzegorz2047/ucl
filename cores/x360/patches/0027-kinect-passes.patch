@@ -1,0 +1,20 @@
+Kinect: the passes of the title's Kinect library stay in its resolution
+
+Tells src/kinect that the title is known. Above 1x its camera's pictures were not copied: Kinect Sports showed
+green blocks on the stadium's screen and no replays.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 162a, 162d and 162f
+(MIT).
+
+diff --git a/src/xenia/kernel/kernel_state.cc b/src/xenia/kernel/kernel_state.cc
+index 55f0bb2d..129c0101 100644
+--- a/src/xenia/kernel/kernel_state.cc
++++ b/src/xenia/kernel/kernel_state.cc
+@@ -556,6 +556,7 @@ void KernelState::SetExecutableModule(object_ref<UserModule> module) {
+   if (!executable_module_) {
+     return;
+   }
++  ucl::kinect::OnExecutable(this);  // UCL
+ 
+   auto title_process =
+       memory_->TranslateVirtual<X_KPROCESS*>(GetTitleProcess());

@@ -1,0 +1,8 @@
+[package]
+name = "xbox-formats"
+description = "Recognises original Xbox and Xbox 360 titles from their plain headers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

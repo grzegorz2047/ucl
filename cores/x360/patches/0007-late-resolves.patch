@@ -1,0 +1,261 @@
+Direct3D 12: pictures the title reads back without waiting
+
+- With readback_resolve = "fast", src/gpu/resolve_copies.h chooses the copy the title gets. It could be
+  one the GPU had not finished, one of another pass of the same frame, or one from long ago. A picture
+  that is not drawn in most frames is copied when the title reads it, as with "full".
+- With "none", small pictures are still copied, without waiting (readback_resolve_small). Titles take
+  the brightness of the scene from them.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fixes 35, 91 and 233 and
+its automatic copies (BSD-3-Clause), which are for Vulkan. Written anew for Direct3D 12.
+
+diff --git a/src/xenia/gpu/command_processor.cc b/src/xenia/gpu/command_processor.cc
+index 9c6371e..a5989a7 100644
+--- a/src/xenia/gpu/command_processor.cc
++++ b/src/xenia/gpu/command_processor.cc
+@@ -105,6 +105,14 @@ DEFINE_string(
+ 
+ UPDATE_from_string(readback_resolve, 2025, 12, 4, 21, "fast");
+ 
++DEFINE_uint32(
++    readback_resolve_small, 512 * 1024,
++    "With readback_resolve none, resolves of up to this many bytes are still "
++    "copied to the CPU, some frames late and without waiting for the GPU. "
++    "Titles measure the brightness of the scene this way (0 copies none). "
++    "Direct3D 12 only.",
++    "GPU");
++
+ DEFINE_uint32(
+     readback_resolve_watch_fallback, 64,
+     "How many resolves to a destination the CPU has read are copied at the "
+@@ -797,6 +805,18 @@ std::pair<uint32_t, uint32_t> CommandProcessor::DeliverWatchedResolves(
+   return {delivered_start, delivered_length};
+ }
+ 
++void CommandProcessor::PrepareLateResolveCopy(uint32_t address, uint32_t length,
++                                              uint64_t key) {
++  auto global_lock = global_critical_region::Acquire();
++  if (std::erase_if(resolve_readback_watched_,
++                    [key](const ResolveReadback& watched) {
++                      return watched.key == key;
++                    })) {
++    memory_->UnwatchPhysicalMemoryReads(address, length);
++  }
++  DeliverWatchedResolves(address, length);
++}
++
+ std::pair<uint32_t, uint32_t> CommandProcessor::ResolveReadWatchCallbackThunk(
+     void* context, uint32_t physical_address_start, uint32_t length) {
+   return reinterpret_cast<CommandProcessor*>(context)->DeliverWatchedResolves(
+diff --git a/src/xenia/gpu/command_processor.h b/src/xenia/gpu/command_processor.h
+index ca4be37..977e032 100644
+--- a/src/xenia/gpu/command_processor.h
++++ b/src/xenia/gpu/command_processor.h
+@@ -335,6 +335,10 @@ class CommandProcessor {
+     DeliverWatchedResolves(address, length);
+   }
+ 
++  // UCL: before a late copy of the resolve is written to guest memory. What was
++  // to be copied there only when the CPU reads it is older.
++  void PrepareLateResolveCopy(uint32_t address, uint32_t length, uint64_t key);
++
+   uint32_t GetWatchedResolveBufferIndex(uint64_t key) const {
+     for (const ResolveReadback& resolve : resolve_readback_watched_) {
+       if (resolve.key == key) {
+diff --git a/src/xenia/gpu/d3d12/d3d12_command_processor.cc b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+index 8c7c1af..a950e3e 100644
+--- a/src/xenia/gpu/d3d12/d3d12_command_processor.cc
++++ b/src/xenia/gpu/d3d12/d3d12_command_processor.cc
+@@ -44,6 +44,7 @@ DEFINE_bool(d3d12_submit_on_primary_buffer_end, true,
+ 
+ DECLARE_bool(clear_memory_page_state);
+ DECLARE_bool(readback_resolve_half_pixel_offset);
++DECLARE_uint32(readback_resolve_small);
+ 
+ namespace xe {
+ namespace gpu {
+@@ -1691,8 +1692,9 @@ void D3D12CommandProcessor::ShutdownContext() {
+   ShutdownResolveReadWatch();
+ 
+   for (auto& pair : readback_buffers_) {
+-    ui::d3d12::util::ReleaseAndNull(pair.second.buffers[0]);
+-    ui::d3d12::util::ReleaseAndNull(pair.second.buffers[1]);
++    for (ID3D12Resource*& buffer : pair.second.buffers) {
++      ui::d3d12::util::ReleaseAndNull(buffer);
++    }
+   }
+   readback_buffers_.clear();
+ 
+@@ -3347,7 +3349,8 @@ bool D3D12CommandProcessor::IssueCopy() {
+     return false;
+   }
+   ReadbackResolveMode readback_mode = GetReadbackResolveMode();
+-  if (readback_mode == ReadbackResolveMode::kDisabled) {
++  if (readback_mode == ReadbackResolveMode::kDisabled &&
++      !cvars::readback_resolve_small) {
+     uint32_t written_address, written_length;
+     return render_target_cache_->Resolve(*memory_, *shared_memory_,
+                                          *texture_cache_, written_address,
+@@ -3369,6 +3372,11 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+   if (!written_length) {
+     return true;
+   }
++  ReadbackResolveMode readback_mode = GetReadbackResolveMode();
++  if (readback_mode == ReadbackResolveMode::kDisabled &&
++      written_length > cvars::readback_resolve_small) {
++    return true;
++  }
+ 
+   // Skip all the GPU readback work if the destination memory isn't writable.
+   VirtualHeap* physical_heap = memory_->GetPhysicalHeap();
+@@ -3468,19 +3476,37 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+ 
+   uint64_t resolve_key =
+       MakeReadbackResolveKey(written_address, written_length);
+-  ReadbackResolveMode readback_mode = GetReadbackResolveMode();
+   // A faulting thread may be copying a watched resolve from these buffers.
+   auto global_lock = global_critical_region::Acquire();
+   ReadbackBuffer& rb = readback_buffers_[resolve_key];
+   rb.last_used_frame = frame_current_;
+ 
+-  uint32_t write_index = rb.current_index;
++  uint32_t size = AlignReadbackBufferSize(readback_length);
++  uint32_t write_index;
++  // UCL: the copy of an earlier frame that the guest gets now.
++  int32_t late_index = -1;
+ 
+-  if (GetWatchedResolveBufferIndex(resolve_key) == write_index) {
+-    write_index = 1 - write_index;
+-  }
++  if (readback_mode == ReadbackResolveMode::kFull) {
++    write_index = rb.current_index;
+ 
+-  uint32_t size = AlignReadbackBufferSize(readback_length);
++    if (GetWatchedResolveBufferIndex(resolve_key) == write_index) {
++      write_index = 1 - write_index;
++    }
++
++    rb.late_copies.Forget(write_index);
++  } else {
++    // UCL: two buffers that changed places every frame gave the guest copies
++    // that the GPU had not finished, the last pass's copy in every pass, and
++    // for a resolve done now and then whatever was there long ago.
++    const auto choice = rb.late_copies.Choose(
++        frame_current_, GetCurrentSubmission(), GetCompletedSubmission(), size,
++        GetWatchedResolveBufferIndex(resolve_key));
++    write_index = choice.write;
++
++    if (choice.steady || readback_mode == ReadbackResolveMode::kDisabled) {
++      late_index = choice.read;
++    }
++  }
+ 
+   // Allocate/resize write buffer if needed
+   if (size > rb.sizes[write_index]) {
+@@ -3501,19 +3527,13 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+       rb.sizes[write_index] = size;
+     } else {
+       XELOGE("Failed to create a {} MB readback buffer", size >> 20);
++      rb.late_copies.Forget(write_index);
+       return true;
+     }
+   }
+ 
+   global_lock.unlock();
+ 
+-  uint32_t read_index = readback_mode == ReadbackResolveMode::kFast
+-                            ? 1 - write_index
+-                            : write_index;
+-  bool read_cache_miss = readback_mode == ReadbackResolveMode::kFast &&
+-                         (rb.buffers[read_index] == nullptr ||
+-                          readback_length > rb.sizes[read_index]);
+-
+   if (is_scaled) {
+     // Scaled path: downscale on the GPU, then copy the 1x data to the
+     // readback buffer.
+@@ -3539,6 +3559,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+         resolve_downscale_buffer_size_ = size;
+       } else {
+         XELOGE("Failed to create a {} MB resolve downscale buffer", size >> 20);
++        rb.late_copies.Forget(write_index);
+         return true;
+       }
+     }
+@@ -3546,6 +3567,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+     ui::d3d12::util::DescriptorCpuGpuHandlePair downscale_descriptors[2];
+     if (!RequestOneUseSingleViewDescriptors(2, downscale_descriptors)) {
+       XELOGE("Failed to allocate descriptors for the resolve downscale");
++      rb.late_copies.Forget(write_index);
+       return true;
+     }
+ 
+@@ -3625,17 +3647,20 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
+         readback_length);
+   }
+ 
+-  if (readback_mode != ReadbackResolveMode::kFast || read_cache_miss) {
++  if (late_index < 0) {
+     // Full watches the destination, or copies at the next sync point once the
+-    // CPU has read it.
+-    AddResolveReadback(written_address, readback_length, resolve_key,
+-                       write_index,
+-                       readback_mode == ReadbackResolveMode::kFull);
++    // CPU has read it. UCL: so does fast for what has no copy to give yet and
++    // for what isn't resolved in most frames.
++    if (readback_mode != ReadbackResolveMode::kDisabled) {
++      AddResolveReadback(written_address, readback_length, resolve_key,
++                         write_index, true);
++    }
+     return true;
+   }
+ 
+-  ID3D12Resource* read_source = rb.buffers[read_index];
+-  if (read_source != nullptr && readback_length <= rb.sizes[read_index]) {
++  PrepareLateResolveCopy(written_address, readback_length, resolve_key);
++  ID3D12Resource* read_source = rb.buffers[late_index];
++  if (read_source != nullptr && readback_length <= rb.sizes[late_index]) {
+     D3D12_RANGE readback_range;
+     readback_range.Begin = 0;
+     readback_range.End = readback_length;
+@@ -3871,12 +3896,9 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
+             it->second.last_used_frame <
+                 frame_current_ - kReadbackBufferEvictionAgeFrames &&
+             GetWatchedResolveBufferIndex(it->first) == UINT32_MAX) {
+-          // Release both buffers
+-          if (it->second.buffers[0] != nullptr) {
+-            it->second.buffers[0]->Release();
+-          }
+-          if (it->second.buffers[1] != nullptr) {
+-            it->second.buffers[1]->Release();
++          // Release all buffers
++          for (ID3D12Resource*& buffer : it->second.buffers) {
++            ui::d3d12::util::ReleaseAndNull(buffer);
+           }
+           it = readback_buffers_.erase(it);
+         } else {
+diff --git a/src/xenia/gpu/d3d12/d3d12_command_processor.h b/src/xenia/gpu/d3d12/d3d12_command_processor.h
+index 075a2b8..47061b5 100644
+--- a/src/xenia/gpu/d3d12/d3d12_command_processor.h
++++ b/src/xenia/gpu/d3d12/d3d12_command_processor.h
+@@ -20,6 +20,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "gpu/resolve_copies.h"
+ #include "xenia/base/assert.h"
+ #include "xenia/gpu/command_processor.h"
+ #include "xenia/gpu/d3d12/d3d12_graphics_system.h"
+@@ -791,9 +792,11 @@ class D3D12CommandProcessor final : public CommandProcessor {
+   bool scratch_buffer_used_ = false;
+ 
+   // Per-resolve double-buffered readback for delayed sync
++  // UCL: with readback_resolve fast or none, late_copies chooses the buffers.
+   struct ReadbackBuffer {
+-    ID3D12Resource* buffers[2] = {nullptr, nullptr};
+-    uint32_t sizes[2] = {0, 0};
++    ID3D12Resource* buffers[ucl::gpu::ResolveCopies::kMaxCopies] = {};
++    uint32_t sizes[ucl::gpu::ResolveCopies::kMaxCopies] = {};
++    ucl::gpu::ResolveCopies late_copies;
+     uint32_t current_index = 0;
+     uint64_t last_used_frame = 0;
+   };

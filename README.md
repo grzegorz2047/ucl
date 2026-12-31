@@ -21,4 +21,15 @@ Extract the entire ZIP, including the `runtime` folder. UCL-Start includes the [
 
 Use your own unpacked, trusted game files. UCL runs them on your computer. The download contains no games, keys or console SDK files. Linux hardware rendering remains unverified for this preview.
 
+## Xbox 360 and the original Xbox
+
+`ucl run` and the library also take titles of the older consoles: a disc image (`.iso`), an unpacked disc by its folder, `default.xex` or `default.xbe`, and Xbox 360 content packages (GOD, Xbox Live Arcade). Their processors are not a PC's, so an emulator core runs them in a process of its own. A core is a DLL in the folder `cores` next to `ucl.exe`:
+
+| Console | Core | Based on | Needs |
+| --- | --- | --- | --- |
+| Xbox 360 | `cores\ucl_x360.dll` | [Xenia Canary](https://github.com/xenia-canary/xenia-canary) | Direct3D 12 or Vulkan; a virtual Kinect needs a camera |
+| Original Xbox | `cores\ucl_xbox.dll` | hakuX of [XPSemu](https://github.com/ZiZc3/XPSemu) | Vulkan 1.1, Windows 10 1803; no BIOS and no hard disk image |
+
+The cores are not in UCL-Start yet. Build them as [cores/x360](cores/x360/README.md) and [cores/xbox](cores/xbox/README.md) say, or take the artifacts `ucl_x360` and `ucl_xbox` of the workflows [Cores](https://github.com/grzegorz2047/ucl/actions/workflows/cores.yml) and [Xbox core](https://github.com/grzegorz2047/ucl/actions/workflows/core-xbox.yml). So far each core has run small test titles of our own on Windows without a GPU, and earlier builds of both have run one retail title each on one PC with an NVIDIA graphics card. A Kinect title starts, but the virtual Kinect has not been confirmed with a player yet. Neither core has run on PS5.
+
 [Contributing](CONTRIBUTING.md) · [Testing](TESTING.md) · [Security](SECURITY.md) · [License](LICENSE)

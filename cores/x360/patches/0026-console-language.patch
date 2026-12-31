@@ -1,0 +1,31 @@
+Kernel: the console speaks the language of Windows
+
+A new title starts with it, where Xenia's console is always English.
+
+After TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 132 (MIT).
+
+diff --git a/src/xenia/kernel/xconfig.cc b/src/xenia/kernel/xconfig.cc
+index 2d27d3e6..2773c557 100644
+--- a/src/xenia/kernel/xconfig.cc
++++ b/src/xenia/kernel/xconfig.cc
+@@ -9,6 +9,9 @@
+ 
+ #include "xenia/kernel/xconfig.h"
+ 
++#include "titles/language.h"
++#include "xenia/base/platform_win.h"
++
+ #include "xenia/base/logging.h"
+ 
+ #include "xenia/base/filesystem.h"
+@@ -105,7 +108,9 @@ void XConfig::SetDefaults() {
+             xconfig_data_.secured.mac_address.begin());
+ 
+   xconfig_data_.secured.av_region = X_AV_REGION::NTSCM;
+-  xconfig_data_.user.language = static_cast<uint32_t>(XLanguage::kEnglish);
++  // UCL
++  xconfig_data_.user.language =
++      ucl::titles::ConsoleLanguage(GetUserDefaultUILanguage());
+   xconfig_data_.user.country =
+       static_cast<uint8_t>(XOnlineCountry::kUnitedStates);
+   xconfig_data_.user.audio_flags = DolbyDigital | DolbyProLogic;

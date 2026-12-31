@@ -1,0 +1,103 @@
+Kernel: let titles format their cache drive
+
+- A title that formats the cache partition then asks for its cluster size and gives up when it is not
+  the one it wrote (Kinect Sports: C000014F). It was always 64 KiB; it is what the title wrote now.
+- IoDismountVolume and IoDismountVolumeByFileHandle, which come before that, were missing.
+
+Ported from TrinityX360 v1.0.10 (https://github.com/grzegorz2047/TrinityX360), its fix 226d (after
+AdrianCassar/xenia-canary 71307c70c0) and its base patch (BSD-3-Clause).
+
+diff --git a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+index 2dc98ad..72f0113 100644
+--- a/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
++++ b/src/xenia/kernel/xboxkrnl/xboxkrnl_io.cc
+@@ -941,6 +941,19 @@ void IoDeleteDevice_entry(pointer_t<X_DEVICE_OBJECT> device_ptr,
+ 
+ DECLARE_XBOXKRNL_EXPORT1(IoDeleteDevice, kFileSystem, kStub);
+ 
++// UCL: titles that format the cache partition dismount it first. Nothing is
++// mounted there. An export that is missing leaves the argument in r3, which
++// reads as a failure.
++dword_result_t IoDismountVolume_entry(pointer_t<X_DEVICE_OBJECT> device_ptr) {
++  return X_STATUS_SUCCESS;
++}
++DECLARE_XBOXKRNL_EXPORT1(IoDismountVolume, kFileSystem, kStub);
++
++dword_result_t IoDismountVolumeByFileHandle_entry(dword_t file_handle) {
++  return X_STATUS_SUCCESS;
++}
++DECLARE_XBOXKRNL_EXPORT1(IoDismountVolumeByFileHandle, kFileSystem, kStub);
++
+ }  // namespace xboxkrnl
+ }  // namespace kernel
+ }  // namespace xe
+diff --git a/src/xenia/vfs/devices/null_device.h b/src/xenia/vfs/devices/null_device.h
+index 6ac8f2a..77341da 100644
+--- a/src/xenia/vfs/devices/null_device.h
++++ b/src/xenia/vfs/devices/null_device.h
+@@ -10,6 +10,7 @@
+ #ifndef XENIA_VFS_DEVICES_NULL_DEVICE_H_
+ #define XENIA_VFS_DEVICES_NULL_DEVICE_H_
+ 
++#include <atomic>
+ #include <string>
+ 
+ #include "xenia/vfs/device.h"
+@@ -40,7 +41,13 @@ class NullDevice : public Device {
+ 
+   // STFC/cache code seems to require the product of the next two to equal
+   // 0x10000
+-  uint32_t sectors_per_allocation_unit() const override { return 0x80; }
++  // UCL: a title that formats the partition checks for the size it chose.
++  uint32_t sectors_per_allocation_unit() const override {
++    return sectors_per_allocation_unit_;
++  }
++  void set_sectors_per_allocation_unit(uint32_t sectors) {
++    sectors_per_allocation_unit_ = sectors;
++  }
+ 
+   // STFC requires <= 0x1000
+   uint32_t bytes_per_sector() const override { return 0x200; }
+@@ -49,6 +56,7 @@ class NullDevice : public Device {
+   std::string name_;
+   std::unique_ptr<Entry> root_entry_;
+   std::vector<std::string> null_paths_;
++  std::atomic<uint32_t> sectors_per_allocation_unit_{0x80};
+ };
+ 
+ }  // namespace vfs
+diff --git a/src/xenia/vfs/devices/null_file.cc b/src/xenia/vfs/devices/null_file.cc
+index b54e5e1..f22d951 100644
+--- a/src/xenia/vfs/devices/null_file.cc
++++ b/src/xenia/vfs/devices/null_file.cc
+@@ -9,6 +9,11 @@
+ 
+ #include "xenia/vfs/devices/null_file.h"
+ 
++#include <bit>
++
++#include "xenia/base/logging.h"
++#include "xenia/base/memory.h"
++#include "xenia/vfs/devices/null_device.h"
+ #include "xenia/vfs/devices/null_entry.h"
+ 
+ namespace xe {
+@@ -37,6 +42,18 @@ X_STATUS NullFile::WriteSync(std::span<const uint8_t> buffer,
+     return X_STATUS_ACCESS_DENIED;
+   }
+ 
++  // UCL: the header of a FATX volume, with its sectors per cluster at 8.
++  if (byte_offset == 0 && buffer.size() >= 12 &&
++      xe::load_and_swap<uint32_t>(buffer.data()) == 0x58544146) {  // XTAF
++    const auto sectors = xe::load_and_swap<uint32_t>(buffer.data() + 8);
++    if (std::has_single_bit(sectors)) {
++      static_cast<NullDevice*>(entry_->device())
++          ->set_sectors_per_allocation_unit(sectors);
++      XELOGI("{} is formatted with {} sectors per cluster", entry_->path(),
++             sectors);
++    }
++  }
++
+   return X_STATUS_SUCCESS;
+ }
+ 

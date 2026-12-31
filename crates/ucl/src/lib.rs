@@ -14,6 +14,7 @@ pub mod child_job;
 pub mod manifest;
 pub(crate) mod cli;
 pub mod config;
+pub mod cores;
 pub mod debug_tools;
 pub mod disasm;
 pub mod dxcache_trim;
