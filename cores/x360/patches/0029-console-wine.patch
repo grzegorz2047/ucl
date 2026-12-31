@@ -1,0 +1,118 @@
+Wine on a PlayStation 5
+
+Its pages are of 16 KiB. Wine still gives programs pages of 4 KiB, but a store next to a protected page
+then faults each time. Xenia knows systems with larger pages (Macs, some Linux) and watches whole ones there, so
+it is told; memory is committed as on any Windows. The console has a Vulkan driver, so Vulkan goes first, and
+nobody can answer the box with the disclaimer, so it goes to the log. Windows and desktop Wine are unchanged.
+
+--- a/src/xenia/app/xenia_main.cc
++++ b/src/xenia/app/xenia_main.cc
+@@ -31,6 +31,7 @@
+ #include "xenia/base/cvar.h"
+ #include "xenia/base/debugging.h"
+ #include "xenia/base/logging.h"
++#include "xenia/base/memory.h"
+ #include "xenia/base/profiling.h"
+ #include "xenia/base/threading.h"
+ #include "xenia/config.h"
+@@ -429,6 +430,11 @@
+   }
+   Factory<gpu::GraphicsSystem> factory;
+ #if XE_PLATFORM_WIN32
++  // UCL: a PlayStation 5 (Wine with pages of 16 KiB) has a Vulkan driver, and
++  // Direct3D 12 there is one more translation on top of it.
++  if (gpu_implementation_name == "any" && xe::memory::page_size() > 4096) {
++    factory.Add<gpu::vulkan::VulkanGraphicsSystem>("vulkan");
++  }
+   factory.Add<gpu::d3d12::D3D12GraphicsSystem>("d3d12");
+ #endif  // XE_PLATFORM_WIN32
+ #if !XE_PLATFORM_MAC
+--- a/src/xenia/base/memory_win.cc
++++ b/src/xenia/base/memory_win.cc
+@@ -27,9 +27,43 @@
+ namespace xe {
+ namespace memory {
+ 
++#if XE_ARCH_AMD64 == 1
++// UCL: Wine keeps Windows' pages of 4 KiB on a system with larger ones, such as
++// the PlayStation 5's of 16 KiB, but there a protected page makes every access
++// to the others of its host page fault. Protecting whole ones avoids that. Wine
++// says so in one place: a placeholder can only be split between host pages.
++static size_t HostPageSize() {
++  constexpr size_t kSpan = 0x20000, kLargest = 0x10000;
++  constexpr DWORD kReservePlaceholder = 0x40000, kPreservePlaceholder = 0x2;
++  auto alloc = reinterpret_cast<void*(WINAPI*)(HANDLE, void*, SIZE_T, ULONG,
++                                               ULONG, void*, ULONG)>(
++      GetProcAddress(GetModuleHandleW(L"kernelbase.dll"), "VirtualAlloc2"));
++  auto base = alloc ? static_cast<uint8_t*>(
++                          alloc(nullptr, nullptr, kSpan,
++                                MEM_RESERVE | kReservePlaceholder,
++                                PAGE_NOACCESS, nullptr, 0))
++                    : nullptr;
++  if (!base) {
++    return 4096;
++  }
++  size_t size = 4096;
++  while (size < kLargest &&
++         !VirtualFree(base, size, MEM_RELEASE | kPreservePlaceholder)) {
++    size *= 2;
++  }
++  VirtualFree(base, 0, MEM_RELEASE);
++  if (size == kLargest) {
++    return 4096;
++  }
++  VirtualFree(base + size, 0, MEM_RELEASE);
++  return size;
++}
++#endif
++
+ size_t page_size() {
+ #if XE_ARCH_AMD64 == 1
+-  return 4096;
++  static const size_t value = HostPageSize();
++  return value;
+ #else
+   static size_t value = 0;
+   if (!value) {
+--- a/src/xenia/emulator.cc
++++ b/src/xenia/emulator.cc
+@@ -29,6 +29,7 @@
+ #include "xenia/base/literals.h"
+ #include "xenia/base/logging.h"
+ #include "xenia/base/mapped_memory.h"
++#include "xenia/base/memory.h"
+ #include "xenia/base/platform.h"
+ #include "xenia/base/string.h"
+ #include "xenia/base/system.h"
+@@ -169,7 +170,14 @@
+   // Show a disclaimer that links to the quickstart
+   // guide the first time they ever open the emulator
+   uint64_t persistent_flags = GetPersistentEmulatorFlags();
+-  if (!(persistent_flags & EmulatorFlagDisclaimerAcknowledged)) {
++  // UCL: a PlayStation 5 (Wine with pages of 16 KiB) has neither a mouse for the
++  // box nor a browser for the guide, and the title would wait for an answer.
++  if (xe::memory::page_size() > 4096) {
++    XELOGI(
++        "DISCLAIMER: Xenia is not for enabling illegal activity, and support "
++        "is unavailable for illegally obtained software. Please respect this "
++        "policy.");
++  } else if (!(persistent_flags & EmulatorFlagDisclaimerAcknowledged)) {
+     if ((MessageBoxW(
+              nullptr,
+              L"DISCLAIMER: Xenia is not for enabling illegal activity, and "
+--- a/src/xenia/memory.cc
++++ b/src/xenia/memory.cc
+@@ -111,9 +111,13 @@
+   // fails with EINVAL. All heaps are backed by a shared file mapping
+   // (MapFileView) that is already mapped RW, so the commit is a no-op — skip
+   // it.
++  // UCL: not on Windows, where the views are only reserved, and where Wine takes
++  // 4 KB pages whatever the host's are.
++#if !XE_PLATFORM_WIN32
+   if (xe::memory::page_size() > 0x1000) {
+     return true;
+   }
++#endif
+   return false;
+ }
+ 

@@ -36,12 +36,27 @@ jobs:
           target/cores/xbox/build-host/kernel_test
           python3 cores/xbox/test/title_test.py --make title
           python3 cores/xbox/test/title_test.py target/cores/xbox/build-host/xbox_run title "$RUNNER_TEMP/run"
+      # The variant for Wine on a PlayStation 5, with its pages of 16 KiB: the same tests.
+      - name: Build for Linux, large pages
+        run: python3 cores/xbox/build.py --host --ps5
+      - name: Test on Linux, large pages
+        run: |
+          target/cores/xbox/build-host-ps5/kernel_test
+          python3 cores/xbox/test/title_test.py target/cores/xbox/build-host-ps5/xbox_run title "$RUNNER_TEMP/run-ps5"
       - name: Build for Windows
-        run: python3 cores/xbox/build.py
+        run: |
+          python3 cores/xbox/build.py
+          python3 cores/xbox/build.py --ps5 --out target/cores/out-ps5
       - uses: actions/upload-artifact@v4
         with:
           name: ucl_xbox
           path: target/cores/out
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ucl_xbox-ps5
+          path: target/cores/out-ps5
           if-no-files-found: error
           retention-days: 14
       - name: The Windows test

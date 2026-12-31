@@ -17,6 +17,7 @@
 #include <io.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 #include "sys/mman.h"
 
@@ -31,7 +32,11 @@
 #define MEM_PRESERVE_PLACEHOLDER 0x00000002
 #endif
 
+#ifdef XOG_LARGE_PAGES
+#define PAGE 0x4000u /* the host's, below Wine (src/large_pages.h) */
+#else
 #define PAGE 0x1000u
+#endif
 /* Views from this size on are not cut into pages. It is the size of the console's memory: only its
  * fixed windows are as large, and those stay. */
 #define WHOLE (64u << 20)
@@ -96,8 +101,17 @@ int win_memfd(size_t size)
     if (g_sections == (int)(sizeof(g_section) / sizeof(g_section[0]))) {
         return fail(EMFILE);
     }
+    const WCHAR *name = NULL;
+#ifdef XOG_LARGE_PAGES
+    /* The PlayStation 5's Wine takes a section with this name from the large
+     * part of the console's memory, not from the 440 MiB all of a title's
+     * other memory shares (TrinityXSX, patches/prospero-win). */
+    WCHAR unique[64];
+    _snwprintf(unique, 64, L"Local\\ucl_direct_xbox_%lu_%d", GetCurrentProcessId(), g_sections);
+    name = unique;
+#endif
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)((uint64_t)size >> 32),
-                                        (DWORD)size, NULL);
+                                        (DWORD)size, name);
     if (!section) {
         return fail(ENOMEM);
     }

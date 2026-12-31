@@ -1,0 +1,260 @@
+Pages of 16 KiB
+
+The PlayStation 5 maps memory in 16 KiB, and so does Wine there, while an Xbox has pages of 4 KiB and
+titles that give four in a row four different places. hakuX has a second way for that (its own port to
+the console): guest memory in blocks, with a processor that checks each access to a block that cannot
+be mapped as the title wants it. XOG_LARGE_PAGES (build.py --ps5) asks for it on Windows; the parts
+that are the operating system's are in src/large_pages.c.
+
+--- a/core/native/core/irq.c
++++ b/core/native/core/irq.c
+@@ -436,7 +436,7 @@ uint32_t nc_irq_idle_wait(uint64_t deadline_ns, uint64_t max_ns)
+     if (deadline_ns && deadline_ns < until) {
+         until = deadline_ns;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     /* A timed wait wakes a scheduler tick late on the console, up to 18 ms, so a game's
+      * Sleep(1) and its polls of the GPU would run slow. The last 20 ms are waited awake:
+      * the guest's CPU has a core to itself. */
+--- a/core/native/core/vm.c
++++ b/core/native/core/vm.c
+@@ -28,7 +28,10 @@ static uint8_t *g_na;   /* per physical page: no guest access (nc_vm_noaccess),
+ 
+ #define NC_GUARD (64u * 1024u)
+ 
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
++#if !defined(__PROSPERO__)
++#include "large_pages.h"
++#endif
+ #include "vmblocks_ps5.inc"
+ #define RX_GUEST(vm) ((vm)->guest_size)
+ #else
+@@ -66,6 +69,11 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+         return false;
+     }
+ #else
++#if defined(XOG_LARGE_PAGES)
++    vm->guest_size = ram_size;
++    ram_size += 2 * ram_size;   /* as on the PS5 */
++    g_rx_vm = vm;
++#endif
+     /* 4 GiB of guest address space with PROT_NONE guards on both sides. */
+     vm->reservation_len = (1ull << 32) + 2 * NC_GUARD;
+     void *r = mmap(NULL, vm->reservation_len, PROT_NONE,
+@@ -91,7 +99,7 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     }
+ #endif
+     vm->ram_size = ram_size;
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     if (!rx_blocks_init(vm)) {
+         return false;
+     }
+@@ -125,7 +133,7 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     /* The contiguous window: VA 0x80000000 + pa for all of RAM. And the
+      * NV2A's BAR1 aperture at 0xF0000000, another view of RAM, where D3D's
+      * tiled locks point (D3DLOCK_TILED). */
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     const uint32_t gpu_window = vm->guest_size > NC_RAM_RETAIL ? vm->guest_size : ram_size;    /* XPSemu patch 185 */
+ #else
+     const uint32_t gpu_window = ram_size;
+@@ -133,7 +141,7 @@ bool nc_vm_init(NcVm *vm, uint32_t ram_size)
+     if (!nc_vm_map(vm, NC_CONTIG_WINDOW, 0, ram_size) || !nc_vm_map(vm, NC_GPU_WINDOW, 0, gpu_window)) {
+         return false;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     vm->ram = vm->phys;     /* the window's start isn't ours */
+ #else
+     vm->ram = vm->base + NC_CONTIG_WINDOW;
+@@ -162,7 +170,7 @@ bool nc_vm_map(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len)
+         nc_log("hakuX-native", "vm: bad map va=%08x pa=%08x len=%x", va, pa, len);
+         return false;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     if (!(va == NC_CONTIG_WINDOW || va == NC_GPU_WINDOW ? rx_map(va, pa, len) : rx_map_pages(vm, va, pa, len))) {
+ #else
+     void *want = vm->base + va;
+@@ -189,7 +197,7 @@ bool nc_vm_map(NcVm *vm, uint32_t va, uint32_t pa, uint32_t len)
+             }
+             vm->rmap[page] = va + off;
+         }
+-#if !defined(__PROSPERO__)     /* there: rx_bind gives a new view what its block has */
++#if !defined(__PROSPERO__) && !defined(XOG_LARGE_PAGES)     /* there: rx_bind gives a new view what its block has */
+         if (g_na && g_na[page]) {
+             mprotect(vm->base + va + off, NC_PAGE, PROT_NONE); /* still no access (nc_vm_noaccess) */
+         } else if (vm->wp[page] == NC_WP_CLEAN) {
+@@ -238,7 +246,7 @@ void nc_vm_protect_pages(NcVm *vm, uint32_t pa, uint32_t n, bool ro)
+     if (!n) {
+         return;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     rx_protect_pages(vm, pa, n, ro);
+     return;
+ #endif
+@@ -296,7 +304,7 @@ void nc_vm_noaccess(NcVm *vm, uint32_t pa, uint32_t n, bool on)
+             free(na);
+         }
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     rx_noaccess(vm, pa, n, on);
+     return;
+ #endif
+@@ -335,7 +343,7 @@ void nc_vm_protect_page(NcVm *vm, uint32_t pa, bool ro)
+ 
+ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
+ {
+-#if !defined(__PROSPERO__)
++#if !defined(__PROSPERO__) && !defined(XOG_LARGE_PAGES)
+     void *want = vm->base + va;
+     if (mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1,
+              0) != want) {
+@@ -348,7 +356,7 @@ bool nc_vm_unmap(NcVm *vm, uint32_t va, uint32_t len)
+             vm->rmap[e / NC_PAGE] = 0;
+         }
+         vm->pte[(va + off) / NC_PAGE] = 0;
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+         if (e & NC_PTE_VALID) {
+             rx_page_unmapped(va + off);
+         }
+@@ -720,7 +728,7 @@ uint32_t nc_vm_alloc_phys_high(NcVm *vm, uint32_t len)
+ 
+ static uint32_t free_pages(const NcVm *vm)
+ {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     return rx_free_pages(vm);
+ #endif
+     uint32_t n = 0;
+@@ -796,7 +804,7 @@ void nc_vm_free_runs(const NcVm *vm, char *buf, size_t len)
+  * image, heap and stacks have their pages. */
+ bool nc_vm_alloc_at(NcVm *vm, uint32_t va, uint32_t len, uint32_t *pa_out)
+ {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     return rx_alloc_at(vm, va, len, pa_out);
+ #endif
+     len = nc_align_up(len, NC_PAGE);
+--- a/core/native/core/vm.h
++++ b/core/native/core/vm.h
+@@ -166,7 +166,7 @@ void nc_vm_free_runs(const NcVm *vm, char *buf, size_t len);
+ 
+ static inline void *nc_vm_host(const NcVm *vm, uint32_t va)
+ {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     /* a soft block has no host page: its pages through the RAM view, one page at a time */
+     extern uint8_t *g_va_soft;
+     if (g_va_soft && g_va_soft[va >> 14] == 1) {
+--- a/core/native/hle/dirty.c
++++ b/core/native/hle/dirty.c
+@@ -89,7 +89,7 @@ static void stale_open(uint32_t pa, bool write)
+     }
+ }
+ 
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+ static void first_write(uint32_t pa, uint32_t len);
+ static void dirty_sample(uint32_t pa);
+ extern void rx_vm_block_apply(NcVm *, uint32_t);
+@@ -178,7 +178,7 @@ static void rx_open_range(uint32_t va, uint32_t len, bool write)
+  * without access fails it with EFAULT rather than faulting). */
+ static void va_load(uint32_t va, uint32_t len)
+ {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     rx_open_range(va, len, false);
+     return;
+ #endif
+@@ -214,7 +214,7 @@ static void freed(uint32_t pa, uint32_t len)
+     }
+ }
+ 
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+ /* What a system call is about to write: reported as hakuX reports it, then every block
+  * it touches open, the pages sharing them too. */
+ static void rx_va_store(uint32_t va, uint32_t len)
+@@ -239,7 +239,7 @@ void nc_hle_dirty_init(NcVm *vm)
+             g_hot = NULL;
+         }
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     nc_vm_write_hook = rx_va_store;
+ #else
+     nc_vm_write_hook = hle_va_store;
+@@ -252,7 +252,7 @@ void nc_hle_dirty_init(NcVm *vm)
+ 
+ uint32_t hle_host_mem_block(void)
+ {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     return 16384u;
+ #else
+     return NC_PAGE;
+@@ -635,7 +635,7 @@ bool nc_hle_dirty_fault(const siginfo_t *info, void *ucontext)
+     if (pa == UINT32_MAX || pa >= g_vm->ram_size) {
+         return false;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     if (g_va_soft[(uint32_t)guest >> 14] == 1) {
+         /* A block the console can't map (rx_map_pages). */
+         const bool fetch = nc_cpu_fault_is_fetch(ucontext);
+--- a/core/native/kernel/kernel.c
++++ b/core/native/kernel/kernel.c
+@@ -959,7 +959,7 @@ static NcCpu *g_clock_cpu;
+  * clock (clock_tick). */
+ #define CLOCK_SLACK_NS (2 * CLOCK_PERIOD_NS)
+ 
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+ /* The host's sleeps overshoot here, so the clock sleeps short by what it has seen them
+  * overshoot and spins the rest, the lock let go, watching for a re-arm to an earlier time.
+  * True: re-armed earlier than `wake`. */
+@@ -1025,7 +1025,7 @@ static void *clock_thread(void *arg)
+             host = (uint64_t)now.tv_sec * 1000000000ull + (uint64_t)now.tv_nsec + 100000000ull;
+         }
+         const struct timespec ts = {(time_t)(host / 1000000000ull), (long)(host % 1000000000ull)};
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+         if (paused) {
+             pthread_cond_timedwait(&g_clock_cv, &g_clock_mu, &ts);
+             continue;
+--- a/core/native/kernel/mm.c
++++ b/core/native/kernel/mm.c
+@@ -257,7 +257,7 @@ static bool commit(NcKernel *k, uint32_t va, uint32_t size, bool zero)
+         while (p + run < va + size && nc_vm_phys(k->vm, p + run) == UINT32_MAX) {
+             run += NC_PAGE;
+         }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+         /* zeroed whatever was asked: a block's other pages may hold old bytes */
+         if (!nc_vm_alloc_at(k->vm, p, run, NULL)) {
+             return false;
+@@ -1060,7 +1060,7 @@ static uint64_t MmClaimGpuInstanceMemory(NcKernel *k, NcFrame *f, const uint32_t
+         nc_vm_wr32(k->vm, a[1], pad);
+     }
+     if (!g_gpu_instance_end) {
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+         g_gpu_instance_end = k->vm->guest_size - pad;     /* the title's RAM ends there */
+ #else
+         g_gpu_instance_end = k->vm->ram_size - pad;
+@@ -1106,7 +1106,7 @@ static uint64_t MmQueryStatistics(NcKernel *k, NcFrame *f, const uint32_t *a)
+     if (nc_vm_rd32(k->vm, a[0]) != 0x24) {
+         return NC_STATUS_INVALID_PARAMETER;
+     }
+-#if defined(__PROSPERO__)
++#if defined(__PROSPERO__) || defined(XOG_LARGE_PAGES)
+     const uint32_t scan = k->vm->ram_size / NC_PAGE, total = k->vm->guest_size / NC_PAGE;
+ #else
+     const uint32_t scan = k->vm->ram_size / NC_PAGE, total = scan;

@@ -5,6 +5,7 @@
 #   HAKUX_DEPS       the folder of the libraries in pins.env
 #   HAKUX_REV        for the log
 #   UCL_XBOX_CPU     the library of cpu/, built by cargo
+#   UCL_XBOX_PS5     for Wine on a PlayStation 5, whose pages have 16 KiB (src/large_pages.h)
 cmake_minimum_required(VERSION 3.24)
 project(ucl_xbox C CXX)
 
@@ -58,6 +59,7 @@ add_library(ucl_xbox_objects OBJECT
   "${HAKUX_DEPS}/spirv_reflect/spirv_reflect.c"
   src/fault.c
   src/kernel_more.c
+  src/large_pages.c
   src/log.c
   src/no_net.c
   src/not_ps5.c
@@ -65,6 +67,10 @@ add_library(ucl_xbox_objects OBJECT
   src/ucl_core_xbox.c
   src/window.c
 )
+if(UCL_XBOX_PS5)
+  target_compile_definitions(ucl_xbox_objects PUBLIC XOG_LARGE_PAGES=1)
+  target_include_directories(ucl_xbox_objects PRIVATE "${HAKUX_DIR}/../ps5/src") # vmblocks_ps5.inc
+endif()
 if(WIN32)
   target_sources(ucl_xbox_objects PRIVATE win/mman.c win/posix.c)
   target_include_directories(ucl_xbox_objects BEFORE PUBLIC win/include)

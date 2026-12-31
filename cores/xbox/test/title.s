@@ -66,6 +66,7 @@ KeSetEvent:                   .long 0x80000000 + 145
 KeTickCount:                  .long 0x80000000 + 156
 KeWaitForSingleObject:        .long 0x80000000 + 159
 MmAllocateContiguousMemoryEx: .long 0x80000000 + 166
+NtAllocateVirtualMemory:      .long 0x80000000 + 184
 NtClose:                      .long 0x80000000 + 187
 NtCreateFile:                 .long 0x80000000 + 190
 NtWriteFile:                  .long 0x80000000 + 236
@@ -214,6 +215,86 @@ entry:
         push [file_handle]
         call [NtClose]
         say "gathered %x (0), %d bytes (4101)", esi, [file_status+4]
+
+        # two blocks of memory whose pages of 4 KiB come in turns, so that each block has every other
+        # page of the console's memory: a system with larger pages cannot map them as they are
+        xor ebp, ebp
+10:     push 4
+        push 0x2000                     # reserved
+        push offset block_size
+        push 0
+        lea eax, [blocks + ebp*4]
+        push eax
+        call [NtAllocateVirtualMemory]
+        inc ebp
+        cmp ebp, 2
+        jb 10b
+        xor ebp, ebp
+        xor ebx, ebx
+11:     mov eax, ebp                    # page ebp/2 of block ebp%2
+        shr eax, 1
+        shl eax, 12
+        mov ecx, ebp
+        and ecx, 1
+        add eax, [blocks + ecx*4]
+        mov [page], eax
+        push 0x40                       # to run code in, too
+        push 0x1000                     # committed
+        push offset page_size
+        push 0
+        push offset page
+        call [NtAllocateVirtualMemory]
+        or ebx, eax
+        inc ebp
+        cmp ebp, 32
+        jb 11b
+        mov edi, [blocks]               # every word its own address
+        mov ecx, 0x4000
+12:     mov [edi], edi
+        add edi, 4
+        dec ecx
+        jnz 12b
+        mov esi, [blocks]               # to the other block in one go, and up by one there
+        mov edi, [blocks+4]
+        mov ecx, 0x4000
+        rep movsd
+        mov edi, [blocks+4]
+        mov ecx, 0x4000
+13:     add dword ptr [edi], 1
+        add edi, 4
+        dec ecx
+        jnz 13b
+        xor ebp, ebp                    # how many are wrong
+        mov esi, [blocks]
+        mov edi, [blocks+4]
+        mov ecx, 0x4000
+14:     cmp [esi], esi
+        je 15f
+        inc ebp
+15:     lea eax, [esi+1]
+        cmp [edi], eax
+        je 16f
+        inc ebp
+16:     add esi, 4
+        add edi, 4
+        dec ecx
+        jnz 14b
+        say "scattered pages: %x (0), wrong %d (0)", ebx, ebp
+        mov edi, [blocks]               # 16 bytes and a function, each from one page into the next
+        movups xmm0, [vector]
+        movups [edi+0x1FF8], xmm0
+        movups xmm1, [edi+0x1FF8]
+        subps xmm1, xmm0
+        movmskps ebx, xmm1
+        mov eax, [edi+0x2000]           # 3 as a float
+        sub eax, 0x40400000
+        or ebx, eax
+        mov byte ptr [edi+0x5FFE], 0xB8 # mov eax, 1234
+        mov dword ptr [edi+0x5FFF], 1234
+        mov byte ptr [edi+0x6003], 0xC3 # ret
+        lea eax, [edi+0x5FFE]
+        call eax
+        say "over their edges: %x (0), a function gave %d (1234)", ebx, eax
 
         # the picture's memory: write combined, a multiple of 64 KiB
         push 0x404
@@ -411,6 +492,10 @@ commands_end:
 
         .balign 16
 number: .long 0
+blocks: .long 0, 0
+block_size: .long 0x10000
+page: .long 0
+page_size: .long 0x1000
 started: .long 0
 picture: .long 0
 drawn: .long 0

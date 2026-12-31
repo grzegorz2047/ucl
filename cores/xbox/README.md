@@ -13,6 +13,7 @@ None of hakuX's source is in this repository: `build.py` fetches it. What is her
   [`crates/x86-jit`](../../crates/x86-jit) behind the same interface.
 - `src/`: the entry point, the window, the sound, the log, the handling of faults, and the kernel
   functions that hakuX does not have (`kernel_more.c`).
+- `src/large_pages.c`: for a system with pages of 16 KiB, see [below](#on-a-playstation-5).
 - `win/`: what hakuX takes for granted from a POSIX system, for Windows. `win/mman.c` maps the
   console's memory in pages of 4 KiB, which needs Windows 10 1803 or later.
 - `compat/`: in place of Android's headers.
@@ -35,6 +36,20 @@ On Windows the same command should do with MSYS2's `mingw-w64-x86_64-gcc`, `-cma
 $env:UCL_CORES_DIR = "$PWD\target\cores\out"
 ucl run <disc image or default.xbe>
 ```
+
+## On a PlayStation 5
+
+[TrinityXSX](https://github.com/grzegorz2047/TrinityXSX) runs UCL on the console with Wine. Memory is mapped
+there in pages of 16 KiB, in Wine too, while an Xbox has pages of 4 KiB and may give four neighbours to four
+places. `build.py --ps5` builds a variant for that, which also passes its tests on systems with small pages:
+
+- it uses the second way that hakuX has for its own port to the console (`ps5/src/vmblocks_ps5.inc`, turned on by
+  `patches/0004`): a block of 16 KiB is mapped as a whole where the title's pages allow it, and the processor checks
+  each access to the others. The console's memory takes three times its size for that, 192 MiB;
+- the section with that memory has a name that starts with `ucl_direct_`. TrinityXSX's Wine takes such sections from
+  the console's large memory; in any other Wine and on Windows the name means nothing.
+
+The ordinary variant cannot start a title there.
 
 ## What runs where
 
@@ -66,7 +81,8 @@ python3 cores/xbox/test/title_test.py target/cores/xbox/build-host/xbox_run /tmp
 target/cores/xbox/build-host/kernel_test   # the functions of src/kernel_more.c, without a title
 ```
 
-The workflow does the same on Windows with the Windows build. `test/mman_test.c` tests `win/mman.c`
+`--ps5` with `--host` builds the variant for large pages in `build-host-ps5`, for the same tests. The workflow
+runs both, and the Windows build on Windows. `test/mman_test.c` tests `win/mman.c`
 alone.
 
 ## Changing the patches
