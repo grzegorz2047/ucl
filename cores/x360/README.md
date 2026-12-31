@@ -154,6 +154,14 @@ the first lines of the files say how. `test/title.s` is a title of our own, head
 checks the processor and the kernel and shows a picture; `test/title_test.py` builds it on Linux and
 runs it in UCL on Windows, as the workflow `Cores` does.
 
+## On a PlayStation 5
+
+[TrinityXSX](https://github.com/grzegorz2047/TrinityXSX) runs UCL on the console with Wine, with this same library.
+It notices the console by its pages of 16 KiB (`patches/0029`) and then watches whole ones for changes, draws with
+Vulkan instead of Direct3D 12 unless the settings say otherwise, and writes Xenia's disclaimer to the log instead of
+asking. Xenia's memory is a section of its own (`xenia_memory_…`), which TrinityXSX's Wine takes from the console's
+large memory.
+
 ## Changing the patches
 
 `python cores/x360/build.py --prepare-only` leaves the patched tree in `target/cores/x360/src`.
