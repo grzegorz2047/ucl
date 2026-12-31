@@ -248,8 +248,10 @@ impl Native {
         enter.extend(absolute(&[0x0F, 0xAE], 1, NATIVE_FX));
         enter.extend(absolute(&[0xFF], 6, NATIVE_STATE + 32));
         enter.push(0x9D);
-        // Linux leaves DS and ES empty, which only 64-bit mode allows. mov eax,2Bh; mov ds,eax; mov es,eax
-        enter.extend([0xB8, 0x2B, 0, 0, 0, 0x8E, 0xD8, 0x8E, 0xC0]);
+        // Linux leaves DS and ES empty, which only 64-bit mode allows. SYSRET on AMD can leave SS unusable
+        // though it reads 2Bh, which only 32-bit mode notices; wow64cpu.dll loads it before its jumps too.
+        // mov eax,2Bh; mov ds,eax; mov es,eax; mov ss,eax
+        enter.extend([0xB8, 0x2B, 0, 0, 0, 0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0]);
         for reg in 0..8 {
             enter.extend(absolute(&[0x8B], reg, NATIVE_STATE + 4 * reg as u32));
         }
