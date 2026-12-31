@@ -466,22 +466,18 @@ fn scan_directory_into(
         return added_here;
     }
 
+    // The other folders beside an older title hold its data, unless they have a manifest of their own.
+    let mut beside_title = false;
     for title in crate::cores::titles_in(root) {
-        let unpacked = title.container == xbox_formats::Container::Executable;
+        beside_title |= depth == 0 || title.container == xbox_formats::Container::Executable;
         if seen_execs.insert(title.path.to_string_lossy().to_lowercase()) {
             games.push(from_older_title(title, source_label));
             added_here += 1;
         }
-        if unpacked {
-            return added_here;
-        }
-    }
-    if depth == 0 && added_here > 0 {
-        return added_here; // (its other folders hold the title's data, not games)
     }
 
     let Ok(entries) = fs::read_dir(root) else {
-        return 0;
+        return added_here;
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -506,6 +502,8 @@ fn scan_directory_into(
                     eprintln!("TrinityXSX: skipped {} ({error})", name);
                 }
             }
+        } else if beside_title {
+            continue;
         } else if depth > 0 {
             let nested = scan_directory_into(&path, source_label, depth - 1, seen_execs, games, skipped);
             if nested > 0 {
@@ -2400,6 +2398,46 @@ mod tests {
         assert_eq!((kind.badge(), kind.is_pc()), ("XBOX", false));
         assert_eq!(skipped, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A disc image with nothing but the executable of `write_xbe`.
+    fn write_iso(path: &Path, title_id: u32, name: &str) {
+        const SECTOR: usize = 0x800;
+        let unpacked = temp_dir("iso");
+        write_xbe(&unpacked, title_id, name);
+        let xbe = fs::read(unpacked.join("default.xbe")).unwrap();
+        let mut iso = vec![0u8; 35 * SECTOR];
+        iso[32 * SECTOR..][..20].copy_from_slice(b"MICROSOFT*XBOX*MEDIA");
+        let mut put = |at: usize, v: u32| iso[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        put(32 * SECTOR + 20, 33); // the root folder
+        put(32 * SECTOR + 24, 28);
+        put(33 * SECTOR + 4, 34); // its one entry
+        put(33 * SECTOR + 8, xbe.len() as u32);
+        iso[33 * SECTOR + 12..][..2].copy_from_slice(&[0x80, 11]);
+        iso[33 * SECTOR + 14..][..11].copy_from_slice(b"default.xbe");
+        iso[34 * SECTOR..][..xbe.len()].copy_from_slice(&xbe);
+        fs::write(path, iso).unwrap();
+        let _ = fs::remove_dir_all(&unpacked);
+    }
+
+    #[test]
+    fn a_disc_image_does_not_hide_the_later_titles_beside_it() {
+        // the folder that is in the library's list, and one below it
+        for below in ["", "games"] {
+            let root = temp_dir("mixed");
+            let folder = root.join(below);
+            write_fake_game(&folder.join("one"), "Test.One", "One");
+            write_fake_game(&folder.join("series"), "Test.Series", "Series");
+            write_iso(&folder.join("disc.iso"), 0x5443_0002, "Disc");
+
+            let (mut games, mut skipped) = (Vec::new(), 0);
+            let count = scan_directory_into(&root, "x", 1, &mut HashSet::new(), &mut games, &mut skipped);
+            let mut names: Vec<_> = games.iter().map(|g| g.name.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["Disc", "One", "Series"], "in {below:?}");
+            assert_eq!((count, skipped), (3, 0));
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 
     #[test]
