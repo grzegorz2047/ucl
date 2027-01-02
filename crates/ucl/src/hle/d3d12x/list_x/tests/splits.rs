@@ -1,5 +1,73 @@
 use super::*;
 
+/// CPU-only. Simulate the first producer failing Close after prepare_deferred_segment has
+/// installed the allocator, with no later split to create a replacement before the submit.
+#[test]
+fn failed_split_move_preserves_primary_deferred_owner() {
+    // Only AddRef and Release are exercised. Each COM reference owns one strong Arc.
+    #[repr(C)]
+    struct Allocator {
+        vtable: &'static [unsafe extern "system" fn(*mut c_void) -> u32; 3],
+    }
+    unsafe extern "system" fn unexpected(_: *mut c_void) -> u32 { std::process::abort() }
+    unsafe extern "system" fn add_ref(this: *mut c_void) -> u32 {
+        let owner = ManuallyDrop::new(Arc::from_raw(this.cast::<Allocator>()));
+        Arc::increment_strong_count(this.cast::<Allocator>());
+        Arc::strong_count(&owner) as u32
+    }
+    unsafe extern "system" fn release(this: *mut c_void) -> u32 {
+        let owner = Arc::from_raw(this.cast::<Allocator>());
+        (Arc::strong_count(&owner) - 1) as u32
+    }
+    let tracker = Arc::new(Allocator { vtable: &[unexpected, add_ref, release] });
+    let raw = Arc::into_raw(tracker.clone()).cast_mut().cast::<c_void>();
+    let owner = unsafe { ID3D12CommandAllocator::from_raw(raw) };
+    let keys = [0usize; 2];
+    let primary = std::ptr::addr_of!(keys[0]) as usize;
+    let stand = std::ptr::addr_of!(keys[1]) as usize;
+    let ty = Some(D3D12_COMMAND_LIST_TYPE_COMPUTE);
+    LISTS.with(primary, |s| {
+        s.list_type = ty;
+        s.own_alloc = Some(owner);
+        s.allocator = 19;
+        s.push_write64_signal(41, 5);
+    });
+
+    super::super::move_list_state_for_test(primary, stand);
+    // Same lookup as record_deferred. Obtain the actual states before assertions for cleanup.
+    let for_submit = LISTS.with_if_present(primary, |s| s.own_alloc.clone()).flatten();
+    let retained = LISTS.remove(primary);
+    let mut moved = LISTS.remove(stand).expect("stand-in recording");
+    let signals = moved.clear_write64_signals();
+    let retained = retained.expect("the immutable primary still owns deferred work");
+    assert_eq!(for_submit.as_ref().map(|a| a.as_raw()), Some(raw));
+    assert_eq!(retained.list_type, ty);
+    assert_eq!(retained.allocator, 0);
+    assert!(retained.write64_signals.is_empty());
+    assert_eq!(moved.allocator, 19);
+    assert_eq!(moved.list_type, ty);
+    assert_eq!(signals, vec![(41, 5)]);
+    assert!(moved.own_alloc.is_none());
+    drop((moved, for_submit));
+    assert_eq!(Arc::strong_count(&tracker), 2, "recycling the stand-in keeps the owner alive");
+    drop(retained);
+    assert_eq!(Arc::strong_count(&tracker), 1, "primary teardown releases its only reference");
+}
+
+#[test]
+fn failed_split_move_removes_source_without_deferred_owner() {
+    let keys = [0usize; 2];
+    let source = std::ptr::addr_of!(keys[0]) as usize;
+    let stand = std::ptr::addr_of!(keys[1]) as usize;
+    LISTS.with(source, |s| s.allocator = 27);
+    super::super::move_list_state_for_test(source, stand);
+    let old = LISTS.remove(source);
+    let moved = LISTS.remove(stand).expect("stand-in recording");
+    assert!(old.is_none());
+    assert_eq!(moved.allocator, 27);
+    assert!(moved.own_alloc.is_none());
+}
+
 /// A direct list of a title wrapper, its queue and allocator, and a readback buffer for
 /// `mark` (Err: why the test cannot run here).
 unsafe fn split_close_rig() -> Result<(ID3D12Device, ID3D12CommandQueue, ID3D12CommandAllocator, *mut c_void, *mut c_void, ID3D12Resource), &'static str> {

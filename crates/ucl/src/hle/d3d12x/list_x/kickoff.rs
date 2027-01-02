@@ -856,13 +856,25 @@ unsafe fn record_empty(p: *mut c_void, alloc: usize, ty: D3D12_COMMAND_LIST_TYPE
     hr >= 0
 }
 
-/// What UCL tracks of the list `from` goes to `to`, which takes its place in a recording, but
-/// not its texture writes and transitions: what `from` recorded for the GPU is lost.
+/// Transfer the failed recording's holds to its empty stand-in. Discard its GPU writes and
+/// transitions. The wrapper's private deferred allocator lives on its original primary.
 fn move_list_state(from: usize, to: usize) {
     if from == to {
         return;
     }
-    let Some(mut s) = LISTS.remove_raw(from) else { return };
+    // replace_failed changes the recording's first segment but leaves F_PRIMARY unchanged.
+    // record_deferred and final Release both look up own_alloc there. Keep it attached under
+    // the same entry lock throughout the move, including when a later Reset reuses the stand-in.
+    let recording = LISTS.with_if_present(from, |primary| {
+        let own_alloc = primary.own_alloc.take()?;
+        let list_type = primary.list_type;
+        Some(std::mem::replace(primary, ListState {
+            own_alloc: Some(own_alloc),
+            list_type,
+            ..Default::default()
+        }))
+    }).flatten();
+    let Some(mut s) = recording.or_else(|| LISTS.remove_raw(from)) else { return };
     s.texture_writes.clear();
     s.texture_transitions.clear();
     let moved_named = s.list_named.clone();

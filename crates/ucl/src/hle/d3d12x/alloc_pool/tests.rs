@@ -37,6 +37,152 @@ fn the_own_allocator_of_a_list_that_goes_is_held_by_none_of_its_segments() {
 }
 
 #[test]
+fn retiring_own_allocator_waits_for_the_entire_namespace_and_drops_once() {
+    use super::super::real::{self, dispatch_chain};
+    use std::sync::atomic::{AtomicBool, AtomicU32};
+
+    #[repr(C)]
+    struct Mock {
+        vt: *const usize,
+        refs: AtomicU32,
+        final_drops: AtomicU32,
+        dropped_unlocked: AtomicBool,
+        saw_removed: AtomicBool,
+        completed: AtomicU64,
+        poll_outside_state: AtomicBool,
+        pin_on_poll: AtomicUsize,
+    }
+    unsafe extern "system" fn qi(_: *mut c_void, _: *const c_void, out: *mut *mut c_void) -> i32 {
+        *out = std::ptr::null_mut();
+        0x80004002u32 as i32
+    }
+    unsafe extern "system" fn add_ref(p: *mut c_void) -> u32 {
+        (*p.cast::<Mock>()).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+    unsafe extern "system" fn release(p: *mut c_void) -> u32 {
+        let m = &*p.cast::<Mock>();
+        let n = m.refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if n == 0 {
+            m.dropped_unlocked.store(state_free_on_this_thread(), Ordering::Release);
+            m.final_drops.fetch_add(1, Ordering::AcqRel);
+        }
+        n
+    }
+    unsafe extern "system" fn completed(p: *mut c_void) -> u64 {
+        let m = &*p.cast::<Mock>();
+        let value = m.completed.load(Ordering::Acquire);
+        if value == u64::MAX { m.saw_removed.store(true, Ordering::Release); }
+        if state_free_on_this_thread() {
+            sweep_own_allocators(); // a nested sweep cannot own the same batch
+            let key = if value == 7 { m.pin_on_poll.swap(0, Ordering::AcqRel) } else { 0 };
+            if key != 0 {
+                let mut g = STATE.lock().unwrap();
+                backing_mut(g.as_mut().unwrap(), key).submit_pins += 1;
+            }
+            m.poll_outside_state.store(true, Ordering::Release);
+        }
+        value
+    }
+    extern "system" fn unexpected() { std::process::abort(); }
+    fn mock() -> &'static mut Mock {
+        let mut vt = [unexpected as usize; 16];
+        vt[0] = qi as usize;
+        vt[1] = add_ref as usize;
+        vt[2] = release as usize;
+        vt[8] = completed as usize;
+        vt[9] = 0; // stop the adoption scan at the last public allocator method
+        Box::leak(Box::new(Mock {
+            vt: Box::leak(Box::new(vt)).as_ptr(),
+            refs: AtomicU32::new(1),
+            final_drops: AtomicU32::new(0),
+            dropped_unlocked: AtomicBool::new(false),
+            saw_removed: AtomicBool::new(false),
+            completed: AtomicU64::new(0),
+            poll_outside_state: AtomicBool::new(false),
+            pin_on_poll: AtomicUsize::new(0),
+        }))
+    }
+
+    for swapped in [false, true] {
+        let owner = mock();
+        let key = std::ptr::from_mut(&mut *owner) as usize;
+        let other = swapped.then(mock);
+        let raw = other.as_deref().map_or(key, |m| std::ptr::from_ref(m) as usize);
+        let progress = mock();
+        let fence = unsafe { ID3D12Fence::from_raw(std::ptr::from_mut(&mut *progress).cast()) };
+        let a = unsafe {
+            real::adopt(key as *mut c_void, real::Kind::CommandAllocator);
+            ID3D12CommandAllocator::from_raw(key as *mut c_void)
+        };
+        {
+            let mut g = STATE.lock().unwrap();
+            let s = global_state(&mut g);
+            if swapped {
+                s.cur_insert(key, raw);
+                s.aside.insert(key, vec![key]);
+            }
+            move_list(s, key + 1, key);
+            move_list(s, key + 2, raw);
+            backing_mut(s, raw).marks.insert(key, (fence, 7));
+        }
+        dispatch_chain::insert_empty_recordings_for_test(key);
+        retire_own_allocator(a);
+        progress.completed.store(u64::MAX, Ordering::Release);
+        let start = std::time::Instant::now();
+        while !progress.saw_removed.load(Ordering::Acquire) {
+            sweep_own_allocators();
+            assert!(start.elapsed().as_secs() < 3);
+            std::thread::yield_now();
+        }
+        assert_eq!(owner.refs.load(Ordering::Acquire), 1);
+        assert!(dispatch_chain::has_recordings_entry_for_test(key));
+        // A queue reserves the same backing during the unlocked completion query.
+        progress.pin_on_poll.store(raw, Ordering::Release);
+        progress.completed.store(7, Ordering::Release);
+        let start = std::time::Instant::now();
+        let mut confirmed_pin = false;
+        loop {
+            sweep_own_allocators();
+            let mut g = STATE.lock().unwrap();
+            let s = g.as_mut().unwrap();
+            if s.backings.get(&raw).is_some_and(|b| b.submit_pins == 1)
+                && s.retiring_own.iter().any(|a| a.as_raw() as usize == key) {
+                if confirmed_pin {
+                    let detached = !s.of_list.contains_key(&(key + 1)) && !s.of_list.contains_key(&(key + 2))
+                        && s.backings[&key].users.is_empty() && s.backings[&raw].users.is_empty();
+                    let drops = owner.final_drops.load(Ordering::Acquire);
+                    s.backings.get_mut(&raw).unwrap().submit_pins = 0;
+                    drop(g);
+                    assert!(detached);
+                    assert_eq!(drops, 0);
+                    break;
+                }
+                confirmed_pin = true;
+            }
+            drop(g);
+            assert!(start.elapsed().as_secs() < 3);
+            std::thread::yield_now();
+        }
+        let start = std::time::Instant::now();
+        while owner.final_drops.load(Ordering::Acquire) == 0 {
+            sweep_own_allocators();
+            assert!(start.elapsed().as_secs() < 3);
+            std::thread::yield_now();
+        }
+        sweep_own_allocators();
+        assert_eq!(owner.final_drops.load(Ordering::Acquire), 1);
+        assert!(owner.dropped_unlocked.load(Ordering::Acquire));
+        assert!(progress.poll_outside_state.load(Ordering::Acquire));
+        if let Some(other) = other { assert_eq!(other.final_drops.load(Ordering::Acquire), 1); }
+        assert!(!dispatch_chain::has_recordings_entry_for_test(key));
+        let g = STATE.lock().unwrap();
+        let s = g.as_ref().unwrap();
+        assert!(!s.backings.contains_key(&key) && !s.backings.contains_key(&raw));
+        assert!(!s.cur.contains_key(&key) && !s.aside.contains_key(&key));
+    }
+}
+
+#[test]
 fn release_probe_transfers_only_the_logical_final_reference() {
     use std::cell::Cell;
     let refs = Cell::new(1u32);
