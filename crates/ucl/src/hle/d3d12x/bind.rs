@@ -752,9 +752,10 @@ use states::*;
 pub use states::activity;
 pub use states::draws_including_pc;
 pub(super) use states::{
-    clear_after_legacy_uav_barrier, clear_rt_ds_dirty, clear_uav_dirty, clear_uma_uav_dirty,
-    is_legacy_uav_only, is_rt_ds_dirty, is_uav_dirty, is_uma_uav_dirty, last_global_barrier,
-    mark_rt_ds_dirty, mark_uav_dirty, note_last_global_barrier, reset_uav_dirty,
+    clear_after_copy_barrier_fallback, clear_after_legacy_uav_barrier, clear_rt_ds_dirty,
+    clear_uav_dirty, clear_uma_uav_dirty, has_list_uav_write, is_legacy_uav_only, is_rt_ds_dirty,
+    is_uav_dirty, is_uma_uav_dirty, last_global_barrier, mark_rt_ds_dirty, mark_uav_dirty,
+    note_last_global_barrier, reset_uav_dirty,
 };
 #[cfg(feature = "pipeline-resolution-bench")]
 pub use states::BindStateBench;

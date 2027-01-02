@@ -74,6 +74,7 @@ pub(crate) fn env_enabled() -> bool {
 #[cfg(test)]
 std::thread_local! {
     static TEST_ENHANCED_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DEVICE_ENHANCED_BARRIERS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_ENHANCED_TP_BUF_BARRIER: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_BARRIER_SPY: std::cell::RefCell<Option<Box<dyn FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool>>> =
         const { std::cell::RefCell::new(None) };
@@ -138,6 +139,35 @@ pub(crate) fn set_enhanced_barriers_for_test(val: Option<bool>) -> EnhancedBarri
 }
 
 #[cfg(test)]
+pub(crate) struct DeviceEnhancedBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for DeviceEnhancedBarriersGuard {
+    fn drop(&mut self) {
+        TEST_DEVICE_ENHANCED_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_device_enhanced_barriers_for_test(
+    val: Option<bool>,
+) -> DeviceEnhancedBarriersGuard {
+    let prev = TEST_DEVICE_ENHANCED_BARRIERS.with(|c| c.replace(val));
+    DeviceEnhancedBarriersGuard(prev)
+}
+
+/// True when the primary Agility SDK device supports Enhanced Barriers, independent of
+/// `UCL_ENHANCED_BARRIERS`.
+#[inline]
+pub(crate) fn device_supported() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_DEVICE_ENHANCED_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    super::super::agility_features::enhanced_barriers_supported()
+}
+
+#[cfg(test)]
 pub(crate) struct BarrierSpyGuard(Option<Box<dyn FnMut(usize, &[D3D12_BARRIER_GROUP]) -> bool>>);
 
 #[cfg(test)]
@@ -184,13 +214,16 @@ unsafe fn native_barrier_slot(list: *mut c_void) -> usize {
 /// is null, `groups` is empty, or `list` does not expose `ID3D12GraphicsCommandList7` (callers
 /// then fall back cleanly to legacy `ResourceBarrier`).
 pub(crate) unsafe fn emit_barrier_groups(list: *mut c_void, groups: &[D3D12_BARRIER_GROUP]) -> bool {
-    emit_groups_inner(list, groups, None)
+    emit_groups_inner(list, groups, None, enabled())
 }
 
 unsafe fn emit_groups_inner(
-    list: *mut c_void, groups: &[D3D12_BARRIER_GROUP], mut chain: Option<&mut SplitChainBarriers<'_>>,
+    list: *mut c_void,
+    groups: &[D3D12_BARRIER_GROUP],
+    mut chain: Option<&mut SplitChainBarriers<'_>>,
+    allow_enhanced: bool,
 ) -> bool {
-    if list.is_null() || groups.is_empty() || !enabled() {
+    if list.is_null() || groups.is_empty() || !allow_enhanced {
         return false;
     }
     debug_assert!(
@@ -557,6 +590,26 @@ pub(crate) unsafe fn emit_global_barrier(list: *mut c_void, barrier: D3D12_GLOBA
     emit_global_inner(list, barrier, None)
 }
 
+/// Emit a single `D3D12_GLOBAL_BARRIER` via `ID3D12GraphicsCommandList7::Barrier` whenever the
+/// device supports Enhanced Barriers (independent of `UCL_ENHANCED_BARRIERS`) and record
+/// `enhanced_global` telemetry.
+pub(crate) unsafe fn emit_global_barrier_if_supported(
+    list: *mut c_void,
+    barrier: D3D12_GLOBAL_BARRIER,
+) -> bool {
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_GLOBAL,
+        NumBarriers: 1,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
+    };
+    if emit_groups_inner(list, std::slice::from_ref(&group), None, device_supported()) {
+        super::super::barrier_stats::note_enhanced_global(1);
+        true
+    } else {
+        false
+    }
+}
+
 unsafe fn emit_global_inner(
     list: *mut c_void, barrier: D3D12_GLOBAL_BARRIER, chain: Option<&mut SplitChainBarriers<'_>>,
 ) -> bool {
@@ -565,7 +618,7 @@ unsafe fn emit_global_inner(
         NumBarriers: 1,
         Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &barrier },
     };
-    if emit_groups_inner(list, std::slice::from_ref(&group), chain) {
+    if emit_groups_inner(list, std::slice::from_ref(&group), chain, enabled()) {
         super::super::barrier_stats::note_enhanced_global(1);
         true
     } else {

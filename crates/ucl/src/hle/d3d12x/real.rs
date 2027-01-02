@@ -230,7 +230,7 @@ use compute_pso::*;
 mod uma_windows;
 use uma_windows::*;
 pub use uma_windows::{console_buffer, console_buffers, uma_gpu_va, uma_va_of, uma_window_vas};
-pub(super) use uma_windows::{UniqueConsoleBuffer, console_buffer_room_at_va, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_window_buffer_gpu, uma_window_va};
+pub(super) use uma_windows::{UniqueConsoleBuffer, console_buffer_room_at_va, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_window_buffer_gpu, uma_window_raws, uma_window_va};
 pub(crate) use uma_windows::uma_dxgi_bytes_for;
 #[cfg(test)]
 pub(super) use uma_windows::note_test_late_release_uma_buffer;

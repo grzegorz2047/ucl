@@ -468,6 +468,23 @@ fn uma_window_raw(k: usize) -> Option<usize> {
         .filter(|&raw| raw != 0)
 }
 
+/// All currently materialized non-zero UMA window buffer raw pointers (`ID3D12Resource*`),
+/// read lock-free without acquiring `UMA_BUFFER`.
+#[inline]
+pub(in crate::hle::d3d12x) fn uma_window_raws() -> ([usize; crate::gpu::uma::MAX_HEAP_WINDOWS], usize) {
+    let mut out = [0usize; crate::gpu::uma::MAX_HEAP_WINDOWS];
+    let n = UMA_WINDOWS.load(Ordering::Acquire).min(UMA_WINDOW_RAWS.len());
+    let mut len = 0usize;
+    for slot in &UMA_WINDOW_RAWS[..n] {
+        let raw = slot.load(Ordering::Acquire);
+        if raw != 0 {
+            out[len] = raw;
+            len += 1;
+        }
+    }
+    (out, len)
+}
+
 fn set_uma_windows(bufs: Vec<(usize, u64)>) {
     UMA_WINDOWS.store(0, Ordering::Release);
     for (k, (raw_at, va_at)) in UMA_WINDOW_RAWS.iter().zip(UMA_WINDOW_VAS.iter()).enumerate() {
