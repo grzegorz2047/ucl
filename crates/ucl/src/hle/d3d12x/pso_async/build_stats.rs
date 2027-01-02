@@ -1559,6 +1559,10 @@ impl WaitPhaseAccum {
 
         let mut q = clipped_us(tl.enqueue_us, q_end, w0, w1);
         let mut tr = clipped_us(tl.translate_start_us, tr_end, w0, w1);
+        if tl.translate_us != 0 && stage != BuildStage::Translating {
+            // (first start to last end holds the time the build was put back)
+            tr = tr.min(tl.translate_us);
+        }
         let mut pre_drv = clipped_us(pre_start, pre_end, w0, w1);
         let mut slot = clipped_us(tl.slot_enter_us, slot_end, w0, w1);
         let mut drv = clipped_us(tl.driver_start_us, drv_end, w0, w1);
@@ -1787,6 +1791,26 @@ mod tests {
         let _ = note_gfx_standin_draw();
         on_present();
         assert!(FRAME_STANDIN_PEAK.load(Ordering::Relaxed) >= 3);
+    }
+
+    #[test]
+    fn a_build_put_back_between_two_translations_counts_the_translations_only() {
+        let build = Arc::new(Build::new_keyed_kind(Box::new(|| 0), false, None, None, PipelineKind::Compute));
+        let tl = &build.timeline;
+        // 40 ms, put back for 400 s, then two stages of 30 and 10 ms
+        for (start, end) in [(1_000_000, 1_040_000), (401_040_000, 401_070_000), (401_080_000, 401_090_000)] {
+            tl.note_translate_start_at(start);
+            tl.note_translate_end_at(end);
+        }
+        // (an end without a start adds nothing)
+        tl.note_translate_end_at(401_095_000);
+        let snap = tl.snapshot();
+        assert_eq!((snap.translate_start_us, snap.translate_end_us, snap.translate_us), (1_000_000, 401_095_000, 80_000));
+        assert!(snap.format_tl_ms(1_000_000, 401_100_000).contains(" tr=80 "), "{}", snap.format_tl_ms(1_000_000, 401_100_000));
+        let trace = WaitTimelineTrace {
+            start_stage: BuildStage::Queued, end_stage: BuildStage::Done, wait_enter_us: 401_000_000, wake_us: 401_100_000, timeline: snap,
+        };
+        assert_eq!(WaitPhaseAccum::from_trace(100_000, &trace).tr_us, 80_000);
     }
 
     #[test]
