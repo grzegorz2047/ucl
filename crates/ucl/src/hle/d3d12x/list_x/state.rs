@@ -1135,12 +1135,7 @@ pub(in crate::hle::d3d12x) fn on_release(list: usize) {
         }
         // (the title may release a list the GPU still runs: its allocator must outlive that)
         if let Some(a) = old.own_alloc {
-            // (the segments that recorded on it go with the list: they hold its PC allocators no
-            // more, which are released with it once the GPU is done with them)
-            super::super::alloc_pool::unpin_users(a.as_raw() as usize);
-            if unsafe { super::super::alloc_pool::allocator_in_flight(a.as_raw() as usize) } {
-                std::mem::forget(a);
-            }
+            super::super::alloc_pool::retire_own_allocator(a);
         }
     }
 }

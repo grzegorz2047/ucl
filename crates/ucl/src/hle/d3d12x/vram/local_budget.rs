@@ -2509,6 +2509,8 @@ fn maybe_trim_alloc_pool_from_observe(hard: bool) {
     }
     #[cfg(not(test))]
     unsafe {
+        // A final submit can complete during a pause with no new command lists.
+        super::super::alloc_pool::sweep_own_allocators();
         let _ = super::super::alloc_pool::trim_idle_aside(hard);
     }
 }

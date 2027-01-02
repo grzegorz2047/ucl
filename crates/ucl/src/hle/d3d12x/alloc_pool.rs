@@ -52,6 +52,8 @@ struct State {
     /// title allocator → PC allocators put aside
     aside: HashMap<usize, Vec<usize>>,
     backings: HashMap<usize, Backing>,
+    /// Dedicated deferred-dispatch owners whose list is gone but whose submits may still run.
+    retiring_own: Vec<ID3D12CommandAllocator>,
     next_backing_generation: u64,
     /// Title allocator -> exact reset operation currently outside this lock.
     resetting: HashMap<usize, u64>,
@@ -1097,6 +1099,12 @@ fn record_submit(s: &mut State, entries: &[SubmitEntry], queue: usize, fence: &I
 /// must keep this token until it knows ExecuteCommandLists cannot have run, or convert it with
 /// `execution_possible` immediately before making the native call.
 pub(super) fn begin_submit(lists: &[*mut c_void]) -> Option<BeginSubmit> {
+    // Poll before reserving any new work, outside the two-pass / shared scratch submit
+    // callbacks. A lost signal can keep a submit pinned indefinitely.
+    static POLLS: AtomicUsize = AtomicUsize::new(0);
+    if OWN_WAITING.load(Ordering::Acquire) && POLLS.fetch_add(1, Ordering::Relaxed) % 16 == 0 {
+        sweep_own_allocators();
+    }
     sweep_release_owners();
     if !enabled() {
         return Some(BeginSubmit { entries: Vec::new() });
@@ -2740,14 +2748,63 @@ pub unsafe fn executed(queue: *mut c_void, lists: &[*mut c_void]) {
     let _ = begin.execution_possible().finish(queue);
 }
 
-/// The lists recording on the PC allocators of `alloc` hold them no more: the allocator a title
-/// list keeps for its put-off dispatches goes with the list, before the list's segments that
-/// recorded on it are released (`list_x::on_release`), and `forget` gives back only what nothing
-/// holds.
-pub(super) fn unpin_users(alloc: usize) {
-    let mut g = STATE.lock().unwrap();
-    if let Some(s) = g.as_mut() {
-        unpin_users_in(s, alloc);
+// Only a hint for hot submit paths. All changes to the queue and flag happen together under STATE.
+static OWN_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The list's segments are going away. Unpin recordings, leaving submit reservations and marks
+/// intact. Keep the actual owner until all its backings are idle: its hooked final Release also
+/// drains the split-dispatch scratch parked on the allocator.
+pub(super) fn retire_own_allocator(owner: ID3D12CommandAllocator) {
+    let key = owner.as_raw() as usize;
+    {
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        unpin_users_in(s, key);
+    }
+    if !own_is_idle(key) {
+        let mut g = STATE.lock().unwrap();
+        global_state(&mut g).retiring_own.push(owner);
+        OWN_WAITING.store(true, Ordering::Release);
+    }
+}
+
+fn own_is_idle(key: usize) -> bool {
+    let (mine, probes) = {
+        let g = STATE.lock().unwrap();
+        let Some(s) = g.as_ref() else { return false };
+        if s.resetting.contains_key(&key) { return false }
+        namespace_probes(s, key)
+    };
+    if !probes.iter().all(|probe| unsafe { probe.free() }) {
+        return false;
+    }
+    let g = STATE.lock().unwrap();
+    let Some(s) = g.as_ref() else { return false };
+    !s.resetting.contains_key(&key) && namespace_matches(s, key, &mine, &probes)
+}
+
+/// Detach the batch before polling fences or dropping COM objects. Both can call back into
+/// this pool. A changed namespace, a reset or an unresolved mark waits for a later sweep.
+pub(super) fn sweep_own_allocators() {
+    if !OWN_WAITING.load(Ordering::Acquire) {
+        return;
+    }
+    let mut pending = {
+        let mut g = STATE.lock().unwrap();
+        let Some(s) = g.as_mut() else { return };
+        OWN_WAITING.store(false, Ordering::Release);
+        std::mem::take(&mut s.retiring_own)
+    };
+    pending.retain(|owner| !own_is_idle(owner.as_raw() as usize));
+    if !pending.is_empty() {
+        let mut g = STATE.lock().unwrap();
+        let s = global_state(&mut g);
+        if s.retiring_own.is_empty() {
+            s.retiring_own = pending;
+        } else {
+            s.retiring_own.append(&mut pending);
+        }
+        OWN_WAITING.store(true, Ordering::Release);
     }
 }
 
