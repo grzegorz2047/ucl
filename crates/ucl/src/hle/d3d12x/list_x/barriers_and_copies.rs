@@ -8060,7 +8060,7 @@ mod tests {
             let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory4>() else {
                 return crate::gpu::recomp::runner::skip_test("no DXGI factory");
             };
-            let Ok(adapter) = factory.EnumAdapters1(0) else {
+            let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
                 return crate::gpu::recomp::runner::skip_test("no adapter");
             };
             if adapter

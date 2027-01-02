@@ -78,7 +78,7 @@ fn d32s8_targets_take_their_own_size_of_video_memory() {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
             return;
         }

@@ -77,7 +77,7 @@ fn placed_title_textures_share_vram_and_preserve_pixels() {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED placed_title_textures_share_vram_and_preserve_pixels: no adapter");
             return;
         };
@@ -593,7 +593,7 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED superseded_unmapped_target: no adapter");
             return;
         };
@@ -794,7 +794,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED superseded_uav_target: no adapter");
             return;
         };
@@ -1012,11 +1012,12 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         let dev_key = dev.as_raw() as usize;
 
         // Case 1: unmap + remap with NO skipped CPU upload -> GPU magenta pattern MUST survive.
+        // (mapped again as a use by the title, which tells `placements` too: the holder superseded
+        // the target, and the unmap waiting in `late_release` would take the tiles away later)
         super::super::super::vram::force_unmapped_for_test(dev_key, uav_raw);
-        assert_eq!(
-            super::super::super::vram::remap_if_unmapped(&uav_res),
-            super::super::super::vram::RemapOutcome::Mapped
-        );
+        super::super::super::placements::note_use(uav_raw);
+        assert!(!super::super::super::placements::is_superseded(uav_raw));
+        assert!(super::super::super::vram::tile_mappings_for(dev_key, uav_raw).is_some());
         let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending);
         assert!(!pending_after_remap, "remap without skipped CPU upload must not overwrite e.target");
         refresh_held(&queue);

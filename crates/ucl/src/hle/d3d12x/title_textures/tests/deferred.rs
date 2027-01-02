@@ -121,7 +121,7 @@ fn deferred_lazy_texture_stays_on_placeholder_while_zero_and_materializes_on_fir
 
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return println!("SKIPPED {NAME}: no adapter") };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
             return println!("SKIPPED {NAME}: software adapter");
         }
@@ -297,7 +297,7 @@ fn deferred_texture_released_during_upload_keeps_backing_and_pages_until_fence()
 
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             crate::gpu::recomp::runner::skip_test(&format!("{NAME}: no adapter"));
             return;
         };
@@ -569,7 +569,7 @@ fn deferred_small_texture_stays_on_placeholder_while_zero_and_materializes_commi
 
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return println!("SKIPPED {NAME}: no adapter") };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0) {
             return println!("SKIPPED {NAME}: software adapter");
         }
