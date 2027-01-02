@@ -2,6 +2,47 @@
 use super::*;
 
 #[test]
+fn driver_categories_preserve_whole_count_and_time_without_changing_send() {
+    let before = [[3, 10]; PARTS.len()];
+    let mut now = before;
+    now[Part::Rest as usize] = [4, 500_010];
+    now[Part::Driver as usize] = [4, 100_010];
+    now[Part::DriverReserved as usize] = [5, 800_010];
+    now[Part::DriverCommitted as usize] = [6, 600_010];
+    now[Part::DriverTiling as usize] = [7, 400_010];
+    now[Part::DriverAllocation as usize] = [8, 200_010];
+    now[Part::SendRecord as usize] = [9, 300_010];
+    let line = driver_line(&now, &before);
+    assert_eq!(line, "calls=15 ns=2100000 other=1/100000 reserved=2/800000 committed=3/600000 tiling=4/400000 allocation=5/200000");
+    let (n, ms, parts) = parts_line(&now, &before).unwrap();
+    assert_eq!(n, 1);
+    assert!((ms - 2.9).abs() < 1e-8);
+    assert_eq!(parts, "driver objects 2.1 (15), rest 0.5 (1), copies sent 0.3 (0)");
+    assert_eq!(send_ns(&now, &before), 300_000);
+    assert_eq!(driver_delta(&before, &now, 0), 0);
+    assert_eq!(driver_delta(&before, &now, 1), 0);
+}
+
+#[test]
+fn driver_categories_restore_the_parent_and_keep_placement_separate() {
+    let before = MINE.get();
+    for w in [Whole::Place, Whole::Submit] {
+        let _whole = whole(w);
+        let _driver = part(Part::DriverReserved);
+        within(Part::DriverTiling, || {
+            assert_eq!(IN.get().unwrap().1, Part::DriverTiling);
+        });
+        assert_eq!(IN.get().unwrap().1, Part::DriverReserved);
+    }
+    let now = MINE.get();
+    for w in [Whole::Place, Whole::Submit] {
+        let (a, b) = (&now[w as usize], &before[w as usize]);
+        assert_eq!(driver_delta(a, b, 0), 2);
+        assert_eq!(send_ns(a, b), 0);
+    }
+}
+
+#[test]
 fn texture_page_cost_folds_exclusive_children_into_pages_only_once() {
     let zero = [[0; 2]; PARTS.len()];
     let mut now = zero;

@@ -2638,9 +2638,9 @@ unsafe fn materialize_deferred_inner(
             }
             super::super::real::native_create_reserved_resource(dev, &tiled, initial_state)
         };
-        let mut res_attempt = within(Part::Driver, try_create_reserved);
+        let mut res_attempt = within(Part::DriverReserved, try_create_reserved);
         if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
-            let again = || within(Part::Driver, try_create_reserved);
+            let again = || within(Part::DriverReserved, try_create_reserved);
             if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
                 res_attempt = r;
             }
@@ -2652,10 +2652,10 @@ unsafe fn materialize_deferred_inner(
             let mips = if desc.MipLevels > 0 { desc.MipLevels as u32 } else { real_res.GetDesc().MipLevels.max(1) as u32 };
             let mut total = 0u32;
             let mut levels = if map_all || aliases_existing {
-                within(Part::Driver, || dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut()));
+                within(Part::DriverTiling, || dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut()));
                 None
             } else if desc.DepthOrArraySize > 1 {
-                within(Part::Driver, || dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut()));
+                within(Part::DriverTiling, || dev.GetResourceTiling(&real_res, Some(&mut total), None, None, None, 0, std::ptr::null_mut()));
                 Levels::whole(total, mips).filter(|_| owned_pages(va, console_bytes, total as usize).is_some())
             } else {
                 let (lv, n) = level_tiling(dev, &real_res, &desc, mips);
@@ -2829,19 +2829,19 @@ unsafe fn materialize_deferred_inner(
                 (heap_props, used_l0)
             };
             let default_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let mut hr = within(Part::Driver, || {
+            let mut hr = within(Part::DriverCommitted, || {
                 super::super::real::native_create_committed_resource_in(dev, &heap_props, &desc, initial_state)
             });
             if used_l0 && hr.is_err() {
                 used_l0 = false;
-                hr = within(Part::Driver, || {
+                hr = within(Part::DriverCommitted, || {
                     super::super::real::native_create_committed_resource_in(dev, &default_heap, &desc, initial_state)
                 });
             }
             if hr == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
                 used_l0 = false;
                 let again = || {
-                    within(Part::Driver, || {
+                    within(Part::DriverCommitted, || {
                         super::super::real::native_create_committed_resource_in(dev, &default_heap, &desc, initial_state)
                     })
                 };
@@ -2860,7 +2860,7 @@ unsafe fn materialize_deferred_inner(
                     let (fb_bytes, l0_bytes) = if used_l0 || budget_refused_bind || local_res.is_some() {
                         let mut actual_desc = r.GetDesc();
                         actual_desc.Alignment = desc.Alignment;
-                        let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[actual_desc])).SizeInBytes;
+                        let info = within(Part::DriverAllocation, || dev.GetResourceAllocationInfo(0, &[actual_desc])).SizeInBytes;
                         let bytes = if info != 0 && info != u64::MAX {
                             info
                         } else if deferred_bytes > 0 {
@@ -2903,7 +2903,7 @@ unsafe fn materialize_deferred_inner(
         if let Some(fb) = fallback_committed_bytes {
             fb
         } else {
-            let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
+            let info = within(Part::DriverAllocation, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
             if info != 0 && info != u64::MAX { info } else { deferred_bytes }
         }
     } else {
@@ -3061,7 +3061,7 @@ unsafe fn materialize_deferred_inner(
         } else if let Some(fb) = fallback_committed_bytes {
             fb
         } else {
-            let info = within(Part::Driver, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
+            let info = within(Part::DriverAllocation, || dev.GetResourceAllocationInfo(0, &[desc])).SizeInBytes;
             if info != 0 && info != u64::MAX { info } else { deferred_bytes }
         };
         super::super::real::note_view_at_materialized(
