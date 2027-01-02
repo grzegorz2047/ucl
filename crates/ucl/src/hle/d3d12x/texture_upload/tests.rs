@@ -1,6 +1,181 @@
 #![cfg(feature = "t-d3d12x-sparse")]
 use super::*;
 
+#[test]
+fn grouped_compare_accepts_all_33_changes_and_a_repeated_dirty_address() {
+    let len = 128 << 10;
+    let mem = vec![0x4bu8; len + 2 * PAGE];
+    let base = (mem.as_ptr() as usize).next_multiple_of(PAGE);
+    let at = base + 27;
+    let known: Known = Default::default();
+    let mut dirty: Vec<usize> = (0..33).map(|i| base + i * PAGE).collect();
+    all_sent(&known, at, len);
+    let compare = |pages: &[usize]| unsafe {
+        changed(&[Written { src: at, size: len, dirty: pages, known: &known, pages: None }], true)
+    };
+    assert_eq!(compare(&dirty), (vec![Change::Parts(vec![(0, len)])], len));
+    dirty.insert(7, dirty[7]);
+    all_sent(&known, at, len);
+    assert_eq!(compare(&dirty), (vec![Change::Parts(vec![(0, len)])], len + PAGE));
+    assert_eq!(compare(&dirty), (vec![Change::None], len + PAGE));
+}
+
+#[test]
+fn grouped_compare_unaligned_mapped_read_preserves_partial_pages() {
+    const VIEW: usize = 64 << 10;
+    let mut mem = vec![0u8; 3 * VIEW];
+    let ptr = mem.as_mut_ptr() as usize;
+    let base = ptr.next_multiple_of(VIEW);
+    let bytes = &mut mem[base - ptr..base - ptr + 2 * VIEW];
+    // Map the two backing pages in reverse order.
+    let map = PageMap::new(base, vec![base + VIEW, base]);
+    let at = base + 13;
+    let dirty: Vec<_> = (0..17).map(|i| base + i * PAGE).collect();
+    let known: Known = Default::default();
+    all_zero(&known, at, VIEW);
+    let compare = || unsafe {
+        changed(&[Written { src: at, size: VIEW, dirty: &dirty, known: &known, pages: Some(&map) }], true)
+    };
+    assert_eq!(compare(), (vec![Change::None], VIEW));
+    bytes[VIEW + 12] = 9;
+    bytes[13] = 3;
+    assert_eq!(compare(), (vec![Change::None], VIEW));
+    bytes[VIEW + 13] = 2;
+    bytes[12] = 1;
+    let want = Change::Parts(vec![(0, PAGE - 13), (VIEW - 13, VIEW)]);
+    assert_eq!(compare(), (vec![want], VIEW));
+    assert_eq!(compare(), (vec![Change::None], VIEW));
+}
+
+// Scalar oracle: walk the texture by page, without building any read groups.
+// Check the resulting slots too, including those omitted from the dirty list.
+fn check_grouped_pages(data: &[u8], dirty: &[usize], known: &Known, trust: bool) -> (Change, usize) {
+    let src = data.as_ptr() as usize;
+    let size = data.len();
+    let mut expected = known.lock().unwrap().hashes.clone();
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut bytes = 0;
+    let mut lo = 0;
+    let mut touched = false;
+    while lo < size {
+        let page = (src + lo) / PAGE * PAGE;
+        let hi = (page + PAGE - src).min(size);
+        if dirty.contains(&page) {
+            touched = true;
+            if !expected.is_empty() {
+                bytes += hi - lo;
+                let slot = &mut expected[page / PAGE - src / PAGE];
+                let hash = content_hash(&data[lo..hi]);
+                if !trust || *slot != hash {
+                    if let Some(last) = ranges.last_mut().filter(|r| r.1 == lo) {
+                        last.1 = hi;
+                    } else {
+                        ranges.push((lo, hi));
+                    }
+                }
+                if trust {
+                    *slot = hash;
+                }
+            }
+        }
+        lo = hi;
+    }
+    let change = if touched && expected.is_empty() {
+        Change::All
+    } else if ranges.is_empty() {
+        Change::None
+    } else {
+        Change::Parts(ranges)
+    };
+    let item = Written { src, size, dirty, known, pages: None };
+    // SAFETY: data remains live and immutable through completion of the compares.
+    let got = unsafe { changed(&[item], trust) };
+    assert_eq!(got, (vec![change.clone()], bytes));
+    assert_eq!(known.lock().unwrap().hashes, expected);
+    (change, bytes)
+}
+
+#[test]
+fn grouped_compare_128_kib_covers_33_pages_and_both_partial_ends() {
+    let size = 128 << 10;
+    let mut mem = vec![0u8; size + 3 * PAGE];
+    let ptr = mem.as_ptr() as usize;
+    let base = ptr.next_multiple_of(PAGE);
+    for skew in [1, 37, PAGE - 1] {
+        mem.fill(0);
+        let offset = base + skew - ptr;
+        let dirty: Vec<_> = (0..33).map(|i| base + i * PAGE).collect();
+        let known: Known = Default::default();
+        all_zero(&known, base + skew, size);
+        assert_eq!(known.lock().unwrap().hashes.len(), 33);
+        mem[offset - 1] = 9;
+        mem[offset + size] = 11;
+        let data = &mut mem[offset..offset + size];
+        assert_eq!(check_grouped_pages(data, &dirty, &known, true), (Change::None, size));
+        data[0] = 1;
+        data[size - 1] = 2;
+        // Untrusted compares report all touched bytes but must not seed the next trusted pass.
+        assert_eq!(check_grouped_pages(data, &dirty, &known, false), (Change::Parts(vec![(0, size)]), size));
+        let edges = Change::Parts(vec![(0, PAGE - skew), (size - skew, size)]);
+        assert_eq!(check_grouped_pages(data, &dirty, &known, true), (edges, size));
+        assert_eq!(check_grouped_pages(data, &dirty, &known, true), (Change::None, size));
+    }
+}
+
+#[test]
+fn grouped_compare_dirty_holes_preserve_unvisited_slots_and_break_runs() {
+    let mut mem = vec![0u8; 34 * PAGE];
+    let ptr = mem.as_ptr() as usize;
+    let src = ptr.next_multiple_of(PAGE);
+    let size = 33 * PAGE;
+    let data = &mut mem[src - ptr..src - ptr + size];
+    let known: Known = Default::default();
+    let pages: Vec<_> = (0..33).map(|i| src + i * PAGE).collect();
+    let dirty: Vec<_> = pages.iter().copied().filter(|&p| p != pages[16]).collect();
+    all_zero(&known, src, size);
+    data[16 * PAGE] = 7;
+    check_grouped_pages(data, &pages, &known, true);
+    // Page 3 has unknown history even though its bytes are zero. Page 16 has a
+    // stored nonzero hash and changes again, but is absent from both sparse passes.
+    known.lock().unwrap().hashes[3] = 0;
+    data[15 * PAGE..18 * PAGE].fill(5);
+    let forced = Change::Parts(vec![(0, 16 * PAGE), (17 * PAGE, size)]);
+    assert_eq!(check_grouped_pages(data, &dirty, &known, false), (forced, size - PAGE));
+    let sparse = Change::Parts(vec![(3 * PAGE, 4 * PAGE), (15 * PAGE, 16 * PAGE), (17 * PAGE, 18 * PAGE)]);
+    assert_eq!(check_grouped_pages(data, &dirty, &known, true), (sparse, size - PAGE));
+    let missed = Change::Parts(vec![(16 * PAGE, 17 * PAGE)]);
+    assert_eq!(check_grouped_pages(data, &pages, &known, true), (missed, size));
+    assert_eq!(check_grouped_pages(data, &pages, &known, true), (Change::None, size));
+}
+
+#[test]
+fn grouped_compare_adjacent_textures_keep_distinct_histories_and_counts() {
+    let mem = vec![0xabu8; 33 * PAGE];
+    let src = (mem.as_ptr() as usize).next_multiple_of(PAGE);
+    let cut = 16 * PAGE + 9;
+    let size = 32 * PAGE;
+    let dirty: Vec<_> = (0..32).map(|i| src + i * PAGE).collect();
+    let (a, b, unknown): (Known, Known, Known) = Default::default();
+    all_sent(&a, src, cut);
+    all_sent(&b, src + cut, size - cut);
+    // The two adjacent textures share page 16. A third has no hash table at all.
+    let batch = [
+        Written { src, size: cut, dirty: &dirty, known: &a, pages: None },
+        Written { src, size, dirty: &dirty, known: &unknown, pages: None },
+        Written { src: src + cut, size: size - cut, dirty: &dirty, known: &b, pages: None },
+    ];
+    let all = vec![Change::Parts(vec![(0, cut)]), Change::All, Change::Parts(vec![(0, size - cut)])];
+    // SAFETY: every source interval lies within mem, unchanged through all calls.
+    unsafe {
+        assert_eq!(changed(&batch, true), (all.clone(), size));
+        assert_eq!(changed(&batch, false), (all, size));
+        assert_eq!(changed(&batch, true), (vec![Change::None, Change::All, Change::None], size));
+    }
+    assert!(unknown.lock().unwrap().hashes.is_empty());
+    assert_eq!(a.lock().unwrap().hashes[16], content_hash(&[0xab; 9]));
+    assert_eq!(b.lock().unwrap().hashes[0], content_hash(&[0xab; PAGE - 9]));
+}
+
 /// The written pages of a texture are compared one by one: a page never compared has changed,
 /// one that holds what it held has not, the bytes next to the texture on its first and last
 /// page are not the texture's, and a texture nothing is known of changed as a whole.

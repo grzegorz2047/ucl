@@ -272,7 +272,7 @@ pub(super) const fn title_bytes_kept_cap_for(
     }
 }
 
-pub(in crate::hle::d3d12x) fn title_bytes_kept_cap() -> usize {
+fn title_bytes_kept_cap() -> usize {
     title_bytes_kept_cap_for(
         crate::util::under_wine(),
         crate::ram_budget::total_physical(),
@@ -281,34 +281,136 @@ pub(in crate::hle::d3d12x) fn title_bytes_kept_cap() -> usize {
     )
 }
 
+// The smallest cap cannot eject a buffer of this capacity. Avoid asking
+// Windows for physical RAM and taking the residency lock on every small read.
+#[inline]
+fn drop_scratch(capacity: usize, cap: impl FnOnce() -> usize) -> bool {
+    capacity > TITLE_BYTES_KEPT_PRESSURE && capacity > cap()
+}
+
+fn grow_scratch(buf: &mut Vec<u8>, len: usize) {
+    // Sharing two read paths can alternate 3 and 4 MiB reads. A normal
+    // doubling to 6 MiB would discard the buffer under pressure every time.
+    let cap = buf.capacity();
+    if len > cap {
+        let next = cap.saturating_mul(2);
+        for limit in [TITLE_BYTES_KEPT_PRESSURE, TITLE_BYTES_KEPT_WINE, TITLE_BYTES_KEPT_TIGHT_HOST, TITLE_BYTES_KEPT] {
+            if len <= limit {
+                if next > limit {
+                    buf.reserve_exact(limit - buf.len());
+                }
+                break;
+            }
+        }
+    }
+    buf.resize(len, 0);
+}
+
 /// `f` of the title's `len` bytes at `at`: where they are in the coherent window (committed as a
 /// whole, never decommitted), by the GPU's copy in a GPU_UPLOAD segment of a mixed driver window
 /// (CPU reads of that video memory through the BAR are slow), else as `read_committed` reads
 /// them, into a buffer reused on this thread – the title can decommit its other memory from
 /// another thread at any moment, and a read in place then faults.
 pub(in crate::hle::d3d12x) unsafe fn with_title_bytes<R>(at: usize, len: usize, f: impl FnOnce(&[u8]) -> R) -> R {
+    with_title_bytes_status(at, len, |b, _| f(b))
+}
+
+/// Reuse one per-thread copy for comparisons and uploads. Nested callbacks
+/// get a separate temporary buffer, including the read status of that buffer.
+pub(in crate::hle::d3d12x) unsafe fn with_title_bytes_status<R>(
+    at: usize, len: usize, f: impl FnOnce(&[u8], bool) -> R,
+) -> R {
     if let Some(bytes) = super::super::uma_driver::read_vram_bytes(at, len) {
-        return f(&bytes);
+        return f(&bytes, true);
     }
     if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
-        return f(std::slice::from_raw_parts(at as *const u8, len));
+        return f(std::slice::from_raw_parts(at as *const u8, len), true);
     }
     TITLE_BYTES.with(|b| match b.try_borrow_mut() {
         Ok(mut buf) => {
             if buf.len() < len {
-                buf.resize(len, 0);
+                grow_scratch(&mut buf, len);
             }
             // (`read_committed_into` writes every byte: what an earlier read left does not show
             // through a hole)
-            read_committed_into(at, &mut buf[..len]);
-            let r = f(&buf[..len]);
-            if buf.capacity() > title_bytes_kept_cap() {
+            let ok = read_committed_into(at, &mut buf[..len]);
+            let r = f(&buf[..len], ok);
+            if drop_scratch(buf.capacity(), title_bytes_kept_cap) {
                 *buf = Vec::new();
             }
             r
         }
-        Err(_) => f(&read_committed(at, len)),
+        Err(_) => {
+            let mut buf = vec![0u8; len];
+            let ok = read_committed_into(at, &mut buf);
+            f(&buf, ok)
+        }
     })
+}
+
+#[cfg(all(test, feature = "t-d3d12x-sparse"))]
+mod scratch_tests {
+    use super::*;
+
+    #[test]
+    fn title_scratch_skips_only_irrelevant_pressure_queries() {
+        use super::super::super::governor::Level::*;
+        for wine in [false, true] {
+            for ram in [None, Some(0), Some(16 << 30), Some(32 << 30)] {
+                for low in [false, true] {
+                    for level in [Green, Soft, Hard, Critical] {
+                        let keep = title_bytes_kept_cap_for(wine, ram, low, level);
+                        assert!(keep >= TITLE_BYTES_KEPT_PRESSURE);
+                        for n in [0, 65536, 131072, TITLE_BYTES_KEPT_PRESSURE, keep, keep + 1] {
+                            let mut calls = 0;
+                            assert_eq!(drop_scratch(n, || { calls += 1; keep }), n > keep);
+                            assert_eq!(calls, usize::from(n > TITLE_BYTES_KEPT_PRESSURE));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn title_scratch_growth_stays_inside_the_reuse_tier() {
+        let mut buf = vec![0; 3 << 20];
+        grow_scratch(&mut buf, 4 << 20);
+        assert_eq!(buf.len(), TITLE_BYTES_KEPT_PRESSURE);
+        assert!(!drop_scratch(buf.capacity(), || panic!("ordinary pressure cannot evict this buffer")));
+    }
+
+    #[test]
+    fn title_scratch_reuses_storage_and_preserves_nested_status() {
+        use super::super::super::texture_upload::read_with_status;
+        let a = vec![0x51u8; 128 << 10];
+        let b = vec![0xb8u8; 64 << 10];
+        unsafe {
+            let ptr = with_title_bytes(a.as_ptr() as usize, a.len(), |outer| {
+                assert_eq!(outer, a.as_slice());
+                assert_ne!(outer.as_ptr(), a.as_ptr());
+                read_with_status(None, b.as_ptr() as usize, b.len(), |copy, ok| {
+                    assert!(ok);
+                    assert_ne!(copy.as_ptr(), outer.as_ptr());
+                    assert_eq!(copy, b.as_slice());
+                });
+                // A wrapped extent is rejected before touching any source page.
+                with_title_bytes_status(usize::MAX, 2, |copy, ok| {
+                    assert!(!ok);
+                    assert_eq!(copy, &[0, 0]);
+                });
+                assert_eq!(outer, a.as_slice());
+                outer.as_ptr()
+            });
+            read_with_status(None, b.as_ptr() as usize, b.len(), |copy, ok| {
+                assert!(ok);
+                assert_eq!(copy.as_ptr(), ptr);
+                assert_eq!(copy, b.as_slice());
+                with_title_bytes(a.as_ptr() as usize, a.len(), |again| assert_eq!(again, a.as_slice()));
+                assert_eq!(copy, b.as_slice());
+            });
+        }
+    }
 }
 
 /// Whether the title's `len` bytes at `at`, as `with_title_bytes` reads them, are zeros: first a
