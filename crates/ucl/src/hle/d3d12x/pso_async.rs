@@ -1540,6 +1540,7 @@ impl Build {
     /// memory pressure, `promote` synchronizes with `self.queued` and we immediately re-schedule
     /// it on the normal workers so a blocking waiter can never strand on a paused preload.
     fn wanted_now(self: &Arc<Self>, priority: Priority) {
+        super::real::notify_pc_cold_demand();
         if !is_warm_cutoff() {
             let _ = start_normal_workers();
         }
