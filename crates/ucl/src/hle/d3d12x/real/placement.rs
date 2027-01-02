@@ -301,14 +301,158 @@ pub(super) fn title_buffer_window(u: &crate::gpu::uma::Uma, va: usize, bytes: us
     Some((k, u.is_sparse_window(k)))
 }
 
+/// Error from `map_mixed_buffer_tiles`: `timed_out` means the GPU queue may still reference `res`.
+struct MapTileError {
+    msg: String,
+    timed_out: bool,
+}
+
+/// Map a reserved buffer's 64 KiB tiles onto the heaps of a `mixed:` coherent window's segments.
+unsafe fn map_mixed_buffer_tiles(device: &ID3D12Device, res: &ID3D12Resource, spans: &[(u32, u32, u32, usize)]) -> Result<(), MapTileError> {
+    struct MapQueue {
+        queue: ID3D12CommandQueue,
+        fence: ID3D12Fence,
+        next: u64,
+    }
+    static QUEUES: Mutex<Option<BTreeMap<usize, MapQueue>>> = Mutex::new(None);
+    let dev_key = device.as_raw() as usize;
+    let mut g = QUEUES.lock().unwrap();
+    let map = g.get_or_insert_with(BTreeMap::new);
+    let entry = if let Some(q) = map.get_mut(&dev_key) {
+        q
+    } else {
+        let queue: ID3D12CommandQueue = super::super::title_textures::own_work(|| {
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                ..Default::default()
+            })
+        })
+        .map_err(|e| MapTileError { msg: format!("CreateCommandQueue: {e}"), timed_out: false })?;
+        let fence: ID3D12Fence = device
+            .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+            .map_err(|e| MapTileError { msg: format!("CreateFence: {e}"), timed_out: false })?;
+        map.entry(dev_key).or_insert(MapQueue { queue, fence, next: 0 })
+    };
+    for &(res_tile, heap_tile, tile_count, heap_raw) in spans {
+        let hraw = heap_raw as *mut c_void;
+        let Some(heap) = ID3D12Heap::from_raw_borrowed(&hraw) else {
+            return Err(MapTileError { msg: format!("invalid mixed segment heap handle {heap_raw:#x}"), timed_out: false });
+        };
+        let coord = D3D12_TILED_RESOURCE_COORDINATE { X: res_tile, ..Default::default() };
+        let region = D3D12_TILE_REGION_SIZE { NumTiles: tile_count, UseBox: false.into(), ..Default::default() };
+        let flag = D3D12_TILE_RANGE_FLAG_NONE;
+        super::send_tile_mapping(&entry.queue, || {
+            entry.queue.UpdateTileMappings(
+                res,
+                1,
+                Some(&coord),
+                Some(&region),
+                heap,
+                1,
+                Some(&flag),
+                Some(&heap_tile),
+                Some(&tile_count),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            );
+        });
+    }
+    entry.next = entry.next.wrapping_add(1);
+    let val = entry.next;
+    entry.queue.Signal(&entry.fence, val).map_err(|e| MapTileError { msg: format!("Signal: {e}"), timed_out: false })?;
+    crate::gpu::fence::wait(&entry.fence, val, device, None, 2000).map_err(|e| MapTileError {
+        timed_out: matches!(e, crate::gpu::fence::FenceError::Timeout(_)),
+        msg: format!("tile mapping wait: {e}"),
+    })?;
+    Ok(())
+}
+
+/// Create and tile-map a reserved buffer across 2+ segments of a `mixed:` coherent window.
+/// Shared directly by `place_at_title_address` and the unit test so the full registration path
+/// (`console_buffer`, `BUFFER_DELTA`, `window_use::buffer`) is exercised verbatim.
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe fn place_spanning_buffer(
+    this: *mut c_void,
+    va: usize,
+    k: usize,
+    d: &D3D12_RESOURCE_DESC,
+    state: u32,
+    writable: bool,
+    spans: &[(u32, u32, u32, usize)],
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> Option<HRESULT> {
+    let start = va & !0xFFFF;
+    let delta = va - start;
+    let bytes = d.Width as usize;
+    let full_len = delta + bytes;
+    let mut rd = *d;
+    rd.Width = full_len as u64;
+    rd.Alignment = 0;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    // Reserved buffers only accept NONE or ALLOW_UNORDERED_ACCESS (strip console flags and ALLOW_CROSS_ADAPTER).
+    rd.Flags &= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if state & (D3D12_RESOURCE_STATE_UNORDERED_ACCESS.0 as u32 | D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32) != 0 {
+        rd.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    }
+    let hr = placing_uma_buffer(|| dev_create_reserved_resource(this, &rd as *const _ as usize, state as usize, 0, riid, ppv));
+    if hr < 0 || ppv.is_null() || (*ppv).is_null() {
+        crate::xlog_error!(
+            "D3D12.X: mixed-cut UMA buffer at {va:#x} ({bytes:#x} bytes, window {k}, {} segments) CreateReservedResource failed ({hr:#x}) – falling back to a resource of its own",
+            spans.len()
+        );
+        return None;
+    }
+    let mapped = (|| -> Result<(), MapTileError> {
+        let dev = ID3D12Device::from_raw_borrowed(&this).ok_or_else(|| MapTileError { msg: "invalid device handle".into(), timed_out: false })?;
+        let res = ID3D12Resource::from_raw_borrowed(&*ppv).ok_or_else(|| MapTileError { msg: "invalid reserved buffer handle".into(), timed_out: false })?;
+        map_mixed_buffer_tiles(dev, res, spans)
+    })();
+    if let Err(e) = mapped {
+        crate::xlog_error!(
+            "D3D12.X: mixed-cut UMA buffer at {va:#x} ({bytes:#x} bytes, window {k}, {} segments) tile mapping failed ({}) – falling back to a resource of its own",
+            spans.len(),
+            e.msg
+        );
+        let raw = *ppv;
+        *ppv = std::ptr::null_mut();
+        if !e.timed_out {
+            drop(ID3D12Resource::from_raw(raw));
+        }
+        return None;
+    }
+    crate::hle::kernelx::window_use::buffer(va, bytes, writable);
+    insert_uma_buffer(*ppv as usize, va, bytes, false);
+    if delta != 0 {
+        BUFFER_DELTA.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, delta as u64);
+    }
+    static SPANNING_N: AtomicU64 = AtomicU64::new(0);
+    let n = SPANNING_N.fetch_add(1, Ordering::Relaxed) + 1;
+    if n.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: mixed-cut UMA buffer at {va:#x} ({bytes:#x} bytes, window {k}, {} segments, delta {delta}) placed as reserved tile-mapped buffer (#{n})",
+            spans.len()
+        );
+    }
+    Some(hr)
+}
+
 /// A buffer the title places at its own address (CreatePlacedResourceX): at a placement
 /// boundary (64 KiB) in unified memory it is that memory, placed in the window's heap; the
-/// title's allocation stays the title's.
+/// title's allocation stays the title's. When a buffer crosses a `mixed:` coherent window's
+/// segment cut, it is backed by a reserved buffer whose 64 KiB tiles are mapped to each segment's
+/// heap (`uma_heaps_spanning`).
 pub(in crate::hle::d3d12x) unsafe fn place_at_title_address(this: *mut c_void, va: usize, desc: &[u8; 0x38], state: u32, clear: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
     let u = crate::gpu::uma::get()?;
     let mut d: D3D12_RESOURCE_DESC = std::ptr::read_unaligned(desc.as_ptr() as *const D3D12_RESOURCE_DESC);
     let bytes = d.Width as usize;
-    let (k, tiles) = title_buffer_window(u, va, bytes)?;
+    let Some((k, tiles)) = title_buffer_window(u, va, bytes) else {
+        if u.window_of(va).is_some_and(|wk| !u.is_sparse_window(wk) && !u.is_view_window(wk)) {
+            crate::xlog_error!(
+                "D3D12.X: coherent UMA buffer at {va:#x} ({bytes:#x} bytes) did not fit its window – falling back to a resource of its own"
+            );
+        }
+        return None;
+    };
     let base = u.window(k).0;
     // a placed PC buffer starts at 64 KiB: one at another address starts below it and UCL adds
     // the difference where PC methods take an offset into it (`buffer_delta`)
@@ -334,24 +478,36 @@ pub(in crate::hle::d3d12x) unsafe fn place_at_title_address(this: *mut c_void, v
         }
         return Some(hr);
     }
-    let (heap, heap_off) = uma_heap_for(k, start - base, delta + bytes)?;
     let writable = d.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-    if !u.shadowed() && !u.is_driver_window(k) {
-        d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+    let full_len = delta + bytes;
+    if let Some((heap, heap_off)) = uma_heap_for(k, start - base, full_len) {
+        if !u.shadowed() && !u.is_driver_window(k) {
+            d.Flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+        }
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Alignment = 0;
+        d.Width = full_len as u64;
+        let hr = placing_uma_buffer(|| dev_create_placed_resource(this, heap, heap_off, &d as *const _ as usize, state as usize, clear as usize, riid, ppv));
+        if hr < 0 || (*ppv).is_null() {
+            crate::xlog_error!(
+                "D3D12.X: coherent UMA buffer at {va:#x} ({bytes:#x} bytes, window {k}) CreatePlacedResource failed ({hr:#x}) – falling back to a resource of its own"
+            );
+            return None;
+        }
+        crate::hle::kernelx::window_use::buffer(va, bytes, writable);
+        insert_uma_buffer(*ppv as usize, va, bytes, false);
+        if delta != 0 {
+            BUFFER_DELTA.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, delta as u64);
+        }
+        return Some(hr);
     }
-    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    d.Alignment = 0;
-    d.Width = (delta + bytes) as u64;
-    let hr = placing_uma_buffer(|| dev_create_placed_resource(this, heap, heap_off, &d as *const _ as usize, state as usize, clear as usize, riid, ppv));
-    if hr < 0 || (*ppv).is_null() {
+    let Some(spans) = uma_heaps_spanning(k, start - base, full_len) else {
+        crate::xlog_error!(
+            "D3D12.X: coherent UMA buffer at {va:#x} ({bytes:#x} bytes, window {k}) has no covering heap segment(s) – falling back to a resource of its own"
+        );
         return None;
-    }
-    crate::hle::kernelx::window_use::buffer(va, bytes, writable);
-    insert_uma_buffer(*ppv as usize, va, bytes, false);
-    if delta != 0 {
-        BUFFER_DELTA.lock().unwrap().get_or_insert_with(HashMap::new).insert(*ppv as usize, delta as u64);
-    }
-    Some(hr)
+    };
+    place_spanning_buffer(this, va, k, &d, state, writable, &spans, riid, ppv)
 }
 
 /// buffers placed below their console address: resource → bytes before it

@@ -3025,6 +3025,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
                 }
                 return hr;
             }
+            // Note: place_at_title_address already logged xlog_error! once for coherent-window failures.
         }
     }
     if let Some(hr) = own_memory_if_larger_on_the_pc(this, heap, offset, desc, state, clear, riid, ppv) {

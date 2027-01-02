@@ -1852,7 +1852,23 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
             super::lut3d::created("CreatePlacedResourceX (a resource of its own: not kept in step)", *ppv, Some(&x), Some(va as usize), false, state);
         }
     }
-    if hr < 0 || once(&N, 4) {
+    if buffer {
+        let in_coherent = crate::gpu::uma::get()
+            .and_then(|u| u.window_of(va as usize).map(|k| !u.is_sparse_window(k) && !u.is_view_window(k)))
+            .unwrap_or(false);
+        if !in_coherent {
+            static OWN_OUTSIDE_N: AtomicU64 = AtomicU64::new(0);
+            let n = OWN_OUTSIDE_N.fetch_add(1, Ordering::Relaxed) + 1;
+            if hr < 0 || n.is_power_of_two() {
+                let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
+                crate::xlog_info!(
+                    "D3D12.X: CreatePlacedResourceX buffer outside coherent window at {va:#x} ({} bytes, flags {:#x}) – a resource of its own ({hr:#x}, #{n})",
+                    u64::from_le_bytes(x[0x10..0x18].try_into().unwrap()),
+                    w(0x30)
+                );
+            }
+        }
+    } else if hr < 0 || once(&N, 4) {
         let w = |o: usize| u32::from_le_bytes(x[o..o + 4].try_into().unwrap());
         crate::xlog_info!(
             "D3D12.X: CreatePlacedResourceX at {va:#x}: dimension {} {}x{} format {} flags {:#x} – a resource of its own ({hr:#x})",
