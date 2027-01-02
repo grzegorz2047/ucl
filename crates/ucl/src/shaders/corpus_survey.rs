@@ -147,6 +147,7 @@ impl Agg {
 pub(super) enum Input {
     Pack { data: Vec<u8>, records: Vec<pack::Record> },
     Files(Vec<PathBuf>),
+    Module { path: PathBuf, stamp: String, shaders: Vec<Vec<u8>> },
 }
 
 impl Input {
@@ -154,6 +155,7 @@ impl Input {
         match self {
             Input::Pack { records, .. } => records.len(),
             Input::Files(f) => f.len(),
+            Input::Module { shaders, .. } => shaders.len(),
         }
     }
 
@@ -161,6 +163,7 @@ impl Input {
     pub(super) fn get(&self, i: usize) -> (String, Option<Vec<u8>>) {
         match self {
             Input::Pack { data, records } => (format!("{} @{:#x}", records[i].name, records[i].offset), pack::inflate(data, &records[i])),
+            Input::Module { shaders, .. } => (format!("embedded compute {i}"), Some(shaders[i].clone())),
             Input::Files(f) => (f[i].display().to_string(), std::fs::read(&f[i]).ok()),
         }
     }

@@ -104,7 +104,7 @@ pub(crate) fn before_guest(boot: &Boot) -> Result<(), String> {
     }
     let history = crate::hle::d3d12x::gfx_records::path().try_exists().map_err(|e| e.to_string())?;
     if !corpus && !history && (boot.config.graphics.eq_ignore_ascii_case("null") ||
-        (!root.join("shaders.rpf").try_exists().map_err(|e| e.to_string())? && !root.join("shaders").is_dir())) {
+        (!crate::shaders::embedded_compute::enabled() && !root.join("shaders.rpf").try_exists().map_err(|e| e.to_string())? && !root.join("shaders").is_dir())) {
         return Ok(());
     }
     // (the shader records earlier runs of the title used go first and alone: the rest are built

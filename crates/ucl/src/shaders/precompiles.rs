@@ -235,6 +235,9 @@ pub(super) fn input_lpt_order(input: &Input, n: usize, only: Option<&str>) -> Ve
                 (stage_match, r.usize)
             })
             .collect(),
+        Input::Module { shaders, .. } => shaders[..n].iter()
+            .map(|blob| (only.is_some_and(|o| o.eq_ignore_ascii_case("cs")), blob.len()))
+            .collect(),
         Input::Files(files) => files[..n]
             .iter()
             .map(|path| {
@@ -289,12 +292,15 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
         p.waiting.store(n, Ordering::Relaxed);
     }
     let (pipeline_failed, fatal_io_errors) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let allow_fspx = std::env::var("UCL_PREPARE_FSPX").is_ok_and(|v| v.trim() == "1");
+    let allow_fspx = matches!(input, Input::Module { .. }) || std::env::var("UCL_PREPARE_FSPX").is_ok_and(|v| v.trim() == "1");
     let (fspx_seen, fspx_selected) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let fatal_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let matched: Mutex<std::collections::HashSet<u64>> = Mutex::new(Default::default());
     let pipeline_jobs: Mutex<Vec<PipelineJob>> = Mutex::new(Vec::new());
+    let module_indirect = (matches!(input, Input::Module { .. }) && pipelines.is_some())
+        .then(crate::hle::d3d12x::real::earlier_indirect_split_records);
+    let indirect = indirect.or(module_indirect.as_ref());
     let used_earlier = if pipelines.is_some() && startup.is_none() {
         crate::hle::d3d12x::pso_async::earlier_used_keys()
     } else {
@@ -432,7 +438,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                     record_done();
                     continue;
                 }
-                if startup.and_then(|p| p.only.as_ref()).is_some_and(|used| !used.contains(&crate::hle::d3d12x::real::shader_key(&blob))) {
+                if !matches!(input, Input::Module { .. }) && startup.and_then(|p| p.only.as_ref()).is_some_and(|used| !used.contains(&crate::hle::d3d12x::real::shader_key(&blob))) {
                     record_done();
                     continue;
                 }
@@ -833,6 +839,12 @@ mod fspx_precompile_tests {
         std::fs::write(base.join("complete"), "0 1").unwrap();
         let corpus = pso_corpus::discover(&root).unwrap().unwrap();
         let input = Input::Files(vec![file.clone()]);
+        let module = Input::Module { path: root.join("unused.dll"), stamp: String::new(), shaders: vec![blob.clone()] };
+        let module_coverage = ComputeCoverage::Published(&corpus, Mutex::default(), AtomicUsize::new(0));
+        precompile(&module, 1, 4, Some(false), Some("cs"), false, None, None, None,
+            std::time::Instant::now(), None, Some(&module_coverage), true).unwrap();
+        let ComputeCoverage::Published(_, seen, _) = module_coverage else { unreachable!() };
+        assert_eq!(seen.into_inner().unwrap().get(&0), Some(&key));
         let coverage = ComputeCoverage::Published(&corpus, Mutex::default(), AtomicUsize::new(0));
         // A matching staged source stops before translation, pipeline creation or any GPU call.
         let result = precompile(&input, 1, 4, Some(false), Some("cs"), false, None, None, None,
@@ -846,6 +858,99 @@ mod fspx_precompile_tests {
         result.unwrap();
         assert_eq!(observed.get(&0).copied(), (child == "1").then_some(key),
             "only opted-in FSPX records should reach compute coverage");
+    }
+
+    #[test]
+    fn embedded_compute_needs_a_complete_container_and_skips_duplicate_copies() {
+        let a = driver_compute();
+        let mut b = a.clone();
+        b[4] ^= 1;
+        let mut bytes = vec![1, 2, 3];
+        let mut bad = a.clone();
+        bad[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        bytes.extend_from_slice(&bad);
+        bytes.extend_from_slice(&a);
+        bytes.extend_from_slice(&a);
+        bytes.extend_from_slice(&b);
+        bytes.extend_from_slice(&b[..b.len() - 1]);
+        let records = embedded_compute::containers(&bytes).unwrap();
+        assert_eq!(records, [a.clone(), b]);
+        for i in 0..a.len() {
+            assert!(embedded_compute::containers(&a[..i]).unwrap().is_empty());
+        }
+        let mut invalid = a.clone();
+        invalid[44..48].copy_from_slice(b"XXXX");
+        assert!(embedded_compute::containers(&invalid).unwrap().is_empty());
+        let mut padded = a.clone();
+        padded.extend_from_slice(&[0; 8]);
+        let len = padded.len() as u32;
+        padded[24..28].copy_from_slice(&len.to_le_bytes());
+        assert!(embedded_compute::containers(&padded).unwrap().is_empty());
+        assert!(embedded_compute::containers(&bad.repeat(4097)).is_none());
+    }
+
+    #[test]
+    fn embedded_compute_worker_rechecks_the_module_before_using_coverage_indices() {
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("ucl-embedded-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let file = root.join("compute.DLL");
+        let blob = driver_compute();
+        let bytes = [b"prefix".as_slice(), &blob, b"suffix"].concat();
+        std::fs::write(&file, &bytes).unwrap();
+        std::fs::write(root.join("other.txt"), &bytes).unwrap();
+        let mut inputs = Vec::new();
+        assert!(embedded_compute::append(&root, &mut inputs, &AtomicBool::new(true), None).is_err());
+        assert!(inputs.is_empty());
+        embedded_compute::append(&root, &mut inputs, &AtomicBool::new(false), Some(&HashSet::new())).unwrap();
+        assert!(inputs.is_empty());
+        embedded_compute::append(&root, &mut inputs, &AtomicBool::new(false), None).unwrap();
+        assert_eq!(inputs.len(), 1);
+        let input = &inputs[0];
+        let mut cmd = std::process::Command::new("unused");
+        embedded_compute::mark(&mut cmd, input);
+        let stamp = cmd.get_envs().find(|(k, _)| *k == "UCL_PRECOMPILE_FSPX_MODULE").unwrap().1.unwrap().to_str().unwrap();
+        let worker = embedded_compute::reopen(&file, stamp).unwrap();
+        for suffix in ["", "11", "0", "x"] {
+            let bad = format!("{}/{suffix}", shader::fnv64(&bytes));
+            assert!(embedded_compute::reopen(&file, &bad).is_none());
+        }
+        assert_eq!(input.len(), 1);
+        assert_eq!(input_lpt_order(&worker, 1, Some("cs")), [0]);
+        assert_eq!(worker.get(0), input.get(0));
+        assert_eq!(worker.get(0).1.unwrap(), blob);
+        let key = crate::hle::d3d12x::real::shader_key(&blob);
+        assert_eq!(selected_keys(&blob, &HashSet::from([key])), [key]);
+        assert!(selected_keys(&blob, &HashSet::from([key ^ 2])).is_empty());
+        let mut changed = bytes.clone();
+        changed[0] ^= 1;
+        std::fs::write(&file, &changed).unwrap();
+        assert!(embedded_compute::reopen(&file, stamp).is_none());
+        embedded_compute::mark(&mut cmd, &Input::Files(vec![]));
+        assert!(cmd.get_envs().all(|(_, v)| v.is_none()));
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(root.join("other.txt")).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn embedded_compute_selection_freezes_conflicting_histories_in_record_order() {
+        let blobs: Vec<_> = (0..4).map(|i| {
+            let mut blob = driver_compute();
+            blob[4] = i;
+            blob
+        }).collect();
+        let keys: Vec<_> = blobs.iter().map(|b| pipeline_key(b)).collect();
+        let shaders = HashSet::from([keys[1]]);
+        let pipelines = HashSet::from([keys[3]]);
+        let used = embedded_compute::used(Some(&shaders), pipelines.clone());
+        let (tag, selected) = embedded_compute::select(blobs.clone(), used.as_ref(), 9);
+        assert_eq!(tag, "9/0101");
+        assert_eq!(selected, [blobs[1].clone(), blobs[3].clone()]);
+        let all = embedded_compute::used(None, pipelines);
+        assert_eq!(embedded_compute::select(blobs.clone(), all.as_ref(), 9).1, blobs);
+        let raw = HashSet::from([shader::fnv64(&blobs[2])]);
+        assert!(embedded_compute::select(blobs, Some(&raw), 9).1.is_empty());
     }
 
     #[test]

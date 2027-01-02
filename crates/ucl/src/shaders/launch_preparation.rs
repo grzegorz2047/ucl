@@ -90,6 +90,9 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     let summary = pso_corpus::summary(root)?;
     if let Some(corpus) = &summary {
         if warm_library::reuse(corpus, &progress.adapter, cache_only) {
+            if embedded_compute::enabled() {
+                crate::xlog_info!("Shader preparation: reusing the packaged library, skipping optional module search");
+            }
             let (graphics, compute) = corpus.counts();
             let total = graphics.checked_add(compute).ok_or("Pipeline corpus count overflow")?;
             progress.begin_corpus(total);
@@ -106,6 +109,9 @@ pub(crate) fn prepare_for_launch(root: &Path, progress: &LaunchPreparation) -> R
     let seconds = std::env::var("UCL_PREPARE_HISTORY_SECONDS").ok();
     if let Some(options) = history_manifest::launch_options(cutoff.as_deref(), seconds.as_deref())? {
         let mut inputs = title_inputs(root)?;
+        if embedded_compute::enabled() {
+            embedded_compute::append(root, &mut inputs, &progress.cancel, None)?;
+        }
         if inputs.is_empty() { return Err("No shader records are available for history preparation".into()) }
         let _ = open_preparation_device(&progress.adapter);
         let windows = recomp::pso::windows_for(crate::gpu::uma::configured_runtime_windows() as u32);
@@ -273,7 +279,11 @@ const fn should_open_preparation_device_eagerly(
 }
 
 fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Option<&pso_corpus::Corpus>, strict: bool) -> Result<(), String> {
-    let inputs = title_inputs(root)?;
+    let mut inputs = title_inputs(root)?;
+    if embedded_compute::enabled() {
+        let used = embedded_compute::used(progress.only.as_ref(), crate::hle::d3d12x::pso_async::earlier_used_keys());
+        embedded_compute::append(root, &mut inputs, &progress.cancel, used.as_ref())?;
+    }
     let pack = root.join("shaders.rpf");
     progress.total.store(inputs.iter().map(Input::len).sum(), Ordering::Relaxed);
     // Empty inputs can still have buildable graphics history with embedded shaders.
@@ -303,8 +313,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
                 // a pack: its stages here, its compute pipelines in worker processes (the driver builds
                 // about two pipelines at a time for one process, whatever the processors); when worker
                 // subprocesses are unavailable (--in-process or ERROR_NOT_SUPPORTED), build in-process.
-                let phase = if workers > 1 && !in_process_only() && matches!(input, Input::Pack { .. }) {
-                    let n = input.len();
+                let phase = if workers > 1 && !in_process_only() && matches!(input, Input::Pack { .. } | Input::Module { .. }) {
                     let done_before = progress.done.load(Ordering::Relaxed);
                     run_pack_worker_phases(
                         strict,
@@ -317,7 +326,7 @@ fn prepare_title_inputs(root: &Path, progress: &LaunchPreparation, corpus: Optio
                             if coverage.as_ref().is_some_and(ComputeCoverage::all_staged) {
                                 return Ok(PhaseSummary::default());
                             }
-                            pipelines_in_workers(&pack, windows, workers, n, progress, coverage.as_ref(), strict)
+                            pipelines_in_workers(&pack, windows, workers, input, progress, coverage.as_ref(), strict)
                         },
                         |strict| {
                             set_in_process_only(true);
