@@ -930,10 +930,23 @@ impl Chain {
         for i in 0..first_tail {
             let l = &self.levels[i];
             let whole = self.level_bytes(i);
-            let row = l.pitch.div_ceil(t.block_w).max(1);
             spans.clear();
+            let ranges = &ranges[ranges.partition_point(|r| r.1 <= whole.start)..];
+            let Some(&(lo, hi)) = ranges.first() else { continue };
+            if lo >= whole.end {
+                continue;
+            }
+            // Once the first intersection alone covers three quarters of the level, the
+            // row walk can only add blocks. Keep the same whole-level copy and skip the
+            // scratch rows, including when a single range covers several mip levels.
+            let covered = hi.min(whole.end).saturating_sub(lo.max(whole.start));
+            if covered != 0 && covered / t.block_bytes * 4 >= (whole.len() / t.block_bytes) * 3 {
+                out.push((i, Rect { x0: 0, y0: 0, x1: l.width, y1: l.height }));
+                continue;
+            }
+            let row = l.pitch.div_ceil(t.block_w).max(1);
             let mut blocks = 0;
-            for &(from, to) in &ranges[ranges.partition_point(|r| r.1 <= whole.start)..] {
+            for &(from, to) in ranges {
                 if from >= whole.end {
                     break;
                 }
