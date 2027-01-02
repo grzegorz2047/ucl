@@ -19,7 +19,7 @@ const MAX_PENDING_LEVEL_UNMAPS: usize = 4096;
 struct PinEntry {
     /// Active planned/recording/submitting upload guards holding this real resource key.
     active: u32,
-    /// Per-queue in-flight upload fences `(queue_key, fence, value)`.
+    /// Per-queue and per-timeline in-flight upload fences `(queue_key, fence, value)`.
     in_flight: Vec<(usize, ID3D12Fence, u64)>,
 }
 
@@ -127,8 +127,9 @@ fn finish_pin_in(
         let entry = g.get_or_insert_with(HashMap::new).entry(real_key).or_default();
         entry.active = entry.active.saturating_sub(1);
         let snap = entry.in_flight.clone();
-        if let Some(slot) = entry.in_flight.iter_mut().find(|(q, _, _)| *q == queue_key) {
-            slot.1 = fence;
+        // A queue address can be reused after teardown. The replacement fence starts
+        // a separate timeline, even for an upload into the same resource.
+        if let Some(slot) = entry.in_flight.iter_mut().find(|(q, f, _)| *q == queue_key && f.as_raw() == fence.as_raw()) {
             slot.2 = slot.2.max(value);
         } else {
             entry.in_flight.push((queue_key, fence, value));
@@ -136,24 +137,26 @@ fn finish_pin_in(
         snap
     };
     let mut drop_out = Vec::new();
-    let done: Vec<(usize, u64)> = prev_fences
+    let done: Vec<_> = prev_fences
         .into_iter()
         .filter_map(|(q, f, v)| {
             let c = completed(&f);
             let is_done = c != u64::MAX && c >= v;
+            let done = is_done.then_some((q, f.as_raw(), v));
             drop_out.push(f);
-            is_done.then_some((q, v))
+            done
         })
         .collect();
     if !done.is_empty() {
         let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = g.as_mut() {
             if let Some(entry) = map.get_mut(&real_key) {
-                for (q, v) in done {
+                // drop_out keeps each sampled fence alive until after cleanup.
+                for (q, fence, v) in done {
                     if let Some(pos) = entry
                         .in_flight
                         .iter()
-                        .position(|(eq, _, ev)| *eq == q && *ev <= v)
+                        .position(|(eq, ef, ev)| *eq == q && ef.as_raw() == fence && *ev <= v)
                     {
                         drop_out.push(entry.in_flight.swap_remove(pos).1);
                     }
@@ -195,7 +198,7 @@ fn is_busy_in(
     for (q, f, v) in snap {
         let c = completed(&f);
         if c != u64::MAX && c >= v {
-            done.push((q, v));
+            done.push((q, f.as_raw(), v));
         } else {
             still_busy = true;
         }
@@ -205,11 +208,12 @@ fn is_busy_in(
         let mut g = table.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(map) = g.as_mut() {
             if let Some(entry) = map.get_mut(&real_key) {
-                for (q, v) in done {
+                // drop_out keeps each sampled fence alive until after cleanup.
+                for (q, fence, v) in done {
                     if let Some(pos) = entry
                         .in_flight
                         .iter()
-                        .position(|(eq, _, ev)| *eq == q && *ev <= v)
+                        .position(|(eq, ef, ev)| *eq == q && ef.as_raw() == fence && *ev <= v)
                     {
                         drop_out.push(entry.in_flight.swap_remove(pos).1);
                     }
@@ -467,6 +471,71 @@ mod tests {
         unsafe { dev.GetResourceTiling(&reserved, Some(&mut tiles), None, None, None, 0, std::ptr::null_mut()) };
         assert!(tiles > 0);
         Some((dev, reserved, tiles))
+    }
+
+    #[test]
+    fn upload_pin_reused_queue_keeps_the_new_fence_on_submit() {
+        let Some((dev, _tex)) = test_tex() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for upload pin timeline test");
+            return;
+        };
+        let old: ID3D12Fence = unsafe { dev.CreateFence(19, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let new: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let table = Mutex::new(None);
+        let done = |f: &ID3D12Fence| unsafe { f.GetCompletedValue() };
+        pin_in(&table, 7);
+        drop(finish_pin_in(&table, 7, 42, old, 19, done));
+        pin_in(&table, 7);
+        drop(finish_pin_in(&table, 7, 42, new.clone(), 1, done));
+        assert!(is_busy_in(&table, 7, 0, done), "old completion retired a new upload");
+        unsafe { new.Signal(1) }.unwrap();
+        assert!(!is_busy_in(&table, 7, 0, done), "new fence inherited an old target");
+    }
+
+    #[test]
+    fn upload_pin_reused_queue_keeps_a_replacement_during_poll() {
+        let Some((dev, _tex)) = test_tex() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for upload pin timeline test");
+            return;
+        };
+        let old: ID3D12Fence = unsafe { dev.CreateFence(3, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let new: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let table = Mutex::new(None);
+        let done = |f: &ID3D12Fence| unsafe { f.GetCompletedValue() };
+        pin_in(&table, 7);
+        drop(finish_pin_in(&table, 7, 42, old, 3, done));
+        // Complete and retire the old fence between snapshot and cleanup. The replacement
+        // has exactly the same queue address and target, but a different timeline.
+        assert!(is_busy_in(&table, 7, 0, |f| {
+            assert!(!is_busy_in(&table, 7, 0, done));
+            pin_in(&table, 7);
+            drop(finish_pin_in(&table, 7, 42, new.clone(), 3, done));
+            done(f)
+        }), "stale poll retired a replacement");
+        unsafe { new.Signal(3) }.unwrap();
+        assert!(!is_busy_in(&table, 7, 0, done));
+    }
+
+    #[test]
+    fn upload_pin_reused_queue_waits_for_both_timelines_and_coalesces_one() {
+        let Some((dev, _tex)) = test_tex() else {
+            crate::gpu::recomp::runner::skip_test("no GPU for upload pin timeline test");
+            return;
+        };
+        let old: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let new: ID3D12Fence = unsafe { dev.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        let table = Mutex::new(None);
+        let done = |f: &ID3D12Fence| unsafe { f.GetCompletedValue() };
+        for (fence, value) in [(&old, 1), (&new, 5), (&new, 2)] {
+            pin_in(&table, 7);
+            drop(finish_pin_in(&table, 7, 42, fence.clone(), value, done));
+        }
+        assert_eq!(table.lock().unwrap().as_ref().unwrap()[&7].in_flight.len(), 2);
+        unsafe { new.Signal(5) }.unwrap();
+        assert!(is_busy_in(&table, 7, 0, done));
+        unsafe { old.Signal(1) }.unwrap();
+        assert!(!is_busy_in(&table, 7, 0, done));
+        assert!(table.lock().unwrap().as_ref().unwrap().is_empty());
     }
 
     #[test]
