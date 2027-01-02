@@ -231,6 +231,9 @@ impl Em {
         if matches!(self.opt.mode, Mode::Pixel(_)) {
             // lane reads within a quad see helper lanes (`rla`)
             h.push_str("#define UCL_PIXEL 1\n");
+            if !crate::gpu::dxil::kernel::ps_absent_lane_own_enabled() {
+                h.push_str("#define UCL_PS_ABSENT_LANE_ZERO 1\n");
+            }
         }
         h.push_str("RWByteAddressBuffer io : register(u0);\nRWByteAddressBuffer res : register(u1);\n");
         // compute work across workgroups (bottom-up BVH builds: atomics, then reading what

@@ -1044,6 +1044,18 @@ fn validate_batch_for_queue_turn(
     Ok(())
 }
 
+fn harvest_completed_unlocked<T, J>(
+    state: &Mutex<T>,
+    reclaim_fn: impl FnOnce(&mut T) -> Vec<J>,
+    give_back_fn: impl FnMut(J),
+) {
+    let done = {
+        let mut guard = state.lock().unwrap();
+        reclaim_fn(&mut guard)
+    };
+    done.into_iter().for_each(give_back_fn);
+}
+
 unsafe fn submit_prepared_on_queue_validated(
     dev: &ID3D12Device,
     queue: &ID3D12CommandQueue,
@@ -1051,8 +1063,17 @@ unsafe fn submit_prepared_on_queue_validated(
     validate_under_slot: Option<(u64, &[PlannedUploadItem])>,
 ) -> SubmitStep<(Vec<(usize, String)>, u64, Option<texture_upload::Sent>)> {
     let key = queue.as_raw() as usize;
-    let slot_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendSlot);
     let state = queue_upload_state(key);
+    // Harvest already-completed uploads on this queue and return them to `FREE` *before* taking
+    // the slot for submission so `give_back` drops `job.targets` outside the queue slot lock.
+    if IN_FLIGHT_JOBS.load(Ordering::Acquire) != 0 {
+        harvest_completed_unlocked(
+            &state,
+            |slot| slot.as_mut().map_or_else(Vec::new, |q| reclaim(q, u64::MAX, 0)),
+            |done_job| texture_upload::give_back(done_job),
+        );
+    }
+    let slot_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendSlot);
     let mut slot = state.lock().unwrap();
     drop(slot_time);
     if let Some((expected_gen, planned)) = validate_under_slot {
@@ -1534,4 +1555,32 @@ fn soft_backpressure_policy_and_wait_telemetry_counters() {
     assert!(should_emit_staging_telemetry(&last_ms, 1_200, true));
     assert!(!should_emit_staging_telemetry(&last_ms, 5_000, false));
     assert!(should_emit_staging_telemetry(&last_ms, 6_200, false));
+}
+
+#[test]
+fn harvest_completed_unlocked_drops_job_target_after_releasing_slot() {
+    struct Target<'a>(&'a Mutex<Vec<u64>>, bool);
+    impl Drop for Target<'_> {
+        fn drop(&mut self) {
+            if self.1 {
+                assert!(
+                    self.0.try_lock().is_ok(),
+                    "queue slot must be unlocked when a completed job's target is dropped"
+                );
+            }
+        }
+    }
+    let state = Mutex::new(vec![42u64]);
+    let mut dropped = 0usize;
+    harvest_completed_unlocked(
+        &state,
+        |q| q.drain(..).collect(),
+        |_job| {
+            let t = Target(&state, true);
+            drop(t);
+            dropped += 1;
+        },
+    );
+    assert_eq!(dropped, 1);
+    assert!(state.lock().unwrap().is_empty());
 }

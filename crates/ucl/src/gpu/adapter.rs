@@ -150,6 +150,16 @@ pub fn candidates(factory: &IDXGIFactory6, sel: &Selector) -> Vec<(IDXGIAdapter1
     hw.into_iter().enumerate().filter(|(i, _)| keep[*i]).map(|(_, a)| a).collect()
 }
 
+/// The hardware adapter a GPU test runs on: the first one `UCL_ADAPTER` allows, by default the
+/// high-performance one. None for `warp`, or when nothing matches.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn for_test(factory: &IDXGIFactory4) -> Option<IDXGIAdapter1> {
+    use windows::core::Interface;
+    let factory: IDXGIFactory6 = factory.cast().ok()?;
+    candidates(&factory, &Selector::from_env_or("auto")).into_iter().next().map(|(a, _)| a)
+}
+
 /// The feature levels a hardware adapter is asked for, in this order: 12_0 (the console's), then
 /// 11_0. vkd3d-proton on the PS5's RADV gives only 11_0 (tiled resources tier 1); without the
 /// second level that GPU was passed over for WARP – DXVK's dxgi hands out the same GPU as WARP

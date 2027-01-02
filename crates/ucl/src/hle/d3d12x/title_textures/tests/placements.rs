@@ -77,7 +77,7 @@ fn placed_title_textures_share_vram_and_preserve_pixels() {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED placed_title_textures_share_vram_and_preserve_pixels: no adapter");
             return;
         };
@@ -593,7 +593,7 @@ fn superseded_unmapped_target_skips_upload_then_uploads_whole_once_on_remap() {
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED superseded_unmapped_target: no adapter");
             return;
         };
@@ -794,7 +794,7 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
     use windows::Win32::Graphics::Dxgi::*;
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else {
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else {
             println!("SKIPPED superseded_uav_target: no adapter");
             return;
         };

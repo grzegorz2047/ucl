@@ -21,7 +21,7 @@ fn a_placed_texture_gets_the_pages_of_a_level_with_its_texels() {
     const NAME: &str = "a_placed_texture_gets_the_pages_of_a_level_with_its_texels";
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return println!("SKIPPED {NAME}: no adapter") };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (d.VendorId, d.DeviceId) == (0x1414, 0x8c)) {
             return println!("SKIPPED {NAME}: software adapter");
         }
@@ -401,7 +401,7 @@ fn a_gpu_written_texture_keeps_its_level_pages_over_zero_memory() {
     const NAME: &str = "a_gpu_written_texture_keeps_its_level_pages_over_zero_memory";
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return println!("SKIPPED {NAME}: no adapter") };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (d.VendorId, d.DeviceId) == (0x1414, 0x8c)) {
             return println!("SKIPPED {NAME}: software adapter");
         }
@@ -660,7 +660,7 @@ fn map_levels_checked_distinguishes_budget_refusal_from_mip_clamp_and_retries_up
 
     unsafe {
         let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("DXGI factory");
-        let Ok(adapter) = factory.EnumAdapters1(0) else { return println!("SKIPPED {NAME}: no adapter") };
+        let Some(adapter) = crate::gpu::adapter::for_test(&factory) else { return println!("SKIPPED {NAME}: no adapter") };
         if adapter.GetDesc1().is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (d.VendorId, d.DeviceId) == (0x1414, 0x8c)) {
             return println!("SKIPPED {NAME}: software adapter");
         }

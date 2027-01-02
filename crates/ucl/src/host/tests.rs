@@ -97,3 +97,22 @@ fn parse_zero_scan_mode_defaults_off_and_recognizes_window_and_full() {
         assert_eq!(parse_zero_scan_mode(full), ZeroScanMode::Full, "expected Full for {full:?}");
     }
 }
+
+#[test]
+fn parse_deferred_mem_census_defaults_off() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("bogus")] {
+        assert!(!parse_deferred_mem_census_env(off), "expected false for {off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("yes")] {
+        assert!(parse_deferred_mem_census_env(on), "expected true for {on:?}");
+    }
+}
+
+#[test]
+fn a_switch_this_program_does_not_read_is_unknown() {
+    assert!(KNOWN_SWITCHES.is_sorted());
+    let set = ["PATH", "UCL_NO_SUCH_SWITCH", "UCL_TILE_TELEMETRY", "UCL_A_TYPO"].map(str::to_owned);
+    assert_eq!(unknown_switches(set.into_iter()), ["UCL_A_TYPO", "UCL_NO_SUCH_SWITCH"]);
+    // (named by the list of cache-neutral settings only)
+    assert!(!KNOWN_SWITCHES.contains(&"UCL_X_SPIN"));
+}

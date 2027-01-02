@@ -219,7 +219,8 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
             "UCL_HUGE_PSO_WANTED_CONCURRENCY" | "UCL_PSO_DISK_CACHE_MIN_MS" | "UCL_PSO_DISK_CACHE_COMPUTE_MIN_MS" | "UCL_PREPARE_CACHE_ONLY" |
             "UCL_PREPARE_STRICT" | "UCL_PREPARE_GFX_CHUNK" | "UCL_PREPARE_COMPUTE_CHUNKS" |
             "UCL_GPU_WAIT_TIMEOUT_MS" | "UCL_WAIT_TIMEOUT_MS" | "UCL_DUMP_TARGETS" | "UCL_DUMP_AFTER_S" |
-            "UCL_THREAD_DUMP_AT" | "UCL_NETWORK" | "UCL_DRED" | "UCL_PLACE_RETIRE" | "UCL_PLACE_CHECK")
+            "UCL_THREAD_DUMP_AT" | "UCL_NETWORK" | "UCL_DRED" | "UCL_PLACE_RETIRE" | "UCL_PLACE_CHECK" |
+            "UCL_COPY_BARRIERS")
             // logging only: the trace family
             || name.starts_with("UCL_TRACE_") {
             continue;
@@ -311,6 +312,22 @@ fn keep_display_awake_is_cache_neutral() {
         let mut settings = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
         if let Some(value) = v {
             settings.push(("UCL_KEEP_DISPLAY_AWAKE".into(), value.into()));
+        }
+        settings
+    };
+    for mode in ["0", "1"] {
+        assert_eq!(warm_settings(vars(None)), warm_settings(vars(Some(mode))));
+        assert_eq!(legacy_warm_settings(vars(None)), legacy_warm_settings(vars(Some(mode))));
+    }
+}
+
+#[cfg(all(test, any(feature = "t-d3d12x-misc", feature = "t-core-host")))]
+#[test]
+fn copy_barriers_is_cache_neutral() {
+    let vars = |v: Option<&str>| {
+        let mut settings = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
+        if let Some(value) = v {
+            settings.push(("UCL_COPY_BARRIERS".into(), value.into()));
         }
         settings
     };

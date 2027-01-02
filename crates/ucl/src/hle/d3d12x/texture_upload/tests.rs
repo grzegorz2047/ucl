@@ -1300,3 +1300,81 @@ fn volume_upload_preserves_gaps_and_unmapped_mips() {
         }
     }
 }
+
+#[test]
+fn upload_oom_recovery_helper_rests_and_retries_when_memory_returns() {
+    use std::time::{Duration, Instant};
+
+    let mut rest = super::super::vram::OomRest::new();
+    let mut now = Instant::now();
+    let pass_len = Duration::from_millis(400);
+    let mut passes = 0u32;
+    let mut alloc_attempts = 0u32;
+
+    // 100 consecutive OOMs spaced 100 ms apart -> only bounded reclaim passes run.
+    for _ in 0..100 {
+        let res: Result<(), &str> = take_with_oom_recovery(
+            1 << 20,
+            2 << 20,
+            || {
+                alloc_attempts += 1;
+                Err("E_OUTOFMEMORY")
+            },
+            || 0,
+            |retry| {
+                if !rest.may_run(now) {
+                    return None;
+                }
+                passes += 1;
+                now += pass_len;
+                let r = retry();
+                rest.done(now, pass_len, r.is_ok());
+                Some(r)
+            },
+            |e| *e == "E_OUTOFMEMORY",
+        );
+        assert_eq!(res, Err("E_OUTOFMEMORY"));
+        now += Duration::from_millis(100);
+    }
+    assert!(passes <= 3, "expected <= 3 reclaim passes, got {passes}");
+    assert!(rest.skipped() >= 97);
+    assert_eq!(alloc_attempts, 100 + passes);
+
+    // While Upload is STILL resting, memory returns -> first driver try succeeds immediately.
+    assert!(!rest.may_run(now));
+    let mut ran_reclaim = false;
+    let ok_res: Result<&str, &str> = take_with_oom_recovery(
+        1 << 20,
+        2 << 20,
+        || Ok("buffer"),
+        || 0,
+        |_retry| {
+            ran_reclaim = true;
+            None
+        },
+        |e| *e == "E_OUTOFMEMORY",
+    );
+    assert_eq!(ok_res, Ok("buffer"));
+    assert!(!ran_reclaim);
+
+    // If idle buffers were freed, retry once before calling reclaim_and_retry.
+    let mut tries = 0u32;
+    let mut reclaimed = false;
+    let idle_res: Result<&str, &str> = take_with_oom_recovery(
+        2 << 20,
+        2 << 20,
+        || {
+            tries += 1;
+            if tries == 2 { Ok("from_idle") } else { Err("E_OUTOFMEMORY") }
+        },
+        || 4 << 20,
+        |_retry| {
+            reclaimed = true;
+            None
+        },
+        |e| *e == "E_OUTOFMEMORY",
+    );
+    assert_eq!(idle_res, Ok("from_idle"));
+    assert_eq!(tries, 2);
+    assert!(!reclaimed);
+}

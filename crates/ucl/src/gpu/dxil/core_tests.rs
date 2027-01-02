@@ -1714,3 +1714,522 @@ fn raw_buffer_oob_check_guards_32bit_wraparound() {
         assert!(uge >= 4, "expected wraparound icmp uge checks for load and atomic (got {uge}):\n{dis}");
     }
 }
+
+#[test]
+fn ps_rla_block_fallback_all_255_subsets_and_uniform_fallback() {
+    let sim = |live_mask: u32, use_block: bool, steps: [u32; 3], mirror: bool| -> Vec<u32> {
+        let mut vals = [0u32; 8];
+        for q in 0..8u32 {
+            if (live_mask >> q) & 1 != 0 {
+                vals[q as usize] = 1u32 << q;
+            }
+        }
+        // Build 32-lane live word (all 4 lanes of each live quad set).
+        let mut live_word = 0u32;
+        for q in 0..8u32 {
+            if (live_mask >> q) & 1 != 0 {
+                live_word |= 0xFu32 << (q * 4);
+            }
+        }
+        for s in steps {
+            let mut next = vals;
+            for q in 0..8u32 {
+                if (live_mask >> q) & 1 == 0 {
+                    continue;
+                }
+                let p = if mirror { q ^ (2 * s - 1) } else { q ^ s };
+                let r = if (live_mask >> p) & 1 != 0 {
+                    vals[p as usize]
+                } else if use_block {
+                    match super::lanes::ps_rla_block_fallback_lane(q * 4, p * 4, live_word) {
+                        Some(fb_lane) => vals[(fb_lane / 4) as usize],
+                        None => vals[q as usize],
+                    }
+                } else {
+                    vals[q as usize]
+                };
+                next[q as usize] = vals[q as usize] | r;
+            }
+            vals = next;
+        }
+        (0..8u32)
+            .filter(|&q| (live_mask >> q) & 1 != 0 && vals[q as usize] != live_mask)
+            .collect()
+    };
+
+    for (name, mirror) in [("xor", false), ("mirror", true)] {
+        let own_prefix_bad: Vec<u32> = (1..=8u32)
+            .filter(|&k| !sim((1u32 << k) - 1, false, [1, 2, 4], mirror).is_empty())
+            .collect();
+        let own_all_bad = (1u32..256)
+            .filter(|&m| !sim(m, false, [1, 2, 4], mirror).is_empty())
+            .count();
+        let blk_all_bad = (1u32..256)
+            .filter(|&m| !sim(m, true, [1, 2, 4], mirror).is_empty())
+            .count();
+        println!("quadsim {name}: own_prefix_bad={own_prefix_bad:?} own_all_bad={own_all_bad}/255 block_all_bad={blk_all_bad}/255");
+        assert_eq!(own_prefix_bad, vec![3, 5, 6, 7], "{name}: expected own rule to fail on 3,5,6,7");
+        assert_eq!(own_all_bad, 228, "{name}: expected own rule to fail on 228/255 subsets");
+        assert_eq!(blk_all_bad, 0, "{name}: block fallback must have 0/255 wrong subsets");
+    }
+
+    // A five-step reduction over 32 lanes:
+    //   1: l ^ 1
+    //   2: first lane of the other pair in the quad (2,2,0,0)
+    //   3: first lane of the neighbour quad (4,4,4,4,0,0,0,0)
+    //   4: mirror in the row (l ^ 15)
+    //   5: lane 0 of the other row (16.. / 0..)
+    let sim_five_steps = |live_mask: u32, use_block: bool| -> bool {
+        let mut live_word = 0u32;
+        let mut vals = [0u32; 32];
+        for q in 0..8u32 {
+            if (live_mask >> q) & 1 != 0 {
+                live_word |= 0xFu32 << (q * 4);
+                for i in 0..4u32 {
+                    vals[(q * 4 + i) as usize] = 1u32 << q;
+                }
+            }
+        }
+        let steps: [fn(u32) -> u32; 5] = [
+            |l| l ^ 1,
+            |l| (l & !3) | ((l & 2) ^ 2),
+            |l| (l & !7) | ((l & 4) ^ 4),
+            |l| l ^ 15,
+            |l| (l ^ 16) & 16,
+        ];
+        for step in steps {
+            let mut next = vals;
+            for l in 0..32u32 {
+                if (live_word >> l) & 1 == 0 {
+                    continue;
+                }
+                let p = step(l);
+                let r = if (live_word >> p) & 1 != 0 {
+                    vals[p as usize]
+                } else if use_block {
+                    match super::lanes::ps_rla_block_fallback_lane(l, p, live_word) {
+                        Some(fb) => vals[((fb & !3) | (p & 3)) as usize],
+                        None => vals[l as usize],
+                    }
+                } else {
+                    vals[l as usize]
+                };
+                next[l as usize] = vals[l as usize] | r;
+            }
+            vals = next;
+        }
+        (0..32u32).any(|l| (live_word >> l) & 1 != 0 && vals[l as usize] != live_mask)
+    };
+    let own_five_steps_bad = (1u32..256).filter(|&m| sim_five_steps(m, false)).count();
+    let blk_five_steps_bad = (1u32..256).filter(|&m| sim_five_steps(m, true)).count();
+    println!("quadsim five steps: own_all_bad={own_five_steps_bad}/255 block_all_bad={blk_five_steps_bad}/255");
+    assert_eq!(own_five_steps_bad, 221, "five steps: expected own rule to fail on 221/255 subsets");
+    assert_eq!(blk_five_steps_bad, 0, "five steps: block fallback must have 0/255 wrong subsets");
+
+    // Uniform absent-lane fallback: last live strictly below target, else first live in wave.
+    use super::lanes::ps_rla_uniform_fallback_lane as ufb;
+    assert_eq!(ufb(28, 0b0000_1111_0000_1111, 0), 11);
+    assert_eq!(ufb(0, 0b1111_0000, 0), 4);
+    assert_eq!(ufb(0, 0x0000_0F00, 0), 8);
+    assert_eq!(ufb(0, 0xFFFF_FFF0, 0), 4);
+    assert_eq!(ufb(10, 0b1111_0000_0000_0000, 0), 12);
+    assert_eq!(ufb(31, 0b0000_0001_0000_0000, 0), 8);
+    assert_eq!(ufb(32, 0b0000_0001_0000_0000, 0b0000_0001), 8);
+    assert_eq!(ufb(40, 0b0000_0001, 0b0000_0110), 34);
+    assert_eq!(ufb(2, 0, 0b0000_1100), 34);
+    assert_eq!(ufb(63, 0, 0b0000_1100), 35);
+}
+
+#[test]
+fn gpu_direct_ps_empty_quad_reduction_min_max_or() {
+    use crate::gpu::recomp::{dxc, runner, CsInterface, PsInterface, VsInterface};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT};
+
+    let (adapter, w32) = match (runner::adapter(), runner::wave32_supported(), dxc::location()) {
+        (Ok(a), Ok(true), Ok(_)) => (a, true),
+        (a, w, d) => {
+            runner::skip_test(if a.is_err() || w.is_err() {
+                "no GPU"
+            } else if d.is_err() {
+                "no DXC"
+            } else {
+                "no wave32 support"
+            });
+            return;
+        }
+    };
+    println!("adapter={adapter} wave32_supported={w32}");
+
+    let vs_code = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 256 + 5)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 8), ("VSRC1", 9), ("VSRC2", 10), ("VSRC3", 11)], None),
+    ]);
+    let vsi = VsInterface {
+        inputs: vec![sig("POSITION", 0, 0, 3, 0, 3), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        outputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        attr_base: 4,
+        params: None,
+    };
+
+    // Wave32 pixel shader performing whole-wave min/max/or over cross-quad ds_swizzle_b32
+    // (XOR 1, 2, 4, 8) + v_permlanex16_b32 (XOR 16) on strictly positive integer inputs.
+    // Matches real RDNA2 whole-wave reductions: widen EXEC to all-ones to seed helper-lane
+    // identities, restore live EXEC to load per-pixel values, widen EXEC again for the
+    // cross-lane reduction (so ds_swizzle_b32 does not zero inactive lanes), then restore
+    // EXEC and export (live_min, live_max, live_or, own_input).
+    let mut ps_insts: Vec<(&'static str, &'static str, Vec<(&'static str, u64)>, Option<u32>)> = vec![
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 0), ("SSRC0", 255)], Some(0x7654_3210)),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 1), ("SSRC0", 255)], Some(0xFEDC_BA98)),
+        ("S_OR_SAVEEXEC_B32", "ENC_SOP1", vec![("SDST", 2), ("SSRC0", 193)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 10), ("SRC0", 255)], Some(0x00FF_FFFF)),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 11), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 12), ("SRC0", 128)], None),
+        ("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 2)], None),
+        ("V_INTERP_P2_F32", "ENC_VINTRP", vec![("VDST", 4), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 0)], None),
+        ("V_CVT_U32_F32", "ENC_VOP1", vec![("VDST", 4), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 10), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 11), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", vec![("VDST", 12), ("SRC0", 256 + 4)], None),
+        ("S_OR_SAVEEXEC_B32", "ENC_SOP1", vec![("SDST", 2), ("SSRC0", 193)], None),
+    ];
+    for (acc, op) in [(10u64, "V_MIN_U32"), (11u64, "V_MAX_U32"), (12u64, "V_OR_B32")] {
+        for xor_hi in [0x04u64, 0x08, 0x10, 0x20] {
+            ps_insts.push(("DS_SWIZZLE_B32", "ENC_DS", vec![("VDST", 13), ("ADDR", acc), ("OFFSET0", 0x1F), ("OFFSET1", xor_hi)], None));
+            ps_insts.push((op, "ENC_VOP2", vec![("VDST", acc), ("SRC0", 256 + 13), ("VSRC1", acc)], None));
+        }
+        ps_insts.push(("V_PERMLANEX16_B32", "ENC_VOP3", vec![("VDST", 13), ("SRC0", 256 + acc), ("SRC1", 0), ("SRC2", 1), ("OP_SEL", 1)], None));
+        ps_insts.push((op, "ENC_VOP2", vec![("VDST", acc), ("SRC0", 256 + 13), ("VSRC1", acc)], None));
+    }
+    ps_insts.push(("S_MOV_B32", "ENC_SOP1", vec![("SDST", 126), ("SSRC0", 2)], None));
+    ps_insts.push(("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 14), ("SRC0", 256 + 10)], None));
+    ps_insts.push(("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 15), ("SRC0", 256 + 11)], None));
+    ps_insts.push(("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 16), ("SRC0", 256 + 12)], None));
+    ps_insts.push(("V_CVT_F32_U32", "ENC_VOP1", vec![("VDST", 17), ("SRC0", 256 + 4)], None));
+    ps_insts.push(("EXP", "ENC_EXP", vec![("TGT", 0), ("EN", 0xF), ("VSRC0", 14), ("VSRC1", 15), ("VSRC2", 16), ("VSRC3", 17), ("DONE", 1), ("VM", 1)], None));
+
+    let mut ps_code = Vec::new();
+    for (name, enc, fields, lit) in &ps_insts {
+        ps_code.extend(crate::gpu::rdna2::encode(name, enc, fields, *lit).unwrap());
+    }
+    let psi = PsInterface {
+        inputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+        input_ena: 0x2,
+        attrs: None,
+    };
+
+    // Read-only cross-quad add/xor census: min/max/or reports 9 xquad ops and 0 add/xor uses.
+    let ps_cfg = super::cfg::Cfg::build(&ps_code).unwrap();
+    assert_eq!(super::kernel::count_ps_cross_quad_add_xor(&ps_cfg.insts), (9, 0));
+    let add_xor_code = prog(&[
+        ("DS_SWIZZLE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 0x10)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 256 + 1), ("VSRC1", 0)], None),
+        ("DS_SWIZZLE_B32", "ENC_DS", &[("VDST", 1), ("ADDR", 0), ("OFFSET0", 0x1F), ("OFFSET1", 0x20)], None),
+        ("V_ADD_NC_U32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 256 + 1), ("VSRC1", 0)], None),
+        ("V_PERMLANEX16_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256 + 0), ("SRC1", 0), ("SRC2", 1), ("OP_SEL", 1)], None),
+        ("V_XOR_B32", "ENC_VOP2", &[("VDST", 0), ("SRC0", 256 + 1), ("VSRC1", 0)], None),
+    ]);
+    let add_xor_cfg = super::cfg::Cfg::build(&add_xor_code).unwrap();
+    assert_eq!(super::kernel::count_ps_cross_quad_add_xor(&add_xor_cfg.insts), (3, 3));
+
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dvs = super::kernel::translate_vertex(&vs_code, ko, &vsi).unwrap().dxil;
+    let dps_own = super::kernel::translate_pixel_with_absent_lane(&ps_code, ko, &psi, 0, false, true).unwrap().dxil;
+    let dps_legacy = super::kernel::translate_pixel_with_absent_lane(&ps_code, ko, &psi, 0, false, false).unwrap().dxil;
+    super::validate::validate(&dps_own).expect("absent_lane_own=true validates");
+    super::validate::validate(&dps_legacy).expect("absent_lane_own=false validates");
+    assert_ne!(dps_own, dps_legacy, "absent_lane_own toggle must alter PS DXIL");
+
+    let hps_src = crate::gpu::recomp::translate(
+        &ps_code,
+        &crate::gpu::recomp::Options { mode: crate::gpu::recomp::Mode::Pixel(psi.clone()), wave64: false, ..Default::default() },
+    )
+    .expect("HLSL translation succeeds")
+    .hlsl;
+    assert!(!hps_src.contains("#define UCL_PS_ABSENT_LANE_ZERO"), "default HLSL must use block fallback");
+    let hps_own = dxc::compile(&hps_src, "main", "ps_6_6", &[]).expect("HLSL PS compiles with DXC");
+    let hps_zero_src = hps_src.replacen("#define UCL_PIXEL 1\n", "#define UCL_PIXEL 1\n#define UCL_PS_ABSENT_LANE_ZERO 1\n", 1);
+    assert!(hps_zero_src.contains("#define UCL_PS_ABSENT_LANE_ZERO 1"));
+    let hps_zero = dxc::compile(&hps_zero_src, "main", "ps_6_6", &[]).expect("HLSL zero-fallback PS compiles");
+
+    // Tiny probe PS to report the actual hardware PS wave size and live mask per strip.
+    // Split lv.x into two exact 16-bit floats (avoids f32 mantissa rounding at k=7 and NaN at k=8).
+    let probe_ps = dxc::compile(
+        "float4 main(float4 p : SV_Position) : SV_Target {\n\
+             uint4 lv = WaveActiveBallot(true);\n\
+             return float4((float)WaveGetLaneCount(), (float)(lv.x & 0xFFFFu), (float)(lv.x >> 16), 1.0);\n\
+         }\n",
+        "main",
+        "ps_6_6",
+        &[],
+    )
+    .unwrap();
+    let probe_vs = dxc::compile(
+        "float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.5, 1.0); }\n",
+        "main",
+        "vs_6_6",
+        &[],
+    )
+    .unwrap();
+
+    // Compute shaders ignore ps_absent_lane_own and stay byte-for-byte identical.
+    let cs_code = prog(&[
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256), ("SRC1", 128 + 3)], None),
+        ("S_ENDPGM", "ENC_SOPP", &[], None),
+    ]);
+    let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 0, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
+    let cs_on = super::kernel::translate_entry_rodata_ps_with_absent_lane(&cs_code, ko, super::kernel::Entry::Compute(cs.clone()), &[], 0, false, true).unwrap().dxil;
+    let cs_off = super::kernel::translate_entry_rodata_ps_with_absent_lane(&cs_code, ko, super::kernel::Entry::Compute(cs), &[], 0, false, false).unwrap().dxil;
+    assert_eq!(cs_on, cs_off, "compute shader DXIL must remain byte-for-byte identical");
+
+    let layout = [
+        runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 },
+        runner::VertexElement { semantic: "COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 8 },
+    ];
+    let probe_layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    let size = 16u32;
+    let strip_verts = |k: u32| -> Vec<f32> {
+        let w = (2 * k) as f32;
+        let h = 2.0f32;
+        let pt = |x: f32, y: f32| {
+            let nx = (x / size as f32) * 2.0 - 1.0;
+            let ny = 1.0 - (y / size as f32) * 2.0;
+            // +0.5 guards V_CVT_U32_F32 truncation (e.g. 21.99999 -> 21) at pixel centers.
+            let c = 17.5 + (x - 0.5) * 5.0 + (y - 0.5) * 97.0;
+            [nx, ny, c, 0.0, 0.0, 1.0]
+        };
+        // Single triangle clipped by viewport edges to exactly k whole quads:
+        // right angle at (2k, 2), other corners far outside top-left.
+        [pt(w, h), pt(-64.0, h), pt(w, -64.0)].into_iter().flatten().collect()
+    };
+
+    for k in 1..=8u32 {
+        let verts = strip_verts(k);
+        let pverts: Vec<f32> = verts.chunks_exact(6).flat_map(|v| [v[0], v[1]]).collect();
+        let ppx = runner::draw(&probe_vs, &probe_ps, &probe_layout, &pverts, 8, &[], &[], size, [-1.0; 4]).unwrap();
+        let pdrawn: Vec<[f32; 4]> = ppx.into_iter().filter(|p| p[3] >= 0.0).collect();
+        let ws = pdrawn[0][0] as u32;
+        let live_mask = (pdrawn[0][1] as u32) | ((pdrawn[0][2] as u32) << 16);
+        println!("strip k={k} quads: drawn={} ps_wave_size={ws} live_mask=0x{live_mask:08x} popcount={}", pdrawn.len(), live_mask.count_ones());
+        assert!(ws >= 32, "expected PS wave size >= 32, got {ws}");
+        assert_eq!(pdrawn.len(), (4 * k) as usize, "strip k={k} should rasterize exactly 4*k pixels");
+        assert_eq!(live_mask.count_ones(), 4 * k, "strip k={k} single-triangle wave must have exactly 4*k live lanes");
+        if k < 8 {
+            assert_ne!(live_mask, u32::MAX, "strip k={k} must have absent quads in wave32");
+        }
+        for (path_label, ps_dxil) in [("direct", &dps_own), ("hlsl", &hps_own)] {
+            let px = runner::draw(&dvs, ps_dxil, &layout, &verts, 24, &[], &[], size, [-1.0; 4]).unwrap();
+            let drawn: Vec<[f32; 4]> = px.into_iter().filter(|p| p[3] >= 0.0).collect();
+            assert_eq!(drawn.len(), (4 * k) as usize, "{path_label}/k={k}: unexpected live pixel count");
+            let live_vals: Vec<u32> = drawn.iter().map(|p| p[3] as u32).collect();
+            let want_min = *live_vals.iter().min().unwrap();
+            let want_max = *live_vals.iter().max().unwrap();
+            let want_or = live_vals.iter().copied().fold(0u32, |a, b| a | b);
+            assert!(want_min > 0);
+            for (i, p) in drawn.iter().enumerate() {
+                assert_eq!(
+                    [p[0] as u32, p[1] as u32, p[2] as u32],
+                    [want_min, want_max, want_or],
+                    "{path_label}/k={k} pixel #{i} (v={}): got {p:?}, want ({want_min}, {want_max}, {want_or})",
+                    p[3]
+                );
+            }
+        }
+    }
+
+    // Counter-check: both legacy unguarded direct DXIL and HLSL zero-fallback MUST produce at
+    // least one wrong pixel on this adapter across k = 1..=7.
+    for (label, bad_ps) in [("dps_legacy", &dps_legacy), ("hps_zero", &hps_zero)] {
+        let mut mismatch: Option<String> = None;
+        for k in 1..=7u32 {
+            let verts = strip_verts(k);
+            let px = runner::draw(&dvs, bad_ps, &layout, &verts, 24, &[], &[], size, [-1.0; 4]).unwrap();
+            let drawn: Vec<[f32; 4]> = px.into_iter().filter(|p| p[3] >= 0.0).collect();
+            let live_vals: Vec<u32> = drawn.iter().map(|p| p[3] as u32).collect();
+            let want = [
+                *live_vals.iter().min().unwrap(),
+                *live_vals.iter().max().unwrap(),
+                live_vals.iter().copied().fold(0u32, |a, b| a | b),
+            ];
+            if let Some((i, p)) = drawn.iter().enumerate().find(|(_, p)| [p[0] as u32, p[1] as u32, p[2] as u32] != want) {
+                mismatch = Some(format!("{label} FAILED as expected at k={k} pixel #{i}: got {:?} want {want:?}", [p[0] as u32, p[1] as u32, p[2] as u32]));
+                break;
+            }
+        }
+        let msg = mismatch.unwrap_or_else(|| panic!("counter-check {label} unexpectedly passed all k=1..=7 on {adapter}!"));
+        println!("{msg}");
+    }
+}
+
+#[test]
+fn gpu_ps_readlane_from_absent_lane_is_uniform_across_pixels() {
+    use crate::gpu::recomp::{dxc, runner, translate, Mode, Options, PsInterface, VsInterface};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32G32_FLOAT};
+
+    let adapter = match (runner::adapter(), runner::wave32_supported(), dxc::location()) {
+        (Ok(a), Ok(true), Ok(_)) => a,
+        _ => {
+            runner::skip_test("no GPU/wave32/DXC");
+            return;
+        }
+    };
+    println!("uniform readlane test adapter={adapter}");
+
+    let vs_code = prog(&[
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 0), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 1), ("SRC0", 256 + 5)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 128)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 3), ("SRC0", 242)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 12), ("EN", 0xF), ("VSRC0", 0), ("VSRC1", 1), ("VSRC2", 2), ("VSRC3", 3), ("DONE", 1)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 32), ("EN", 0xF), ("VSRC0", 8), ("VSRC1", 9), ("VSRC2", 10), ("VSRC3", 11)], None),
+    ]);
+    let vsi = VsInterface {
+        inputs: vec![sig("POSITION", 0, 0, 3, 0, 3), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        outputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        attr_base: 4,
+        params: None,
+    };
+
+    // Wave32 PS: each pixel computes a distinct positive integer v4, then reads absent lane 28
+    // into scalar s1 and exports (s1, 0, 0, v4). Every pixel must see the exact same scalar s1
+    // equal to the last live lane below 28.
+    let ps_code = prog(&[
+        ("V_INTERP_P2_F32", "ENC_VINTRP", &[("VDST", 4), ("VSRC", 1), ("ATTR", 0), ("ATTRCHAN", 0)], None),
+        ("V_CVT_U32_F32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 256 + 4)], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256 + 4), ("SRC1", 128 + 28)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 10), ("SRC0", 256 + 10)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 11), ("SRC0", 256 + 4)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 12), ("SRC0", 128)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 10), ("VSRC1", 12), ("VSRC2", 12), ("VSRC3", 11), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let psi = PsInterface {
+        inputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF), sig("COLOR", 0, 0, 3, 1, 0xF)],
+        outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+        input_ena: 0x2,
+        attrs: None,
+    };
+
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let dvs = super::kernel::translate_vertex(&vs_code, ko, &vsi).unwrap().dxil;
+    let dps = super::kernel::translate_pixel_with_absent_lane(&ps_code, ko, &psi, 0, false, true).unwrap().dxil;
+    super::validate::validate(&dps).expect("uniform readlane PS DXIL validates");
+
+    let hps_src = translate(&ps_code, &Options { mode: Mode::Pixel(psi), wave64: false, ..Default::default() })
+        .expect("HLSL uniform readlane translates")
+        .hlsl;
+    assert!(hps_src.contains("rla_uniform("), "HLSL pixel v_readlane must use rla_uniform()");
+    let hps = dxc::compile(&hps_src, "main", "ps_6_6", &[]).expect("HLSL uniform readlane compiles");
+
+    let probe_ps = dxc::compile(
+        "float4 main(float4 p : SV_Position) : SV_Target {\n\
+             return float4((float)WaveGetLaneIndex(), p.x, p.y, 1.0);\n\
+         }\n",
+        "main",
+        "ps_6_6",
+        &[],
+    )
+    .unwrap();
+    let probe_vs = dxc::compile(
+        "float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.5, 1.0); }\n",
+        "main",
+        "vs_6_6",
+        &[],
+    )
+    .unwrap();
+
+    let layout = [
+        runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 },
+        runner::VertexElement { semantic: "COLOR", index: 0, format: DXGI_FORMAT_R32G32B32A32_FLOAT, offset: 8 },
+    ];
+    let probe_layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    let size = 16u32;
+    for k in [1u32, 2, 3, 5] {
+        let w = (2 * k) as f32;
+        let h = 2.0f32;
+        let pt = |x: f32, y: f32| {
+            let nx = (x / size as f32) * 2.0 - 1.0;
+            let ny = 1.0 - (y / size as f32) * 2.0;
+            // +0.5 guards V_CVT_U32_F32 truncation.
+            let c = 17.5 + (x - 0.5) * 5.0 + (y - 0.5) * 97.0;
+            [nx, ny, c, 0.0, 0.0, 1.0]
+        };
+        let verts: Vec<f32> = [pt(w, h), pt(-64.0, h), pt(w, -64.0)].into_iter().flatten().collect();
+        let pverts: Vec<f32> = verts.chunks_exact(6).flat_map(|v| [v[0], v[1]]).collect();
+        let ppx = runner::draw(&probe_vs, &probe_ps, &probe_layout, &pverts, 8, &[], &[], size, [-1.0; 4]).unwrap();
+        let (max_lane, last_x, last_y) = ppx
+            .into_iter()
+            .filter(|p| p[3] >= 0.0)
+            .map(|p| (p[0] as u32, p[1].floor() as u32, p[2].floor() as u32))
+            .max_by_key(|t| t.0)
+            .unwrap();
+        let want = 17 + last_x * 5 + last_y * 97;
+        assert!(max_lane < 28, "k={k}: expected lane 28 absent, max_lane={max_lane}");
+        for (path_label, ps_dxil) in [("direct", &dps), ("hlsl", &hps)] {
+            let px = runner::draw(&dvs, ps_dxil, &layout, &verts, 24, &[], &[], size, [-1.0; 4]).unwrap();
+            let drawn: Vec<[f32; 4]> = px.into_iter().filter(|p| p[3] >= 0.0).collect();
+            assert_eq!(drawn.len(), (4 * k) as usize);
+            let first = drawn[0][0] as u32;
+            for (i, p) in drawn.iter().enumerate() {
+                assert_eq!(p[0] as u32, first, "{path_label}/k={k} pixel #{i} diverged: got {}, first {first}", p[0]);
+                assert_eq!(p[0] as u32, want, "{path_label}/k={k} pixel #{i}: got {}, want last-live-below-28 value {want} (lane {max_lane} at ({last_x},{last_y}))", p[0]);
+            }
+        }
+        println!("uniform readlane k={k}: all {} px got scalar {want} (last live lane {max_lane} at ({last_x},{last_y}))", 4 * k);
+    }
+}
+
+#[test]
+fn ps_writelane_readlane_spill_survives_unlaunched_lane() {
+    use crate::gpu::recomp::{dxc, runner, translate, Mode, Options, PsInterface};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32_FLOAT;
+
+    // Spill constant 0x1234 into lane 20 of v9 and read it back.
+    let ps_code = prog(&[
+        ("S_MOV_B32", "ENC_SOP1", &[("SDST", 0), ("SSRC0", 255)], Some(0x1234)),
+        ("V_WRITELANE_B32", "ENC_VOP3", &[("VDST", 9), ("SRC0", 0), ("SRC1", 128 + 20)], None),
+        ("V_READLANE_B32", "ENC_VOP3", &[("VDST", 1), ("SRC0", 256 + 9), ("SRC1", 128 + 20)], None),
+        ("V_MOV_B32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 1)], None),
+        ("V_CVT_F32_U32", "ENC_VOP1", &[("VDST", 4), ("SRC0", 256 + 4)], None),
+        ("EXP", "ENC_EXP", &[("TGT", 0), ("EN", 0xF), ("VSRC0", 4), ("VSRC1", 4), ("VSRC2", 4), ("VSRC3", 4), ("DONE", 1), ("VM", 1)], None),
+    ]);
+    let psi = PsInterface {
+        inputs: vec![sig("SV_Position", 0, 1, 3, 0, 0xF)],
+        outputs: vec![sig("SV_Target", 0, 64, 3, 0, 0xF)],
+        input_ena: 0,
+        attrs: None,
+    };
+
+    // Direct translator rejects graphics v_writelane spills so they stay on the HLSL scalar shadow path.
+    let ko = KernelOptions { wave64: false, split: false, mem_windows: 1, sampler_base: 0 };
+    let direct_err = super::kernel::translate_pixel(&ps_code, ko, &psi).err().expect("direct translator must hand v_writelane spill to HLSL");
+    assert!(direct_err.contains("graphics v_writelane spill needs the HLSL path"), "unexpected error: {direct_err}");
+
+    let hlsl = translate(&ps_code, &Options { mode: Mode::Pixel(psi), wave64: false, ..Default::default() })
+        .expect("HLSL translation succeeds")
+        .hlsl;
+    assert!(hlsl.contains("ucl_sh9_20"), "expected scalar shadow variable ucl_sh9_20 in HLSL:\n{hlsl}");
+
+    match (runner::adapter(), runner::wave32_supported(), dxc::location()) {
+        (Ok(_), Ok(true), Ok(_)) => {}
+        _ => {
+            runner::skip_test("no GPU/wave32/DXC");
+            return;
+        }
+    }
+    let vs = dxc::compile("float4 main(float2 p : POSITION) : SV_Position { return float4(p, 0.5, 1.0); }\n", "main", "vs_6_6", &[]).unwrap();
+    let ps = dxc::compile(&hlsl, "main", "ps_6_6", &[]).unwrap();
+    let layout = [runner::VertexElement { semantic: "POSITION", index: 0, format: DXGI_FORMAT_R32G32_FLOAT, offset: 0 }];
+    // Tiny 1-quad triangle so lane 20 is guaranteed unlaunched.
+    let tri = [-1.0f32, 1.0, -0.5, 1.0, -1.0, 0.5];
+    let px = runner::draw(&vs, &ps, &layout, &tri, 8, &[], &[], 8, [-1.0; 4]).unwrap();
+    let drawn: Vec<[f32; 4]> = px.into_iter().filter(|p| p[0] >= 0.0).collect();
+    assert!(!drawn.is_empty() && drawn.len() <= 4, "expected 1 live quad, got {} pixels", drawn.len());
+    for (i, p) in drawn.iter().enumerate() {
+        assert_eq!(p[0] as u32, 0x1234, "pixel #{i} lost v_writelane spill from unlaunched lane 20: {p:?}");
+    }
+}

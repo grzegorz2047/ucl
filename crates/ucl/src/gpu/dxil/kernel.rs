@@ -97,7 +97,64 @@ pub struct Kernel {
 pub use super::module::split::DispatchChain;
 
 pub fn dispatch_piece_limit() -> usize {
+    #[cfg(test)]
+    if let Some(lim) = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.get()) {
+        return lim;
+    }
     std::env::var("UCL_DIRECT_SPLIT_INSTRUCTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(12_500)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISPATCH_PIECE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestDispatchPieceLimitGuard {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl Drop for TestDispatchPieceLimitGuard {
+    fn drop(&mut self) {
+        TEST_DISPATCH_PIECE_LIMIT.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_dispatch_piece_limit_for_test(limit: usize) -> TestDispatchPieceLimitGuard {
+    let prev = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.replace(Some(limit)));
+    TestDispatchPieceLimitGuard { prev }
+}
+
+thread_local! {
+    static FORCE_DISABLE_BYTE_STORE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ForceDisableByteStoreCheckGuard {
+    prev: bool,
+}
+
+impl Drop for ForceDisableByteStoreCheckGuard {
+    fn drop(&mut self) {
+        FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.set(self.prev));
+    }
+}
+
+fn force_disable_byte_store_check() -> ForceDisableByteStoreCheckGuard {
+    let prev = FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.replace(true));
+    ForceDisableByteStoreCheckGuard { prev }
+}
+
+static BYTE_STORE_CHECK_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BYTE_STORE_CHECK_SPLIT_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(programs_kept_checked, programs_reverted_because_of_pieces)` for `UCL_BYTE_STORE_CHECK=1`.
+pub(crate) fn byte_store_check_stats() -> (u64, u64) {
+    (
+        BYTE_STORE_CHECK_USED.load(std::sync::atomic::Ordering::Relaxed),
+        BYTE_STORE_CHECK_SPLIT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// `UCL_DIRECT_COMPACT`: `1` forces the compact form, `0` forbids it, unset uses automatic selection.
@@ -171,6 +228,81 @@ pub fn exact_rcp_enabled() -> bool {
     super::lower_valu::exact_rcp_enabled()
 }
 
+/// Whether pixel-shader `rla` keeps the reading lane's own value `v` (and in-range wave read
+/// indices) when a partner quad has no live lanes. Default `true`; set `UCL_PS_ABSENT_LANE_OWN=0`
+/// to restore the legacy unguarded behavior for side-by-side comparisons.
+pub fn ps_absent_lane_own_enabled() -> bool {
+    std::env::var("UCL_PS_ABSENT_LANE_OWN").map_or(true, |v| v.trim() != "0")
+}
+
+/// Read-only census for pixel shaders: counts cross-quad lane reads (`ds_swizzle_b32` crossing
+/// quad boundaries, `v_permlane*16_b32`, `ds_*permute_b32`) and `v_add_*` / `v_xor_*` ops
+/// consuming their result registers (potential multi-step add/xor merges that would want `0`
+/// instead of own-`v` on empty quads; see `ps_rla_block_fallback_lane`). Zero DXIL impact.
+pub(crate) fn count_ps_cross_quad_add_xor(insts: &[Decoded]) -> (usize, usize) {
+    let mut xquad_dst: HashSet<u64> = HashSet::new();
+    let mut xquad = 0usize;
+    let mut add_xor_uses = 0usize;
+    for d in insts {
+        let name = d.inst.name;
+        let is_xquad = match name {
+            "DS_SWIZZLE_B32" => {
+                let o0 = crate::gpu::rdna2::field_value(d.enc, &d.words, "OFFSET0").unwrap_or(0);
+                let o1 = crate::gpu::rdna2::field_value(d.enc, &d.words, "OFFSET1").unwrap_or(0);
+                let off16 = (o0 | (o1 << 8)) as u32;
+                if off16 >= 0xC000 {
+                    true
+                } else if off16 & 0x8000 != 0 {
+                    false
+                } else {
+                    let and_m = off16 & 0x1F;
+                    let or_m = (off16 >> 5) & 0x1F;
+                    let xor_m = (off16 >> 10) & 0x1F;
+                    (xor_m & 0x1C) != 0 || (or_m & 0x1C) != 0 || (and_m & 0x1C) != 0x1C
+                }
+            }
+            "V_PERMLANE16_B32" | "V_PERMLANEX16_B32" | "DS_BPERMUTE_B32" | "DS_PERMUTE_B32" => true,
+            _ => false,
+        };
+        let (vr, vw) = crate::gpu::rdna2::vgpr_uses(d);
+        if is_xquad {
+            xquad += 1;
+            for r in vw {
+                if r < 256 {
+                    xquad_dst.insert(r);
+                }
+            }
+            continue;
+        }
+        let is_add_xor = matches!(
+            name,
+            "V_ADD_NC_U32"
+                | "V_ADD_NC_I32"
+                | "V_ADD_CO_U32"
+                | "V_ADD_CO_CI_U32"
+                | "V_ADD_U32"
+                | "V_ADD_I32"
+                | "V_ADD_F32"
+                | "V_ADD_F16"
+                | "V_ADD3_U32"
+                | "V_XOR_B32"
+        );
+        if is_add_xor && vr.iter().any(|r| xquad_dst.contains(r)) {
+            add_xor_uses += 1;
+            for r in vw {
+                if r < 256 {
+                    xquad_dst.insert(r);
+                }
+            }
+        } else {
+            for r in vw {
+                xquad_dst.remove(&r);
+            }
+        }
+    }
+    (xquad, add_xor_uses)
+}
+
 /// `translate_full` in the compact form (`compact = true`) or the plain one.
 #[cfg(test)]
 pub fn translate_full_as(code: &[u8], o: KernelOptions, compact: bool) -> Result<Kernel, String> {
@@ -210,6 +342,7 @@ pub fn translate_direct_mesh_rodata(
         rodata.to_vec(),
         0,
         false,
+        true,
     )
 }
 
@@ -242,7 +375,29 @@ pub fn translate_pixel_with(
     ps_rt32_mask: u8,
     ps_quad_sample_mask: bool,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Pixel(ps.clone()), None, None, Vec::new(), ps_rt32_mask, ps_quad_sample_mask)
+    translate_pixel_with_absent_lane(code, o, ps, ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own_enabled())
+}
+
+/// `translate_pixel_with` with an explicit `ps_absent_lane_own` toggle (for tests and A/B runs).
+pub fn translate_pixel_with_absent_lane(
+    code: &[u8],
+    o: KernelOptions,
+    ps: &PsInterface,
+    ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
+    ps_absent_lane_own: bool,
+) -> Result<Kernel, String> {
+    translate_entry_with(
+        code,
+        o,
+        Entry::Pixel(ps.clone()),
+        None,
+        None,
+        Vec::new(),
+        ps_rt32_mask,
+        ps_quad_sample_mask,
+        ps_absent_lane_own,
+    )
 }
 
 /// A geometry-mode (ES+GS) program: the compute pass that writes one mesh record per
@@ -599,7 +754,7 @@ pub fn translate_compute(code: &[u8], o: KernelOptions, cs: &CsInterface) -> Res
 
 /// `translate_compute` with the constant data after the program (`translate_entry_rodata`).
 pub fn translate_compute_rodata(code: &[u8], o: KernelOptions, cs: &CsInterface, rodata: &[(u32, Vec<u32>)]) -> Result<Kernel, String> {
-    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0, false)
+    translate_entry_with(code, o, Entry::Compute(cs.clone()), compact_mode(), None, rodata.to_vec(), 0, false, true)
 }
 
 /// `translate_compute` in the compact form (`compact = true`) or the plain one.
@@ -615,7 +770,7 @@ fn translate_entry(
     compact: Option<bool>,
     nest: Option<super::compact::Nest>,
 ) -> Result<Kernel, String> {
-    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0, false)
+    translate_entry_with(code, o, entry, compact, nest, Vec::new(), 0, false, true)
 }
 
 /// A program at `entry` with the constant data the console compiler put after it in the code
@@ -639,8 +794,21 @@ pub fn translate_entry_rodata_ps(
     ps_rt32_mask: u8,
     ps_quad_sample_mask: bool,
 ) -> Result<Kernel, String> {
+    let ps_absent_lane_own = !matches!(entry, Entry::Pixel(_)) || ps_absent_lane_own_enabled();
+    translate_entry_rodata_ps_with_absent_lane(code, o, entry, rodata, ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own)
+}
+
+pub fn translate_entry_rodata_ps_with_absent_lane(
+    code: &[u8],
+    o: KernelOptions,
+    entry: Entry,
+    rodata: &[(u32, Vec<u32>)],
+    ps_rt32_mask: u8,
+    ps_quad_sample_mask: bool,
+    ps_absent_lane_own: bool,
+) -> Result<Kernel, String> {
     let compact = if matches!(entry, Entry::Kernel | Entry::Compute(_)) { compact_mode() } else { None };
-    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask, ps_quad_sample_mask)
+    translate_entry_with(code, o, entry, compact, None, rodata.to_vec(), ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -653,6 +821,7 @@ fn translate_entry_with(
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
     ps_quad_sample_mask: bool,
+    ps_absent_lane_own: bool,
 ) -> Result<Kernel, String> {
     // SSA construction recurses along the CFG (one level per guarded memory access between
     // a register's definition and its use): a thread with a large stack for big programs
@@ -669,6 +838,10 @@ fn translate_entry_with(
     let coherent_images_test = crate::gpu::recomp::emit::coherent_images_test_override();
     #[cfg(test)]
     let native_16bit_store_test = crate::gpu::recomp::emit::native_16bit_store_test_override();
+    #[cfg(test)]
+    let byte_store_check_test = crate::gpu::recomp::emit::byte_store_check_test_override();
+    #[cfg(test)]
+    let piece_limit_test = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.get());
     #[cfg(test)]
     let uniform_mem_handles_test = crate::gpu::recomp::emit::uniform_mem_handles_test_override();
     #[cfg(test)]
@@ -712,6 +885,10 @@ fn translate_entry_with(
             #[cfg(test)]
             let _native16_guard = native_16bit_store_test.map(crate::gpu::recomp::emit::set_native_16bit_store_for_test);
             #[cfg(test)]
+            let _byte_store_check_guard = byte_store_check_test.map(crate::gpu::recomp::emit::set_byte_store_check_for_test);
+            #[cfg(test)]
+            let _piece_limit_guard = piece_limit_test.map(set_dispatch_piece_limit_for_test);
+            #[cfg(test)]
             let _uniform_handles_guard = uniform_mem_handles_test.map(crate::gpu::recomp::emit::set_uniform_mem_handles_for_test);
             #[cfg(test)]
             let _wave_uniform_handles_guard = wave_uniform_handles_test.map(crate::gpu::recomp::emit::set_wave_uniform_handles_for_test);
@@ -737,7 +914,26 @@ fn translate_entry_with(
             super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.set(point_sample_bias_override));
             #[cfg(test)]
             super::lower_valu::EXACT_RCP_OVERRIDE.with(|c| c.set(exact_rcp_override));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, ps_quad_sample_mask)
+            let try_bsc = crate::gpu::recomp::emit::byte_store_check_wanted()
+                && !FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.get())
+                && matches!(entry, Entry::Compute(_))
+                && super::code_uses_subdword_store(&code);
+            let res = translate_on_this_thread(&code, o, entry.clone(), compact, nest, rodata.clone(), ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own);
+            if try_bsc {
+                if let Ok(ref k) = res {
+                    if k.dispatch_chain.is_some() {
+                        let _off = force_disable_byte_store_check();
+                        let fb = BYTE_STORE_CHECK_SPLIT_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let used = BYTE_STORE_CHECK_USED.load(std::sync::atomic::Ordering::Relaxed);
+                        crate::xlog_info!(
+                            "D3D12.X: byte_store_check: fell back to unchecked form (dispatch pieces): used={used}, split_fallback={fb}"
+                        );
+                        return translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own);
+                    }
+                    BYTE_STORE_CHECK_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            res
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -772,6 +968,7 @@ fn translate_on_this_thread(
     rodata: Vec<(u32, Vec<u32>)>,
     ps_rt32_mask: u8,
     ps_quad_sample_mask: bool,
+    ps_absent_lane_own: bool,
 ) -> Result<Kernel, String> {
     let geo = match &entry {
         Entry::Geometry(g) => Some(g.clone()),
@@ -893,6 +1090,15 @@ fn translate_on_this_thread(
         && (compute || is_mesh)
         && crate::gpu::recomp::emit::x64_global_waitcnt_order_wanted()
         && super::lanes::has_global_store_and_load(&cfg.insts);
+    if matches!(entry, Entry::Pixel(_)) {
+        let (xquad, add_xor_uses) = count_ps_cross_quad_add_xor(&cfg.insts);
+        if xquad >= 3 && add_xor_uses > 0 {
+            let h = crate::gpu::shader::fnv64(code);
+            crate::xlog_info!(
+                "[SHADER] PS cross-quad add/xor merge candidate: code={h:016x} xquad={xquad} add_xor_uses={add_xor_uses}"
+            );
+        }
+    }
     let (mut lw, uses_lds_storage, storage_slot, has_s_barrier, mesh_spin) = Lw::build_with_slot(
         &cfg.insts,
         &leaders,
@@ -901,6 +1107,7 @@ fn translate_on_this_thread(
         masks.words,
         pure_lane_split,
         whole_live.clone(),
+        ps_absent_lane_own,
     );
     if compute && crate::gpu::recomp::needs_coherent_mem(&cfg.insts) {
         crate::gpu::recomp::log_coherent_mem_trigger("direct", code, &cfg.insts, lw.per_access_coherent);
@@ -2230,7 +2437,7 @@ impl Lw {
     /// per-lane lowering (`recomp::lower_dxil`) both build their `Lw` here.
     pub fn new(insts: &[Decoded], leaders: &BTreeSet<u64>, o: KernelOptions, entry: &Entry) -> Lw {
         let (mut lw, uses_lds, storage_slot, has_s_barrier, mesh_spin) =
-            Self::build_with_slot(insts, leaders, o, entry, 1, false, None);
+            Self::build_with_slot(insts, leaders, o, entry, 1, false, None, true);
         let guest_lds_bytes = match entry {
             Entry::Compute(cs) => cs.lds_bytes,
             _ => None,
@@ -2282,6 +2489,7 @@ impl Lw {
         batch_words: u32,
         pure_lane_split: bool,
         precomputed_whole_live: Option<BTreeMap<u64, u128>>,
+        ps_absent_lane_own: bool,
     ) -> (Lw, bool, u32, bool, bool) {
         let split = o.wave64 && o.split;
         let kernel = matches!(entry, Entry::Kernel);
@@ -2346,7 +2554,13 @@ impl Lw {
             heap_mem,
             per_access_coherent,
             cur_mem_coherent: true,
+            force_mem_coherent: false,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
+            byte_store_check: crate::gpu::recomp::emit::byte_store_check_wanted()
+                && !FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.get()),
+            root_mem_coherent: coherent,
+            has_mem_cache_inv: crate::gpu::recomp::has_mem_cache_inv(insts),
+            cur_access_marked_coherent: false,
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
             wave_uniform_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted())
                 && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),
@@ -2435,6 +2649,7 @@ impl Lw {
             gfx_half: None,
             whole_live: Default::default(),
             ps_masks: Default::default(),
+            ps_absent_lane_own: matches!(entry, Entry::Pixel(_)) && ps_absent_lane_own,
             mask_batch_end: Default::default(),
             waterfall_seeds: Default::default(),
             pending_masks: Vec::new(),

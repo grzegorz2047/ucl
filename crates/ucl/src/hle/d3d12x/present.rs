@@ -3343,6 +3343,121 @@ unsafe fn transition_sub(res: &ID3D12Resource, sub: u32, before: D3D12_RESOURCE_
     }
 }
 
+fn present_device_removed(dev: &ID3D12Device, err: &windows::core::Error) -> bool {
+    is_device_removed_hr(err.code()) || unsafe { dev.GetDeviceRemovedReason() }.is_err()
+}
+
+/// Replace `p.list` and `p.alloc` with a fresh closed command list on a fresh allocator.
+/// Drops the old (possibly open/failed) list before replacing its allocator so we never create
+/// two open lists on the same allocator or keep a broken open list around.
+unsafe fn replace_present_list(p: &mut Presenter) -> windows::core::Result<()> {
+    let new_alloc: ID3D12CommandAllocator = p.dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+    let new_list: ID3D12GraphicsCommandList =
+        p.dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &new_alloc, None)?;
+    new_list.Close()?;
+    p.list = new_list;
+    p.alloc = new_alloc;
+    Ok(())
+}
+
+/// Generic reset/record/close recovery loop shared between `present` and unit tests.
+/// Never submits a failed list; logs the failing call name and HRESULT; replaces the list and
+/// allocator after any failed `Reset` or `Close`; and if a failed `Close` carried a dump, invokes
+/// `on_dump_dropped()`, does NOT set `*disabled`, and re-records the same present once without it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn reset_record_close_with_recovery<S, D>(
+    state: &mut S,
+    dev: &ID3D12Device,
+    disabled: &mut bool,
+    mut has_dump: bool,
+    mut reset_alloc: impl FnMut(&mut S) -> windows::core::Result<()>,
+    mut reset_list: impl FnMut(&mut S) -> windows::core::Result<()>,
+    mut replace_list: impl FnMut(&mut S) -> windows::core::Result<()>,
+    mut record_and_close: impl FnMut(&mut S, bool) -> (bool, Vec<D>, windows::core::Result<()>),
+    mut on_dump_dropped: impl FnMut(),
+) -> Option<(Vec<D>, bool)> {
+    for attempt in 0..2 {
+        let allow_dump = attempt == 0 && has_dump;
+        let mut reset_ok = false;
+        for reset_try in 0..2 {
+            let step_err = match reset_alloc(state) {
+                Ok(()) => match reset_list(state) {
+                    Ok(()) => {
+                        reset_ok = true;
+                        break;
+                    }
+                    Err(e) => ("list.Reset", e),
+                },
+                Err(e) => ("alloc.Reset", e),
+            };
+            let (call_name, e) = step_err;
+            crate::xlog_error!(
+                "present: {call_name} failed (hr={:#010x}, attempt={attempt}, reset_try={reset_try}): {e}",
+                e.code().0 as u32
+            );
+            if let Err(re) = replace_list(state) {
+                crate::xlog_error!(
+                    "present: replace_present_list failed (hr={:#010x}): {re}",
+                    re.code().0 as u32
+                );
+                if present_device_removed(dev, &re) {
+                    *disabled = true;
+                }
+                if allow_dump {
+                    on_dump_dropped();
+                }
+                return None;
+            }
+            if reset_try == 1 {
+                if present_device_removed(dev, &e) {
+                    *disabled = true;
+                }
+                if allow_dump {
+                    on_dump_dropped();
+                }
+                return None;
+            }
+        }
+        if !reset_ok {
+            return None;
+        }
+        let (carried_dump, dumps, close_res) = record_and_close(state, allow_dump);
+        match close_res {
+            Ok(()) => return Some((dumps, carried_dump)),
+            Err(e) => {
+                crate::xlog_error!(
+                    "present: list.Close failed (hr={:#010x}, carried_dump={carried_dump}, attempt={attempt}): {e}",
+                    e.code().0 as u32
+                );
+                drop(dumps);
+                if let Err(re) = replace_list(state) {
+                    crate::xlog_error!(
+                        "present: replace_present_list after Close failure failed (hr={:#010x}): {re}",
+                        re.code().0 as u32
+                    );
+                    if present_device_removed(dev, &re) {
+                        *disabled = true;
+                    }
+                    if carried_dump {
+                        on_dump_dropped();
+                    }
+                    return None;
+                }
+                if carried_dump {
+                    on_dump_dropped();
+                    has_dump = false;
+                    continue;
+                }
+                if present_device_removed(dev, &e) {
+                    *disabled = true;
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
 unsafe fn new_presenter(queue: usize) -> Option<Presenter> {
     let dev_raw = super::real::device_raw();
     let dev = ID3D12Device::from_raw_borrowed(&dev_raw)?;
@@ -3735,53 +3850,18 @@ unsafe fn present_now(
     // (up to its Signal: what is left of a present besides the waits and the swap chain's call)
     let record_timer = present_part(is_frame, PresentPart::Record);
     let recording = super::write_watch_stats::deep().then(|| crate::hle::api_cost::time(crate::hle::api_cost::Call::PresentRecord));
-    if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
-        return PresentOutcome::Skipped;
-    }
     // `UCL_DUMP_TARGETS`: a busy frame's render targets go with its picture (copied in the
     // state the title left them, as `UCL_TRACE_FRAME`'s; its frame dump is also the
     // `last_frame_dump` of the report)
     let targets = super::targets::take_pending();
     let dumping_targets = targets.is_some();
-    let due = frame_dump_due() || dumping_targets;
-    let probe_luma = !due && super::targets::want_luma_probe();
-    let mut dumps = Vec::new();
-    for (tag, res, d) in targets.map_or(Vec::new(), |f| super::targets::to_dump(PRESENTS.load(Ordering::Relaxed), &f)) {
-        if let Some((buffer, footprint)) = readback_copy(&p.list, &res, &d) {
-            dumps.push(FrameDump { _source: res, buffer, footprint, format: d.Format, tag });
-        }
-    }
-    // and what each depth UAV twin holds (`depth_uav`; it rests in UNORDERED_ACCESS)
-    if dumping_targets {
-        for (tag, twin) in super::depth_uav::twins_to_dump() {
-            let d = twin.GetDesc();
-            p.list.ResourceBarrier(&[transition(&twin, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            let copied = readback_copy(&p.list, &twin, &d);
-            p.list.ResourceBarrier(&[transition(&twin, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
-            if let Some((buffer, footprint)) = copied {
-                dumps.push(FrameDump { _source: twin, buffer, footprint, format: d.Format, tag });
-            }
-        }
-        // and the small 3D textures (`lut3d`), from the state the title's work left them in
-        for (tag, tex, d, state) in super::lut3d::to_dump() {
-            let moved = super::lut3d::needs_transition(state);
-            if moved {
-                p.list.ResourceBarrier(&[transition_sub(&tex, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            }
-            let copied = readback_copy(&p.list, &tex, &d);
-            if moved {
-                p.list.ResourceBarrier(&[transition_sub(&tex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
-            }
-            if let Some((buffer, footprint)) = copied {
-                dumps.push(FrameDump { _source: tex, buffer, footprint, format: d.Format, tag });
-            }
-        }
-    }
+    let due_base = frame_dump_due() || dumping_targets;
+    let probe_luma_base = !due_base && super::targets::want_luma_probe();
     let overlay_enabled = compile_overlay::enabled();
     let overlay_snap = overlay_enabled.then(compile_overlay::poll_snapshot);
     let overlay_visible = overlay_snap.as_ref().is_some_and(|s| s.visible);
-    let fps = p.fps_hud.as_mut().and_then(|hud| hud.sample(Instant::now(), presents()));
-    let game_overlay = compile_overlay::game_overlay(overlay_snap.as_ref(), fps);
+    let fps = p.fps_hud.as_mut().and_then(|hud| hud.sample(Instant::now(), presents()).cloned());
+    let game_overlay = compile_overlay::game_overlay(overlay_snap.as_ref(), fps.as_ref());
     // FPS alone must not trigger the full-frame copy used for compile repaints.
     if game_overlay.is_some() {
         if p.compositor.is_none() {
@@ -3860,180 +3940,247 @@ unsafe fn present_now(
             None
         }
     };
-    let overlay_draw = game_overlay
-        .and_then(|snap| p.compile_overlay.as_mut().map(|ov| ov.prepare(&p.list, snap, p.ring.cur)));
-
+    let dev_for_recovery = p.dev.clone();
     let mut composited = false;
     let mut overlay_drawn = false;
     let mut captured_snap = false;
-    if needs_compositor_for_target(&resolved, w, h) {
-        if p.compositor.is_none() {
-            p.compositor = Compositor::new(&p.dev);
-        }
-        if let Some(comp) = p.compositor.as_mut() {
-            static LOGGED: AtomicBool = AtomicBool::new(false);
-            if !LOGGED.swap(true, Ordering::Relaxed) {
-                let info: Vec<String> = resolved
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, d, uv))| format!("plane {i}: {}x{} {:?} uv {uv:?}", d.Width, d.Height, d.Format))
-                    .collect();
-                crate::xlog_info!("present: compositing {} planes into {w}x{h} {:?} ({})", resolved.len(), fmt, info.join(", "));
-            }
-            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            if comp.record(&p.dev, &p.list, &bb, w, h, fmt, &resolved, p.ring.cur, None, compositor_plane_barriers()) {
-                let need_bb_copy = due || probe_luma || capture_snap_tex.is_some();
-                if need_bb_copy {
-                    p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    if let Some(snap_tex) = capture_snap_tex.as_ref() {
-                        p.list.CopyResource(snap_tex, &bb);
-                        captured_snap = true;
-                    }
-                    if due || probe_luma {
-                        let bb_desc = bb.GetDesc();
-                        if let Some((buffer, footprint)) = readback_copy(&p.list, &bb, &bb_desc) {
-                            let tag = if due { "frame" } else { "luma_probe" };
-                            dumps.push(FrameDump { _source: bb.clone(), buffer, footprint, format: bb_desc.Format, tag: tag.into() });
+    let mut disabled_out = p.disabled;
+    let has_dump = dumping_targets || due_base || probe_luma_base;
+    let mut dump_dropped = false;
+    let recovered = reset_record_close_with_recovery(
+        p,
+        &dev_for_recovery,
+        &mut disabled_out,
+        has_dump,
+        |p| p.alloc.Reset(),
+        |p| super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present"),
+        |p| replace_present_list(p),
+        |p, allow_dump| {
+            let due = allow_dump && due_base;
+            let probe_luma = allow_dump && probe_luma_base;
+            let dump_targets_now = allow_dump && dumping_targets;
+            let mut dumps = Vec::new();
+            let mut attempt_composited = false;
+            let mut attempt_overlay_drawn = false;
+            let mut attempt_captured_snap = false;
+            if dump_targets_now {
+                if let Some(ref f) = targets {
+                    for (tag, res, d) in super::targets::to_dump(PRESENTS.load(Ordering::Relaxed), f) {
+                        if let Some((buffer, footprint)) = readback_copy(&p.list, &res, &d) {
+                            dumps.push(FrameDump { _source: res, buffer, footprint, format: d.Format, tag });
                         }
                     }
-                    if let Some(ov) = overlay_draw.as_ref() {
-                        p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-                        overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
-                        p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
-                    } else {
-                        p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+                }
+                // and what each depth UAV twin holds (`depth_uav`; it rests in UNORDERED_ACCESS)
+                for (tag, twin) in super::depth_uav::twins_to_dump() {
+                    let d = twin.GetDesc();
+                    p.list.ResourceBarrier(&[transition(&twin, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    let copied = readback_copy(&p.list, &twin, &d);
+                    p.list.ResourceBarrier(&[transition(&twin, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    if let Some((buffer, footprint)) = copied {
+                        dumps.push(FrameDump { _source: twin, buffer, footprint, format: d.Format, tag });
                     }
-                } else if let Some(ov) = overlay_draw.as_ref() {
-                    overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
+                }
+                // and the small 3D textures (`lut3d`), from the state the title's work left them in
+                for (tag, tex, d, state) in super::lut3d::to_dump() {
+                    let moved = super::lut3d::needs_transition(state);
+                    if moved {
+                        p.list.ResourceBarrier(&[transition_sub(&tex, 0, state, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    }
+                    let copied = readback_copy(&p.list, &tex, &d);
+                    if moved {
+                        p.list.ResourceBarrier(&[transition_sub(&tex, 0, D3D12_RESOURCE_STATE_COPY_SOURCE, state)]);
+                    }
+                    if let Some((buffer, footprint)) = copied {
+                        dumps.push(FrameDump { _source: tex, buffer, footprint, format: d.Format, tag });
+                    }
+                }
+            }
+            let overlay_draw = game_overlay
+                .and_then(|snap| p.compile_overlay.as_mut().map(|ov| ov.prepare(&p.list, snap, p.ring.cur)));
+            if needs_compositor_for_target(&resolved, w, h) {
+                if p.compositor.is_none() {
+                    p.compositor = Compositor::new(&p.dev);
+                }
+                if let Some(comp) = p.compositor.as_mut() {
+                    static LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !LOGGED.swap(true, Ordering::Relaxed) {
+                        let info: Vec<String> = resolved
+                            .iter()
+                            .enumerate()
+                            .map(|(i, (_, d, uv))| format!("plane {i}: {}x{} {:?} uv {uv:?}", d.Width, d.Height, d.Format))
+                            .collect();
+                        crate::xlog_info!("present: compositing {} planes into {w}x{h} {:?} ({})", resolved.len(), fmt, info.join(", "));
+                    }
+                    p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    if comp.record(&p.dev, &p.list, &bb, w, h, fmt, &resolved, p.ring.cur, None, compositor_plane_barriers()) {
+                        let need_bb_copy = due || probe_luma || capture_snap_tex.is_some();
+                        if need_bb_copy {
+                            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                            if let Some(snap_tex) = capture_snap_tex.as_ref() {
+                                p.list.CopyResource(snap_tex, &bb);
+                                attempt_captured_snap = true;
+                            }
+                            if due || probe_luma {
+                                let bb_desc = bb.GetDesc();
+                                if let Some((buffer, footprint)) = readback_copy(&p.list, &bb, &bb_desc) {
+                                    let tag = if due { "frame" } else { "luma_probe" };
+                                    dumps.push(FrameDump { _source: bb.clone(), buffer, footprint, format: bb_desc.Format, tag: tag.into() });
+                                }
+                            }
+                            if let Some(ov) = overlay_draw.as_ref() {
+                                p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                                attempt_overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
+                                p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                            } else {
+                                p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)]);
+                            }
+                        } else if let Some(ov) = overlay_draw.as_ref() {
+                            attempt_overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
+                            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                        } else {
+                            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                        }
+                        attempt_composited = true;
+                    } else {
+                        static RECORD_FAIL_WARNS: AtomicU64 = AtomicU64::new(0);
+                        let n = RECORD_FAIL_WARNS.fetch_add(1, Ordering::Relaxed) + 1;
+                        if n <= 4 || (n <= 256 && n.is_power_of_two()) {
+                            let info: Vec<String> = resolved
+                                .iter()
+                                .enumerate()
+                                .map(|(i, (_, d, uv))| {
+                                    format!(
+                                        "plane {i}: {}x{} fmt {:?} flags {:#x} samples {} dim {:?} uv {uv:?}",
+                                        d.Width, d.Height, d.Format, d.Flags.0, d.SampleDesc.Count, d.Dimension
+                                    )
+                                })
+                                .collect();
+                            crate::xlog_warn!(
+                                "present: compositor record failed (#{n}) – falling back to plane 0 ({} plane(s), target {w}x{h} {:?}; {})",
+                                resolved.len(),
+                                fmt,
+                                info.join(", ")
+                            );
+                        }
+                        p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                    }
+                } else {
+                    static WARNED: AtomicBool = AtomicBool::new(false);
+                    if !WARNED.swap(true, Ordering::Relaxed) {
+                        crate::xlog_warn!("present: compositor unavailable – falling back to plane 0");
+                    }
+                }
+            }
+            if !attempt_composited {
+                let (src, desc, _) = &resolved[0];
+                let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)];
+                p.list.ResourceBarrier(&b1);
+                if desc.Width as u32 == p.w && desc.Height == p.h {
+                    super::vram::check_pc_resource_not_placeholder("present::CopyResource", 0, "src", src.as_raw() as usize);
+                    p.list.CopyResource(&bb, src);
+                } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
+                    let cw = (desc.Width as u32).min(p.w);
+                    let ch = desc.Height.min(p.h);
+                    let dst = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: ManuallyDrop::new(Some(bb.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: ManuallyDrop::new(Some(src.clone())),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                    };
+                    let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+                    super::vram::check_pc_resource_not_placeholder("present::CopyTextureRegion", 0, "src", src.as_raw() as usize);
+                    p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
+                    let _ = ManuallyDrop::into_inner(dst.pResource);
+                    let _ = ManuallyDrop::into_inner(src_loc.pResource);
+                }
+                if let Some(snap_tex) = capture_snap_tex.as_ref() {
+                    if desc.Width as u32 == p.w && desc.Height == p.h {
+                        super::vram::check_pc_resource_not_placeholder("present::snap::CopyResource", 0, "src", src.as_raw() as usize);
+                        p.list.CopyResource(snap_tex, src);
+                        attempt_captured_snap = true;
+                    } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
+                        let cw = (desc.Width as u32).min(p.w);
+                        let ch = desc.Height.min(p.h);
+                        let dst = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: ManuallyDrop::new(Some(snap_tex.clone())),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                            pResource: ManuallyDrop::new(Some(src.clone())),
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                        };
+                        let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+                        super::vram::check_pc_resource_not_placeholder("present::snap::CopyTextureRegion", 0, "src", src.as_raw() as usize);
+                        p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
+                        let _ = ManuallyDrop::into_inner(dst.pResource);
+                        let _ = ManuallyDrop::into_inner(src_loc.pResource);
+                        attempt_captured_snap = true;
+                    }
+                }
+                if due || probe_luma {
+                    if let Some((buffer, footprint)) = readback_copy(&p.list, src, desc) {
+                        let tag = if due { "frame" } else { "luma_probe" };
+                        dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: tag.into() });
+                    }
+                }
+                if let (Some(ov), Some(comp)) = (overlay_draw.as_ref(), p.compositor.as_mut()) {
+                    p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
+                    attempt_overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
                     p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
                 } else {
-                    p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
+                    let b2 = [transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)];
+                    p.list.ResourceBarrier(&b2);
                 }
-                composited = true;
-            } else {
-                static RECORD_FAIL_WARNS: AtomicU64 = AtomicU64::new(0);
-                let n = RECORD_FAIL_WARNS.fetch_add(1, Ordering::Relaxed) + 1;
-                if n <= 4 || (n <= 256 && n.is_power_of_two()) {
-                    let info: Vec<String> = resolved
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (_, d, uv))| {
-                            format!(
-                                "plane {i}: {}x{} fmt {:?} flags {:#x} samples {} dim {:?} uv {uv:?}",
-                                d.Width, d.Height, d.Format, d.Flags.0, d.SampleDesc.Count, d.Dimension
-                            )
-                        })
-                        .collect();
-                    crate::xlog_warn!(
-                        "present: compositor record failed (#{n}) – falling back to plane 0 ({} plane(s), target {w}x{h} {:?}; {})",
-                        resolved.len(),
-                        fmt,
-                        info.join(", ")
-                    );
+            }
+            drop(overlay_draw);
+            // with `UCL_TRACE_FRAME`: also the render target the title binds most (its scene / UI)
+            // (and the targets the watched one's contents went on to: rt_<n>_<k>)
+            if due && trace_frame() {
+                let busiest = busiest_rt();
+                let followed = FOLLOWED.lock().unwrap();
+                // (a followed target is an address too: taken only while an RTV still holds it)
+                let rt_targets = busiest
+                    .into_iter()
+                    .chain(followed.iter().filter_map(|&r| view_resource(r)))
+                    .filter_map(|res| {
+                        let d = res.GetDesc();
+                        if d.SampleDesc.Count > 1 {
+                            return None;
+                        }
+                        let (buffer, footprint) = readback_copy(&p.list, &res, &d)?;
+                        Some((res, buffer, footprint, d.Format))
+                    });
+                for (k, (res, buffer, footprint, format)) in rt_targets.enumerate() {
+                    let tag = if k == 0 { "rt".into() } else { format!("rt{k}") };
+                    dumps.push(FrameDump { _source: res, buffer, footprint, format, tag });
                 }
-                p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
             }
-        } else {
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                crate::xlog_warn!("present: compositor unavailable – falling back to plane 0");
+            let carried_dump = allow_dump && (dump_targets_now || due || probe_luma || !dumps.is_empty());
+            composited = attempt_composited;
+            overlay_drawn = attempt_overlay_drawn;
+            captured_snap = attempt_captured_snap;
+            let op = if composited || overlay_drawn { super::submit_markers::OpKind::Draw } else { super::submit_markers::OpKind::Copy };
+            let close_res = super::submit_markers::close_ucl_list(&p.list, op);
+            (carried_dump, dumps, close_res)
+        },
+        || {
+            dump_dropped = true;
+            if dumping_targets {
+                super::targets::submitted();
             }
-        }
-    }
-    if !composited {
-        let (src, desc, _) = &resolved[0];
-        let b1 = [transition(&bb, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST)];
-        p.list.ResourceBarrier(&b1);
-        if desc.Width as u32 == p.w && desc.Height == p.h {
-            super::vram::check_pc_resource_not_placeholder("present::CopyResource", 0, "src", src.as_raw() as usize);
-            p.list.CopyResource(&bb, src);
-        } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
-            let cw = (desc.Width as u32).min(p.w);
-            let ch = desc.Height.min(p.h);
-            let dst = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: ManuallyDrop::new(Some(bb.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                pResource: ManuallyDrop::new(Some(src.clone())),
-                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-            };
-            let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
-            super::vram::check_pc_resource_not_placeholder("present::CopyTextureRegion", 0, "src", src.as_raw() as usize);
-            p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
-            let _ = ManuallyDrop::into_inner(dst.pResource);
-            let _ = ManuallyDrop::into_inner(src_loc.pResource);
-        }
-        if let Some(snap_tex) = capture_snap_tex.as_ref() {
-            if desc.Width as u32 == p.w && desc.Height == p.h {
-                super::vram::check_pc_resource_not_placeholder("present::snap::CopyResource", 0, "src", src.as_raw() as usize);
-                p.list.CopyResource(snap_tex, src);
-                captured_snap = true;
-            } else if desc.Width > 0 && desc.Height > 0 && p.w > 0 && p.h > 0 {
-                let cw = (desc.Width as u32).min(p.w);
-                let ch = desc.Height.min(p.h);
-                let dst = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: ManuallyDrop::new(Some(snap_tex.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
-                    pResource: ManuallyDrop::new(Some(src.clone())),
-                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
-                };
-                let box_ = D3D12_BOX { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
-                super::vram::check_pc_resource_not_placeholder("present::snap::CopyTextureRegion", 0, "src", src.as_raw() as usize);
-                p.list.CopyTextureRegion(&dst, 0, 0, 0, &src_loc, Some(&box_));
-                let _ = ManuallyDrop::into_inner(dst.pResource);
-                let _ = ManuallyDrop::into_inner(src_loc.pResource);
-                captured_snap = true;
-            }
-        }
-        if due || probe_luma {
-            if let Some((buffer, footprint)) = readback_copy(&p.list, src, desc) {
-                let tag = if due { "frame" } else { "luma_probe" };
-                dumps.push(FrameDump { _source: src.clone(), buffer, footprint, format: desc.Format, tag: tag.into() });
-            }
-        }
-        if let (Some(ov), Some(comp)) = (overlay_draw.as_ref(), p.compositor.as_mut()) {
-            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET)]);
-            overlay_drawn = comp.record_overlay_only(&p.dev, &p.list, &bb, w, h, fmt, None, ov, p.ring.cur);
-            p.list.ResourceBarrier(&[transition(&bb, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)]);
-        } else {
-            let b2 = [transition(&bb, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)];
-            p.list.ResourceBarrier(&b2);
-        }
-    }
-    drop(overlay_draw);
-    // with `UCL_TRACE_FRAME`: also the render target the title binds most (its scene / UI)
-    // (and the targets the watched one's contents went on to: rt_<n>_<k>)
-    if due && trace_frame() {
-        let busiest = busiest_rt();
-        let followed = FOLLOWED.lock().unwrap();
-        // (a followed target is an address too: taken only while an RTV still holds it)
-        let targets = busiest
-            .into_iter()
-            .chain(followed.iter().filter_map(|&r| view_resource(r)))
-            .filter_map(|res| {
-                let d = res.GetDesc();
-                if d.SampleDesc.Count > 1 {
-                    return None;
-                }
-                let (buffer, footprint) = readback_copy(&p.list, &res, &d)?;
-                Some((res, buffer, footprint, d.Format))
-            });
-        for (k, (res, buffer, footprint, format)) in targets.enumerate() {
-            let tag = if k == 0 { "rt".into() } else { format!("rt{k}") };
-            dumps.push(FrameDump { _source: res, buffer, footprint, format, tag });
-        }
-    }
-    let op = if composited || overlay_drawn { super::submit_markers::OpKind::Draw } else { super::submit_markers::OpKind::Copy };
-    if super::submit_markers::close_ucl_list(&p.list, op).is_err() {
+        },
+    );
+    p.disabled = disabled_out;
+    let Some((dumps, _carried_dump)) = recovered else {
         return PresentOutcome::Skipped;
-    }
+    };
     let qraw = queue as *mut c_void;
     let Some(q) = ID3D12CommandQueue::from_raw_borrowed(&qraw) else {
         return PresentOutcome::Skipped;
@@ -4086,7 +4233,7 @@ unsafe fn present_now(
         ov.commit_upload();
     }
     drop(recording);
-    if dumping_targets {
+    if dumping_targets && !dump_dropped {
         super::targets::submitted();
     }
     let dev = p.dev.clone();
@@ -4298,7 +4445,41 @@ unsafe fn present_overlay_refresh() {
         return;
     }
     let Ok(bb) = sc.GetBuffer::<ID3D12Resource>(sc.GetCurrentBackBufferIndex()) else { return };
-    if p.alloc.Reset().is_err() || super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present").is_err() {
+    let mut reset_ok = false;
+    for reset_try in 0..2 {
+        let step_err = match p.alloc.Reset() {
+            Ok(()) => match super::submit_markers::reset_ucl_list(&p.dev, &p.list, &p.alloc, "present") {
+                Ok(()) => {
+                    reset_ok = true;
+                    break;
+                }
+                Err(e) => ("list.Reset", e),
+            },
+            Err(e) => ("alloc.Reset", e),
+        };
+        let (call_name, e) = step_err;
+        crate::xlog_error!(
+            "present: overlay refresh {call_name} failed (hr={:#010x}, reset_try={reset_try}): {e}",
+            e.code().0 as u32
+        );
+        if let Err(re) = replace_present_list(p) {
+            crate::xlog_error!(
+                "present: overlay refresh replace_present_list failed (hr={:#010x}): {re}",
+                re.code().0 as u32
+            );
+            if present_device_removed(&p.dev, &re) {
+                p.disabled = true;
+            }
+            return;
+        }
+        if reset_try == 1 {
+            if present_device_removed(&p.dev, &e) {
+                p.disabled = true;
+            }
+            return;
+        }
+    }
+    if !reset_ok {
         return;
     }
     let used_snap = p
@@ -4332,7 +4513,35 @@ unsafe fn present_overlay_refresh() {
             ok
         }
     };
-    if !drew || super::submit_markers::close_ucl_list(&p.list, super::submit_markers::OpKind::Draw).is_err() {
+    if !drew {
+        crate::xlog_warn!("present: overlay refresh draw aborted – replacing command list");
+        if let Err(re) = replace_present_list(p) {
+            crate::xlog_error!(
+                "present: overlay refresh replace_present_list failed (hr={:#010x}): {re}",
+                re.code().0 as u32
+            );
+            if present_device_removed(&p.dev, &re) {
+                p.disabled = true;
+            }
+        }
+        return;
+    }
+    if let Err(e) = super::submit_markers::close_ucl_list(&p.list, super::submit_markers::OpKind::Draw) {
+        crate::xlog_error!(
+            "present: overlay refresh list.Close failed (hr={:#010x}): {e}",
+            e.code().0 as u32
+        );
+        if let Err(re) = replace_present_list(p) {
+            crate::xlog_error!(
+                "present: overlay refresh replace_present_list after Close failure failed (hr={:#010x}): {re}",
+                re.code().0 as u32
+            );
+            if present_device_removed(&p.dev, &re) {
+                p.disabled = true;
+            }
+        } else if present_device_removed(&p.dev, &e) {
+            p.disabled = true;
+        }
         return;
     }
     if let Some(bg_tex) = used_snap {
@@ -5731,5 +5940,140 @@ mod fastpath_tests {
         assert_eq!(map.get(&0x400), Some(&2));
         assert_eq!(refs[&1], 4);
         assert_eq!(refs[&2], 2);
+    }
+
+    /// A dump that makes `list.Close()` fail with `E_INVALIDARG` across several
+    /// presents keeps the dump trigger armed, replaces the failed open list without submitting it,
+    /// leaves `disabled == false`, and still shows every single present with the expected pixels.
+    #[test]
+    fn failed_close_on_dump_replaces_list_and_shows_every_present() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let mut dev: Option<ID3D12Device> = None;
+        let ok = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut dev) }.is_ok();
+        let Some(dev) = (ok.then_some(dev).flatten()) else { return };
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = dev
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = dev
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+            list.Close().expect("initial Close");
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let mut fence_val = 0u64;
+
+            let tex_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 64,
+                Height: 64,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                ..Default::default()
+            };
+            let mut bb_opt: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &tex_desc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET,
+                None,
+                &mut bb_opt,
+            )
+            .expect("create target");
+            let bb = bb_opt.unwrap();
+            let rtv_heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })
+                .expect("RTV heap");
+            let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+            dev.CreateRenderTargetView(&bb, None, rtv);
+
+            let mut disabled = false;
+            let mut dumps_done = 0u32;
+            let mut close_failures = 0u32;
+            let mut state = (alloc, list);
+            let colors: [([f32; 4], [u8; 4]); 4] = [
+                ([1.0, 0.0, 0.0, 1.0], [255, 0, 0, 255]),
+                ([0.0, 1.0, 0.0, 1.0], [0, 255, 0, 255]),
+                ([0.0, 0.0, 1.0, 1.0], [0, 0, 255, 255]),
+                ([1.0, 1.0, 0.0, 1.0], [255, 255, 0, 255]),
+            ];
+            for (i, (clear_f, expected_px)) in colors.into_iter().enumerate() {
+                let mut rb_out = None;
+                let res = reset_record_close_with_recovery(
+                    &mut state,
+                    &dev,
+                    &mut disabled,
+                    true, // armed dump on every present
+                    |s| s.0.Reset(),
+                    |s| s.1.Reset(&s.0, None),
+                    |s| {
+                        let new_alloc: ID3D12CommandAllocator =
+                            dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                        let new_list: ID3D12GraphicsCommandList =
+                            dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &new_alloc, None)?;
+                        new_list.Close()?;
+                        s.1 = new_list;
+                        s.0 = new_alloc;
+                        Ok(())
+                    },
+                    |s, allow_dump| {
+                        if allow_dump {
+                            // Leave the real D3D12 command list OPEN and return E_INVALIDARG.
+                            close_failures += 1;
+                            return (
+                                true,
+                                vec![0u8],
+                                Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x8007_0057u32 as i32))),
+                            );
+                        }
+                        s.1.ClearRenderTargetView(rtv, &clear_f, None);
+                        s.1.ResourceBarrier(&[transition(
+                            &bb,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
+                        let pair = readback_copy(&s.1, &bb, &tex_desc);
+                        s.1.ResourceBarrier(&[transition(
+                            &bb,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        )]);
+                        rb_out = pair;
+                        (false, Vec::new(), s.1.Close())
+                    },
+                    || dumps_done += 1,
+                );
+                assert!(res.is_some(), "present {i} must recover and record without dump");
+                assert!(!disabled, "present {i} must not disable presenter on dump Close failure");
+                assert_eq!(dumps_done, (i + 1) as u32, "dump {i} must be counted as done");
+                assert_eq!(close_failures, (i + 1) as u32);
+
+                let cl: ID3D12CommandList = state.1.cast().expect("cast");
+                queue.ExecuteCommandLists(&[Some(cl)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).expect("Signal");
+                fence::wait(&fence, fence_val, &dev, None, 5000).expect("fence wait");
+
+                let (rb, fp) = rb_out.expect("readback buffer");
+                let mut ptr: *mut c_void = std::ptr::null_mut();
+                rb.Map(0, None, Some(&mut ptr)).expect("Map");
+                let px = (ptr as *const u8).add(fp.Offset as usize).cast::<[u8; 4]>().read_unaligned();
+                rb.Unmap(0, None);
+                assert_eq!(px, expected_px, "present {i} must render expected color");
+            }
+        }
     }
 }

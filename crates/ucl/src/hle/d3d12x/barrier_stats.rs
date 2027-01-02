@@ -85,6 +85,55 @@ pub(super) fn scoped_barriers_enabled() -> bool {
     scoped_barriers_mode() == ScopedBarriersMode::Full
 }
 
+/// Parse `UCL_COPY_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables).
+pub(super) fn parse_copy_barriers(v: Option<&str>) -> bool {
+    !matches!(
+        v.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_COPY_BARRIERS: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) struct CopyBarriersGuard(Option<bool>);
+
+#[cfg(test)]
+impl Drop for CopyBarriersGuard {
+    fn drop(&mut self) {
+        TEST_COPY_BARRIERS.with(|c| c.set(self.0));
+    }
+}
+
+#[cfg(test)]
+pub(super) fn set_copy_barriers_for_test(val: Option<bool>) -> CopyBarriersGuard {
+    let prev = TEST_COPY_BARRIERS.with(|c| c.replace(val));
+    CopyBarriersGuard(prev)
+}
+
+/// Whether legacy `#146` mode emits real copy/indirect-covering barriers instead of eliding them
+/// after a prior legacy `UAV(NULL)` (`UCL_COPY_BARRIERS`, default ON; `"0"`, `"false"`, or `"off"`
+/// disables and restores the old elision behaviour).
+pub(super) fn copy_barriers_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_COPY_BARRIERS.with(|c| c.get()) {
+        return v;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = parse_copy_barriers(std::env::var("UCL_COPY_BARRIERS").ok().as_deref());
+        if on {
+            crate::xlog_info!("D3D12.X: UCL_COPY_BARRIERS=1 (default on) – emitting real copy/indirect barriers in legacy #146 mode instead of eliding after UAV(NULL)");
+        } else {
+            crate::xlog_info!("D3D12.X: UCL_COPY_BARRIERS=0 – disabled; keeping legacy #146 UAV(NULL) elision behaviour");
+        }
+        on
+    })
+}
+
 /// Parse `UCL_ELIDE_CLEAN_UAV_BARRIERS` (default ON; `"0"`, `"false"`, or `"off"` disables).
 pub(super) fn parse_elide_clean_uav_barriers(v: Option<&str>) -> bool {
     !matches!(
@@ -267,6 +316,8 @@ static SLOT146_DOUBLE_UAV_NULL: AtomicU64 = AtomicU64::new(0);
 static LEGACY_UAV_TRANS_TEX_ONLY: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_ELIDED_SCOPED: AtomicU64 = AtomicU64::new(0);
 static UAV_NULL_ELIDED_CLEAN: AtomicU64 = AtomicU64::new(0);
+static COPY_BARRIERS_EMITTED: AtomicU64 = AtomicU64::new(0);
+static COPY_BARRIERS_WOULD_ELIDE: AtomicU64 = AtomicU64::new(0);
 static ENHANCED_GLOBAL: AtomicU64 = AtomicU64::new(0);
 static ENHANCED_BUF: AtomicU64 = AtomicU64::new(0);
 
@@ -600,6 +651,34 @@ pub(super) fn uav_null_elided_clean_thread_total() -> u64 {
     THREAD_UAV_NULL_ELIDED_CLEAN.with(|c| c.get())
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static THREAD_COPY_BARRIERS_EMITTED: Cell<u64> = const { Cell::new(0) };
+    static THREAD_COPY_BARRIERS_WOULD_ELIDE: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+pub(super) fn note_copy_barrier_emitted() {
+    COPY_BARRIERS_EMITTED.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_COPY_BARRIERS_EMITTED.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[inline]
+pub(super) fn note_copy_barrier_would_elide() {
+    COPY_BARRIERS_WOULD_ELIDE.fetch_add(1, Ordering::Relaxed);
+    #[cfg(test)]
+    THREAD_COPY_BARRIERS_WOULD_ELIDE.with(|c| c.set(c.get().wrapping_add(1)));
+}
+
+#[cfg(test)]
+pub(super) fn copy_barriers_thread_totals() -> (u64, u64) {
+    (
+        THREAD_COPY_BARRIERS_EMITTED.with(|c| c.get()),
+        THREAD_COPY_BARRIERS_WOULD_ELIDE.with(|c| c.get()),
+    )
+}
+
 #[inline]
 pub(crate) fn note_enhanced_global(n: u64) {
     if n > 0 {
@@ -850,6 +929,8 @@ struct Snap {
     w_leg_tex: u64,
     elided_sc: u64,
     elided_clean: u64,
+    copy_emitted: u64,
+    copy_would_elide: u64,
     enh_global: u64,
     enh_buf: u64,
     submits: u64,
@@ -902,6 +983,8 @@ impl Snap {
             w_leg_tex: LEGACY_UAV_TRANS_TEX_ONLY.load(Ordering::Relaxed),
             elided_sc: UAV_NULL_ELIDED_SCOPED.load(Ordering::Relaxed),
             elided_clean: UAV_NULL_ELIDED_CLEAN.load(Ordering::Relaxed),
+            copy_emitted: COPY_BARRIERS_EMITTED.load(Ordering::Relaxed),
+            copy_would_elide: COPY_BARRIERS_WOULD_ELIDE.load(Ordering::Relaxed),
             enh_global: ENHANCED_GLOBAL.load(Ordering::Relaxed),
             enh_buf: ENHANCED_BUF.load(Ordering::Relaxed),
             submits: CPU_SUBMITS.load(Ordering::Relaxed),
@@ -951,6 +1034,8 @@ impl Snap {
             w_leg_tex: self.w_leg_tex.saturating_sub(prev.w_leg_tex),
             elided_sc: self.elided_sc.saturating_sub(prev.elided_sc),
             elided_clean: self.elided_clean.saturating_sub(prev.elided_clean),
+            copy_emitted: self.copy_emitted.saturating_sub(prev.copy_emitted),
+            copy_would_elide: self.copy_would_elide.saturating_sub(prev.copy_would_elide),
             enh_global: self.enh_global.saturating_sub(prev.enh_global),
             enh_buf: self.enh_buf.saturating_sub(prev.enh_buf),
             submits: self.submits.saturating_sub(prev.submits),
@@ -1119,10 +1204,19 @@ pub(super) fn on_present(frames: u64) {
             };
             let f = df as f64;
             let tot = d.uav_null_total();
-            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.sc_tex_alias > 0 || d.elided_clean > 0 || d.enh_global > 0 || d.enh_buf > 0 {
+            if tot > 0 || d.pc_calls > 0 || d.sc_tp > 0 || d.sc_tex_alias > 0 || d.elided_clean > 0 || d.copy_emitted > 0 || d.copy_would_elide > 0 || d.enh_global > 0 || d.enh_buf > 0 {
                 let flush = d.flush_r + d.flush_p;
+                let copy_bar_suffix = if copy_barriers_enabled() || d.copy_emitted > 0 || d.copy_would_elide > 0 {
+                    format!(
+                        " | copy_bar(emit={:.0} would_elide={:.0})",
+                        d.copy_emitted as f64 / f,
+                        d.copy_would_elide as f64 / f,
+                    )
+                } else {
+                    String::new()
+                };
                 crate::xlog_info!(
-                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | enhanced(global={:.0} buf={:.0}) | scoped={:.0} (title={:.0} tex_alias={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}",
+                    "D3D12.X: barriers/frame ({df} f, {:.2} fps): UAV(NULL)={:.0} (146={:.0} flush={:.0} leg_uav={:.0} leg_tr={:.0} scale={:.0} guard={:.0} split={:.0} fixup={:.0} clist={:.0}) | enhanced(global={:.0} buf={:.0}) | scoped={:.0} (title={:.0} tex_alias={:.0} tp={:.0} fb_alias={:.0}) | trans={:.0} alias={:.0} pc_calls={:.0} | wasted(146_tex={:.0} 146_dbl={:.0} leg_tex={:.0}) elided={:.0} elided_clean={:.0}{copy_bar_suffix}",
                     f / dt,
                     tot as f64 / f,
                     d.s146 as f64 / f,
@@ -1500,5 +1594,15 @@ mod slow_frame_tests {
             after.rec_other_ns[TitleOtherPart::Phys as usize] > 0,
             "worker thread Phys span must land in REC_OTHER_NS"
         );
+    }
+
+    #[test]
+    fn parse_copy_barriers_defaults_on() {
+        for on in [None, Some(""), Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("On")] {
+            assert!(parse_copy_barriers(on), "expected ON for {on:?}");
+        }
+        for off in [Some("0"), Some(" 0 "), Some("false"), Some("FALSE"), Some("off"), Some("OFF")] {
+            assert!(!parse_copy_barriers(off), "expected OFF for {off:?}");
+        }
     }
 }

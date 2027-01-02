@@ -31,6 +31,57 @@ pub(super) fn uma_heap_for(k: usize, offset: usize, len: usize) -> Option<(usize
     }
     None
 }
+
+/// Pure segment-spanning helper: given contiguous `(seg_off, seg_len, heap_raw)` segments and a
+/// 64 KiB-aligned `offset` with `len > 0`, returns `Vec<(res_tile_start, heap_tile_start,
+/// tile_count, heap_raw)>` when `[offset, aligned_end)` is completely covered by **2 or more**
+/// segments. Returns `None` if it fits in 1 segment, overflows, is unaligned, or leaves a gap.
+pub(super) fn spanning_tiles(segs: &[(usize, usize, usize)], offset: usize, len: usize) -> Option<Vec<(u32, u32, u32, usize)>> {
+    const TILE: usize = 0x1_0000;
+    if len == 0 || (offset & (TILE - 1)) != 0 {
+        return None;
+    }
+    let end = offset.checked_add(len)?.checked_add(TILE - 1)? & !(TILE - 1);
+    let mut cur = offset;
+    let mut spans = Vec::new();
+    for &(seg_off, seg_len, heap_raw) in segs {
+        if (seg_off & (TILE - 1)) != 0 || (seg_len & (TILE - 1)) != 0 {
+            return None;
+        }
+        let seg_end = seg_off.checked_add(seg_len)?;
+        if cur >= seg_off && cur < seg_end {
+            let take_end = end.min(seg_end);
+            let res_tile = u32::try_from((cur - offset) / TILE).ok()?;
+            let heap_tile = u32::try_from((cur - seg_off) / TILE).ok()?;
+            let tile_count = u32::try_from((take_end - cur) / TILE).ok()?;
+            if tile_count != 0 {
+                spans.push((res_tile, heap_tile, tile_count, heap_raw));
+            }
+            cur = take_end;
+            if cur == end {
+                break;
+            }
+        }
+    }
+    (cur == end && spans.len() >= 2).then_some(spans)
+}
+
+/// When `[offset, offset + len)` in coherent window `k` crosses 2+ segments of a `mixed:` window,
+/// returns the 64 KiB tile spans needed to back a reserved buffer across those segments.
+pub(super) fn uma_heaps_spanning(k: usize, offset: usize, len: usize) -> Option<Vec<(u32, u32, u32, usize)>> {
+    let g = UMA_HEAPS.lock().unwrap();
+    let segs = g.get(k)?;
+    spanning_tiles(segs, offset, len)
+}
+
+#[cfg(test)]
+pub(super) fn set_test_uma_heaps(k: usize, segs: Vec<(usize, usize, usize)>) {
+    let mut g = UMA_HEAPS.lock().unwrap();
+    if g.len() <= k {
+        g.resize_with(k + 1, Vec::new);
+    }
+    g[k] = segs;
+}
 /// console buffers placed in unified memory: resource → (address, bytes)
 /// address, bytes, whether UCL allocated the memory (not: the title's own, CreatePlacedResourceX)
 type UmaBuffer = (usize, usize, bool);
@@ -466,6 +517,23 @@ fn uma_window_raw(k: usize) -> Option<usize> {
     (k < UMA_WINDOWS.load(Ordering::Acquire))
         .then(|| UMA_WINDOW_RAWS[k].load(Ordering::Acquire))
         .filter(|&raw| raw != 0)
+}
+
+/// All currently materialized non-zero UMA window buffer raw pointers (`ID3D12Resource*`),
+/// read lock-free without acquiring `UMA_BUFFER`.
+#[inline]
+pub(in crate::hle::d3d12x) fn uma_window_raws() -> ([usize; crate::gpu::uma::MAX_HEAP_WINDOWS], usize) {
+    let mut out = [0usize; crate::gpu::uma::MAX_HEAP_WINDOWS];
+    let n = UMA_WINDOWS.load(Ordering::Acquire).min(UMA_WINDOW_RAWS.len());
+    let mut len = 0usize;
+    for slot in &UMA_WINDOW_RAWS[..n] {
+        let raw = slot.load(Ordering::Acquire);
+        if raw != 0 {
+            out[len] = raw;
+            len += 1;
+        }
+    }
+    (out, len)
 }
 
 fn set_uma_windows(bufs: Vec<(usize, u64)>) {

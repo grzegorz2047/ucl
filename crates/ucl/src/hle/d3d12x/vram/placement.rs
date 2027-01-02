@@ -531,7 +531,7 @@ unsafe fn place_on_pages_reason(
         };
         let mut hr = try_create(&mut used_castable);
         if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
-            reclaim_under_pressure(dev, dev_key);
+            reclaim_under_pressure_as(dev, dev_key, OomCaller::Placement);
             hr = try_create(&mut used_castable);
         }
         if hr < 0 || (*ppv).is_null() {
@@ -639,7 +639,7 @@ unsafe fn place_on_pages_reason(
     };
     let mut outcome = try_bind(levels, &mut texels);
     if matches!(outcome, BindOutcome::Failed) {
-        reclaim_under_pressure(dev, dev_key);
+        reclaim_under_pressure_as(dev, dev_key, OomCaller::Placement);
         outcome = try_bind(None, &mut texels);
     }
     if matches!(outcome, BindOutcome::RefusedBudget) {
@@ -1565,7 +1565,7 @@ pub unsafe fn place(this: *mut c_void, va: usize, desc: &D3D12_RESOURCE_DESC, st
         if arena_budget_refused {
             let _ = reclaim_for_soft_budget_refusal(dev, dev_key, arena_size as u64);
         } else {
-            reclaim_under_pressure(dev, dev_key);
+            reclaim_under_pressure_as(dev, dev_key, OomCaller::Placement);
         }
         taken = take_or_make_unlocked(false, &mut created_arena, &mut budget_refused);
     }

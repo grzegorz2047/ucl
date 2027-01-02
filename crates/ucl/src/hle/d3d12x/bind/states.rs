@@ -25,6 +25,10 @@ pub(super) struct BindEntry {
     /// spec, legacy `UAV(NULL)` ONLY orders `UNORDERED_ACCESS`, so follow-up `#146` `COPY` and
     /// `RT -> SRV` enhanced barriers must NEVER be clean-elided.
     pub(super) legacy_uav_only: AtomicBool,
+    /// True after UAV/compute/draw/copy work may have promoted a `COMMON` UMA window buffer into
+    /// `UNORDERED_ACCESS` on this command list (not cleared by legacy `UAV(NULL)`, cleared on
+    /// reset/split or after the legacy copy-barrier fallback transitions back to `COMMON`).
+    pub(super) list_uav_written: AtomicBool,
     pub(super) last_global_sb: std::sync::atomic::AtomicU32,
     pub(super) last_global_sa: std::sync::atomic::AtomicU32,
     pub(super) last_global_ab: std::sync::atomic::AtomicU32,
@@ -40,6 +44,7 @@ impl Default for BindEntry {
             rt_ds_dirty: AtomicBool::new(true),
             last_global_valid: AtomicBool::new(false),
             legacy_uav_only: AtomicBool::new(false),
+            list_uav_written: AtomicBool::new(false),
             last_global_sb: std::sync::atomic::AtomicU32::new(0),
             last_global_sa: std::sync::atomic::AtomicU32::new(0),
             last_global_ab: std::sync::atomic::AtomicU32::new(0),
@@ -368,6 +373,9 @@ pub(in crate::hle::d3d12x) fn mark_uav_dirty(list: *mut c_void) {
         if entry.legacy_uav_only.load(Ordering::Acquire) {
             entry.legacy_uav_only.store(false, Ordering::Release);
         }
+        if !entry.list_uav_written.load(Ordering::Acquire) {
+            entry.list_uav_written.store(true, Ordering::Release);
+        }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
         }
@@ -383,6 +391,9 @@ pub(in crate::hle::d3d12x) fn mark_rt_ds_dirty(list: *mut c_void) {
         }
         if entry.legacy_uav_only.load(Ordering::Acquire) {
             entry.legacy_uav_only.store(false, Ordering::Release);
+        }
+        if !entry.list_uav_written.load(Ordering::Acquire) {
+            entry.list_uav_written.store(true, Ordering::Release);
         }
         if !entry.rt_ds_dirty.load(Ordering::Acquire) {
             entry.rt_ds_dirty.store(true, Ordering::Release);
@@ -404,6 +415,9 @@ pub(in crate::hle::d3d12x) fn reset_uav_dirty(list: *mut c_void) {
         }
         if entry.legacy_uav_only.load(Ordering::Acquire) {
             entry.legacy_uav_only.store(false, Ordering::Release);
+        }
+        if entry.list_uav_written.load(Ordering::Acquire) {
+            entry.list_uav_written.store(false, Ordering::Release);
         }
         if !entry.uma_uav_dirty.load(Ordering::Acquire) {
             entry.uma_uav_dirty.store(true, Ordering::Release);
@@ -510,6 +524,36 @@ pub(in crate::hle::d3d12x) fn is_legacy_uav_only(list: *mut c_void) -> bool {
     query_entry(list, false, |entry| entry.legacy_uav_only.load(Ordering::Acquire))
 }
 
+/// True iff UAV/compute/draw/copy work may have promoted a `COMMON` UMA window buffer into
+/// `UNORDERED_ACCESS` on `list` since reset/split or the last legacy copy-barrier fallback.
+pub(in crate::hle::d3d12x) fn has_list_uav_write(list: *mut c_void) -> bool {
+    query_entry(list, false, |entry| entry.list_uav_written.load(Ordering::Acquire))
+}
+
+/// Update barrier state after the legacy copy-barrier fallback emitted `UAV(NULL)` alongside
+/// real buffer transitions (`before -> target -> COMMON`, or `UAV(NULL)` alone when zero buffers
+/// need protection). Clears `uma_uav_dirty`, `rt_ds_dirty`, and `last_global_valid` (`UAV(NULL)`
+/// earns that). When `buffers_named` is true, sets `legacy_uav_only = true` and leaves
+/// `list_uav_written` untouched because only the buffers named in this plan were transitioned:
+/// subsequent copy barriers for any buffer are still emitted (starting from `UNORDERED_ACCESS`),
+/// while pure shader-to-shader UAV repeats can still be elided.
+pub(in crate::hle::d3d12x) fn clear_after_copy_barrier_fallback(
+    list: *mut c_void,
+    buffers_named: bool,
+) {
+    update_live_entry(list, |entry| {
+        entry.uma_uav_dirty.store(false, Ordering::Release);
+        entry.rt_ds_dirty.store(false, Ordering::Release);
+        entry.last_global_valid.store(false, Ordering::Release);
+        if buffers_named {
+            entry.legacy_uav_only.store(true, Ordering::Release);
+        } else {
+            entry.legacy_uav_only.store(false, Ordering::Release);
+            entry.list_uav_written.store(false, Ordering::Release);
+        }
+    });
+}
+
 /// True unless a full UMA/UAV-covering global barrier ran with no intervening GPU work, reset, or
 /// split. Fail-closed (`true`) for null or unseen lists.
 pub(in crate::hle::d3d12x) fn is_uma_uav_dirty(list: *mut c_void) -> bool {
@@ -566,6 +610,7 @@ impl BindStateBench {
                 rt_ds_dirty: AtomicBool::new(true),
                 last_global_valid: AtomicBool::new(false),
                 legacy_uav_only: AtomicBool::new(false),
+                list_uav_written: AtomicBool::new(false),
                 last_global_sb: std::sync::atomic::AtomicU32::new(0),
                 last_global_sa: std::sync::atomic::AtomicU32::new(0),
                 last_global_ab: std::sync::atomic::AtomicU32::new(0),

@@ -677,6 +677,7 @@ std::thread_local! {
     static TEST_PER_ACCESS_COHERENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_COHERENT_IMAGES: std::cell::Cell<Option<CoherentImagesMode>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_16BIT_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BYTE_STORE_CHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_WAVE_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_UNIFORM_BARRIER_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -747,6 +748,40 @@ pub(crate) fn native_16bit_store_wanted() -> bool {
     }
     parse_opt_out_flag(std::env::var("UCL_NATIVE_16BIT_STORE").ok().as_deref())
         && native_16bit_ops_supported()
+}
+
+#[cfg(test)]
+pub(crate) struct TestByteStoreCheckGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestByteStoreCheckGuard {
+    fn drop(&mut self) {
+        TEST_BYTE_STORE_CHECK.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_byte_store_check_for_test(on: bool) -> TestByteStoreCheckGuard {
+    let prev = TEST_BYTE_STORE_CHECK.with(|c| c.replace(Some(on)));
+    TestByteStoreCheckGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn byte_store_check_test_override() -> Option<bool> {
+    TEST_BYTE_STORE_CHECK.with(|c| c.get())
+}
+
+/// Whether `st_part` / `st_part_on` sub-dword stores load the dword first and skip
+/// `InterlockedAnd` / `InterlockedOr` when bits need not be cleared / set. Opt-in
+/// (`UCL_BYTE_STORE_CHECK=1`, default off).
+pub(crate) fn byte_store_check_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BYTE_STORE_CHECK.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_in_flag(std::env::var("UCL_BYTE_STORE_CHECK").ok().as_deref())
 }
 
 #[cfg(test)]
@@ -1592,20 +1627,72 @@ uint rla(uint v, uint l) {
     uint hw = h >> 5;
     uint lv_w = select(hw < 2u, select(hw == 0u, ucl_lv.x, ucl_lv.y), select(hw == 2u, ucl_lv.z, ucl_lv.w));
     uint nib = (lv_w >> (h & 28u)) & 15u;
-    // A whole-wave operation can request an unlaunched quad, e.g. the other
-    // row of a 16-lane wave. Keep the wave reads in range and supply zero
-    // instead of propagating an undefined lane into the reduction.
-    uint src = select(nib != 0u, (h & ~3u) + (uint)firstbitlow(nib), WaveGetLaneIndex());
+    // A whole-wave operation can request an unlaunched quad, e.g. the other row of a partial
+    // wave. When the partner quad has no live lanes, read from the first live quad in the
+    // partner's aligned power-of-two block, or fall back to the reading lane's
+    // own value `v` if that entire block is empty. `UCL_PS_ABSENT_LANE_ZERO` restores 0u for
+    // side-by-side comparisons.
     bool live = ((nib >> (h & 3u)) & 1u) != 0u;
+#ifdef UCL_PS_ABSENT_LANE_ZERO
+    uint src = select(nib != 0u, (h & ~3u) + (uint)firstbitlow(nib), WaveGetLaneIndex());
     uint w = WaveReadLaneAt(v, select(live, h, src));
     uint r0 = WaveReadLaneAt(q0, src), r1 = WaveReadLaneAt(q1, src), r2 = WaveReadLaneAt(q2, src), r3 = WaveReadLaneAt(q3, src);
     uint r = select((l & 2u) != 0u, select((l & 1u) != 0u, r3, r2), select((l & 1u) != 0u, r1, r0));
     w = select(nib != 0u, select(live, w, r), 0u);
+#else
+    uint d = (l ^ lane_id) & ~3u;
+    uint fbh = select(d != 0u, (uint)firstbithigh(d), 2u);
+    uint s = 1u << fbh;
+    uint base = l & ~(s - 1u);
+    uint block_mask = select(s >= 32u, 0xFFFFFFFFu, ((1u << (s & 31u)) - 1u) << (base & 31u));
+    uint m = lv_w & block_mask;
+    uint fb_src = (h & ~31u) + (uint)firstbitlow(m);
+    uint src = select(nib != 0u, (h & ~3u) + (uint)firstbitlow(nib), select(m != 0u, fb_src, WaveGetLaneIndex()));
+    uint w = WaveReadLaneAt(v, select(live, h, src));
+    uint r0 = WaveReadLaneAt(q0, src), r1 = WaveReadLaneAt(q1, src), r2 = WaveReadLaneAt(q2, src), r3 = WaveReadLaneAt(q3, src);
+    uint r = select((l & 2u) != 0u, select((l & 1u) != 0u, r3, r2), select((l & 1u) != 0u, r1, r0));
+    w = select(or(nib != 0u, m != 0u), select(live, w, r), v);
+#endif
     return select((l >> 2) == (lane_id >> 2), q, w);
 #else
     return WaveReadLaneAt(v, l + 32u * ucl_half);
 #endif
 }
+#ifdef UCL_PIXEL
+// Uniform lane read (`v_readlane`, `v_readfirstlane`) in pixel shaders: when the requested lane's
+// quad has no live lanes, read the last live lane strictly below `l` (or the first live lane in
+// the wave if none is below) so every lane receives the exact same scalar value.
+uint rla_uniform(uint v, uint l) {
+#ifdef UCL_PS_ABSENT_LANE_ZERO
+    return rla(v, l);
+#else
+    uint q0 = QuadReadLaneAt(v, 0u), q1 = QuadReadLaneAt(v, 1u), q2 = QuadReadLaneAt(v, 2u), q3 = QuadReadLaneAt(v, 3u);
+    uint q = select((l & 2u) != 0u, select((l & 1u) != 0u, q3, q2), select((l & 1u) != 0u, q1, q0));
+    uint h = l + 32u * ucl_half;
+    uint4 ucl_lv = WaveActiveBallot(true);
+    uint hw = h >> 5;
+    uint lv_w = select(hw < 2u, select(hw == 0u, ucl_lv.x, ucl_lv.y), select(hw == 2u, ucl_lv.z, ucl_lv.w));
+    uint nib = (lv_w >> (h & 28u)) & 15u;
+    bool live = ((nib >> (h & 3u)) & 1u) != 0u;
+    uint lo = select(and(ucl_w32, ucl_half != 0u), ucl_lv.y, ucl_lv.x);
+    uint hi = select(ucl_w32, 0u, ucl_lv.y);
+    uint l31 = l & 31u;
+    bool in_hi = l >= 32u;
+    uint sub_mask = (1u << l31) - 1u;
+    uint lo_below = lo & select(in_hi, 0xFFFFFFFFu, sub_mask);
+    uint hi_below = hi & select(in_hi, sub_mask, 0u);
+    uint first_any = select(lo != 0u, (uint)firstbitlow(lo), 32u + (uint)firstbitlow(hi));
+    uint last_below = select(hi_below != 0u, 32u + (uint)firstbithigh(hi_below), select(lo_below != 0u, (uint)firstbithigh(lo_below), first_any));
+    uint fb_hw = last_below + 32u * ucl_half;
+    uint src = select(nib != 0u, (h & ~3u) + (uint)firstbitlow(nib), fb_hw);
+    uint w = WaveReadLaneAt(v, select(live, h, src));
+    uint r0 = WaveReadLaneAt(q0, src), r1 = WaveReadLaneAt(q1, src), r2 = WaveReadLaneAt(q2, src), r3 = WaveReadLaneAt(q3, src);
+    uint r = select((l & 2u) != 0u, select((l & 1u) != 0u, r3, r2), select((l & 1u) != 0u, r1, r0));
+    w = select(and(nib != 0u, !live), r, w);
+    return select((l >> 2) == (lane_id >> 2), q, w);
+#endif
+}
+#endif
 bool lanebit_at(uint lo, uint hi, uint l) { return ((select(l < 32u, lo, hi) >> (l & 31u)) & 1u) != 0u; }
 uint sdwa_sel(uint x, uint sel, bool sext) {
     if (sel >= 6u) return x;

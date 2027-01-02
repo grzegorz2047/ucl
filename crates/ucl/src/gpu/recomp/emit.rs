@@ -496,6 +496,8 @@ impl Em {
     fn rla_uniform_fn(&self) -> &'static str {
         if self.x64() {
             "ucl_x_rla_uniform"
+        } else if matches!(self.opt.mode, Mode::Pixel(_)) {
+            "rla_uniform"
         } else {
             "rla"
         }
@@ -1211,7 +1213,7 @@ mod shader;
 mod prelude;
 use prelude::*;
 pub(crate) use prelude::{
-    code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
+    byte_store_check_wanted, code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
     coherent_images_for_insts, coherent_images_mode, direct_mesh_wanted, has_glc_or_dlc_image_load,
     has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
     parse_coherent_images_mode, parse_opt_in_flag, parse_opt_out_flag,
@@ -1226,8 +1228,8 @@ pub(crate) use prelude::{
 };
 #[cfg(test)]
 pub(crate) use prelude::{
-    coherent_images_test_override, native_16bit_store_test_override,
-    per_access_coherent_test_override, set_coherent_images_for_test,
+    byte_store_check_test_override, coherent_images_test_override, native_16bit_store_test_override,
+    per_access_coherent_test_override, set_byte_store_check_for_test, set_coherent_images_for_test,
     set_coherent_images_mode_for_test, set_native_16bit_store_for_test,
     set_per_access_coherent_for_test, set_two_pass_mesh_preclear_nan_for_test,
     set_uniform_mem_handles_for_test,
@@ -1370,7 +1372,15 @@ mod tests {
                 uint last_live = 32u * last_word + firstbithigh(live[last_word]);\n\
                 // WaveReadLaneAt in rla_ref is undefined for a completely inactive quad.\n\
                 uint empty_q = firstbitlow(~wqm(live.x));\n\
-                bool ok_empty = empty_q == 0xFFFFFFFFu || rla(v, empty_q & 31u) == 0u;\n\
+                uint eq = empty_q & 31u;\n\
+                uint eq_d = (eq ^ lane_id) & ~3u;\n\
+                uint eq_fbh = eq_d != 0u ? (uint)firstbithigh(eq_d) : 2u;\n\
+                uint eq_s = 1u << eq_fbh;\n\
+                uint eq_base = eq & ~(eq_s - 1u);\n\
+                uint eq_bmask = eq_s >= 32u ? 0xFFFFFFFFu : ((1u << (eq_s & 31u)) - 1u) << (eq_base & 31u);\n\
+                uint eq_m = live.x & eq_bmask;\n\
+                uint eq_want = eq_m != 0u ? rla_ref(v, (firstbitlow(eq_m) & ~3u) | (eq & 3u)) : v;\n\
+                bool ok_empty = empty_q == 0xFFFFFFFFu || rla(v, eq) == eq_want;\n\
                 uint qx = rla(v, lane_id ^ 1u);\n\
                 uint qy = rla(v, lane_id ^ 2u);\n\
                 bool ok_q = qx == rla_ref(v, lane_id ^ 1u) && qy == rla_ref(v, lane_id ^ 2u) && rla(v, lane_id ^ 3u) == rla_ref(v, lane_id ^ 3u);\n\

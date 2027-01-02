@@ -377,9 +377,23 @@ pub struct Lw {
     pub per_access_coherent: bool,
     /// Whether the current instruction's flat-memory accesses use `globallycoherent` handles.
     pub cur_mem_coherent: bool,
+    /// Temporary per-call override forcing `heap_mem_coherent()` to `Some(true)` for
+    /// `byte_store_check` pre-check loads (and paired atomics) without making the rest of
+    /// the shader globally coherent.
+    pub force_mem_coherent: bool,
     /// `UCL_NATIVE_16BIT_STORE=1` (and host `Native16BitShaderOpsSupported`): emit SM 6.2
     /// `rawBufferStore.i16` for 2-byte-aligned 16-bit stores instead of atomic RMW pairs.
     pub native_16bit_store: bool,
+    /// `UCL_BYTE_STORE_CHECK=1`: load dword before `st_part` / `st_part_on` atomics and
+    /// skip `And` / `Or` when no bits need clearing / setting (guarded against stale loads).
+    pub byte_store_check: bool,
+    /// Whole-program coherence of root memory windows (`cs.is_some() && needs_coherent_mem`).
+    pub root_mem_coherent: bool,
+    /// Program contains a memory cache-invalidation instruction (`S_DCACHE_INV`, `S_GL1_INV`,
+    /// `BUFFER_GL0_INV`, `BUFFER_GL1_INV`).
+    pub has_mem_cache_inv: bool,
+    /// Current instruction is marked coherent (`GLC`/`DLC`/`SLC`, atomic, or cache-inv).
+    pub cur_access_marked_coherent: bool,
     /// `UCL_UNIFORM_MEM_HANDLES=1` (compute/mesh/kernel entries): mark provably
     /// wave-uniform heap memory-window and image/sampler handles as uniform (`nonuniform = false`),
     /// and share one block-local handle across `st_part`'s AND+OR pair.
@@ -551,6 +565,10 @@ pub struct Lw {
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,
+    /// Pixel shaders: when a partner quad has no live lanes in `rla`, keep the reading lane's own
+    /// value `v` and keep all `WaveReadLaneAt` indices in range (default `true`; disabled with
+    /// `UCL_PS_ABSENT_LANE_OWN=0` for side-by-side comparison).
+    pub ps_absent_lane_own: bool,
     /// set when an exchange was needed where it is not supported
     pub exchange_error: Option<String>,
     pub pc: u64,
@@ -1434,7 +1452,26 @@ impl Lw {
     /// Effective descriptor-heap coherence for the current instruction (`None` when using root windows).
     #[inline]
     pub(crate) fn heap_mem_coherent(&self) -> Option<bool> {
-        self.heap_mem.map(|whole| whole && self.cur_mem_coherent)
+        self.heap_mem
+            .map(|whole| self.force_mem_coherent || (whole && self.cur_mem_coherent))
+    }
+
+    #[inline]
+    pub(crate) fn mem_handle_is_coherent(&self) -> bool {
+        self.heap_mem_coherent().unwrap_or(self.root_mem_coherent)
+    }
+
+    #[inline]
+    pub(crate) fn has_device_mem_barrier(&self) -> bool {
+        self.has_mem_cache_inv
+            || self.global_uav_sync
+            || self.group_uav_fence != 0
+            || self.track_global_order
+    }
+
+    #[inline]
+    pub(crate) fn use_byte_store_check(&self) -> bool {
+        self.byte_store_check && (self.heap_mem.is_some() || self.root_mem_coherent)
     }
 
     pub fn inst(&mut self, d: &Decoded) -> LResult<()> {
@@ -1445,8 +1482,8 @@ impl Lw {
         self.cur_win_bounded_fast = None;
         self.cur_img_srsrc_nonuniform = !self.uniform_mem_handles || !self.sgprs_uniform();
         self.cur_img_ssamp_nonuniform = self.cur_img_srsrc_nonuniform;
-        self.cur_mem_coherent = !self.per_access_coherent
-            || crate::gpu::recomp::inst_is_coherent_mem(d).is_some();
+        self.cur_access_marked_coherent = crate::gpu::recomp::inst_is_coherent_mem(d).is_some();
+        self.cur_mem_coherent = !self.per_access_coherent || self.cur_access_marked_coherent;
         if let Some(seeds) = self.waterfall_seeds.get(&d.pc).cloned() {
             let act = self.act();
             let z = self.c(0);

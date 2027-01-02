@@ -686,6 +686,11 @@ fn buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_
     crate::gpu::desc::buffer_words(base, stride, records as u32, fmt)
 }
 
+#[cfg(test)]
+pub(super) fn test_buffer_view(res: usize, format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT, first: u64, n: u32, stride: u32, raw: bool) -> [u32; 4] {
+    buffer_view(res, format, first, n, stride, raw)
+}
+
 fn note_buffer_view() {
     if NON_UMA_BUFFER_VIEWS.fetch_add(1, Ordering::Relaxed) == 0 {
         crate::xlog_warn!("buffer view in the console heap: the buffer is not in UMA – the shader gets an empty V# (num_records 0)");

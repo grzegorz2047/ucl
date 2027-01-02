@@ -294,12 +294,26 @@ pub(in crate::hle::d3d12x) fn release_allocator_res(allocator: usize) {
 /// queues are past a fence value signalled now within `DRAIN_WAIT`. (An adopted buffer waits for
 /// that as well: some in the pool are only taken to be done, after `UNKNOWN_RES_AGE`.)
 pub(in crate::hle::d3d12x) fn drain_free_res() -> u64 {
+    let_free_res_go(|free| free.drain_all().0)
+}
+
+/// `drain_free_res` for the reclaim worker, which comes every few seconds while memory is short:
+/// the few buffers that the next frames take again stay (`UCL_TWO_PASS_HARD_KEEP`).
+pub(in crate::hle::d3d12x) fn trim_free_res() -> u64 {
+    // (counters and settings read outside the lock, as in `free_res_with_policy`)
+    let (presents, boundaries) = super::super::present::counters();
+    let keep = hard_keep_now();
+    let_free_res_go(|free| {
+        free.presents = presents.max(boundaries);
+        free.take_all_but(std::time::Instant::now(), keep, HARD_KEEP_BYTES)
+    })
+}
+
+fn let_free_res_go(take: impl FnOnce(&mut FreePool<TwoPassBuf>) -> Vec<TwoPassBuf>) -> u64 {
     const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
     reclaim_fenced();
-    let (gone, bytes) = match FREE_RES.try_lock() {
-        Ok(mut free) => free.drain_all(),
-        Err(_) => (Vec::new(), 0),
-    };
+    let gone = FREE_RES.try_lock().map_or(Vec::new(), |mut free| take(&mut free));
+    let bytes: u64 = gone.iter().map(|b| b.bytes).sum();
     if super::super::dred::dred_ei() && !gone.is_empty() {
         let ids: Vec<u64> = gone.iter().map(|b| b.id).collect();
         crate::xlog_info!(
@@ -392,11 +406,13 @@ pub(super) struct FreePool<T> {
     pub(super) cap: u64,
     pub(super) presents: u64,
     pub(super) keep: u64,
+    /// `keep` holds for the newest of them up to this many bytes
+    pub(super) keep_bytes: u64,
 }
 
 impl<T> FreePool<T> {
     pub(super) const fn new(cap: u64) -> Self {
-        FreePool { free: Vec::new(), bytes: 0, cap, presents: 0, keep: 0 }
+        FreePool { free: Vec::new(), bytes: 0, cap, presents: 0, keep: 0, keep_bytes: u64::MAX }
     }
 
     /// Evict the oldest kept items while `self.bytes > self.cap`.
@@ -460,15 +476,18 @@ impl<T> FreePool<T> {
         )
     }
 
-    /// What was kept `age` or longer at `now` and for `keep` presents (or `FREE_RES_LATEST`), no
-    /// recording having taken it.
+    /// What was kept `age` or longer at `now` and for `keep` presents (or `FREE_RES_LATEST`, or
+    /// past `keep_bytes`), no recording having taken it.
     pub(super) fn take_idle(&mut self, now: std::time::Instant, age: std::time::Duration) -> Vec<T> {
+        let mut left = self.bytes;
         let n = self
             .free
             .iter()
-            .take_while(|&&((at, presents), ..)| {
+            .take_while(|&&((at, presents), b, ..)| {
                 let idle = now.saturating_duration_since(at);
-                idle >= age && (self.presents.saturating_sub(presents) >= self.keep || idle >= FREE_RES_LATEST)
+                let kept = self.presents.saturating_sub(presents) < self.keep && left <= self.keep_bytes;
+                left -= b;
+                idle >= age && (!kept || idle >= FREE_RES_LATEST)
             })
             .count();
         self.free
@@ -478,6 +497,14 @@ impl<T> FreePool<T> {
                 t
             })
             .collect()
+    }
+
+    /// Take all, of any age, but the newest `bytes` that came back in the last `keep` presents.
+    pub(super) fn take_all_but(&mut self, now: std::time::Instant, keep: u64, bytes: u64) -> Vec<T> {
+        let policy = (std::mem::replace(&mut self.keep, keep), std::mem::replace(&mut self.keep_bytes, bytes));
+        let gone = self.take_idle(now, std::time::Duration::ZERO);
+        (self.keep, self.keep_bytes) = policy;
+        gone
     }
 
     /// Take every buffer currently kept in the pool (for OOM pressure recovery).

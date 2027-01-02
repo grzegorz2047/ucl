@@ -155,6 +155,10 @@ pub(super) struct BuildTimeline {
     dequeue_us: AtomicU64,
     translate_start_us: AtomicU64,
     translate_end_us: AtomicU64,
+    /// Start of the translation going on (0: none), and the time of all that ended: a build put
+    /// back between two of them is not translating.
+    translate_open_us: AtomicU64,
+    translate_us: AtomicU64,
     slot_enter_us: AtomicU64,
     slot_exit_us: AtomicU64,
     driver_start_us: AtomicU64,
@@ -171,6 +175,8 @@ pub(super) struct TimelineSnapshot {
     pub(super) dequeue_us: u64,
     pub(super) translate_start_us: u64,
     pub(super) translate_end_us: u64,
+    /// Translating, all attempts together (`translate_start_us` is the first's, the end the last's).
+    pub(super) translate_us: u64,
     pub(super) slot_enter_us: u64,
     pub(super) slot_exit_us: u64,
     pub(super) driver_start_us: u64,
@@ -188,6 +194,8 @@ impl BuildTimeline {
             dequeue_us: AtomicU64::new(0),
             translate_start_us: AtomicU64::new(0),
             translate_end_us: AtomicU64::new(0),
+            translate_open_us: AtomicU64::new(0),
+            translate_us: AtomicU64::new(0),
             slot_enter_us: AtomicU64::new(0),
             slot_exit_us: AtomicU64::new(0),
             driver_start_us: AtomicU64::new(0),
@@ -236,11 +244,16 @@ impl BuildTimeline {
     #[inline]
     pub(super) fn note_translate_start_at(&self, t: u64) {
         let _ = self.translate_start_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
+        let _ = self.translate_open_us.compare_exchange(0, t, Ordering::Relaxed, Ordering::Relaxed);
         self.set_stage(BuildStage::Translating);
     }
 
     #[inline]
     pub(super) fn note_translate_end_at(&self, t: u64) {
+        let open = self.translate_open_us.swap(0, Ordering::Relaxed);
+        if open != 0 {
+            self.translate_us.fetch_add(t.saturating_sub(open), Ordering::Relaxed);
+        }
         self.translate_end_us.store(t, Ordering::Relaxed);
         self.leave_if_current(BuildStage::Translating, BuildStage::PreDriver);
     }
@@ -297,6 +310,7 @@ impl BuildTimeline {
             dequeue_us: self.dequeue_us.load(Ordering::Relaxed),
             translate_start_us: self.translate_start_us.load(Ordering::Relaxed),
             translate_end_us: self.translate_end_us.load(Ordering::Relaxed),
+            translate_us: self.translate_us.load(Ordering::Relaxed),
             slot_enter_us: self.slot_enter_us.load(Ordering::Relaxed),
             slot_exit_us: self.slot_exit_us.load(Ordering::Relaxed),
             driver_start_us: self.driver_start_us.load(Ordering::Relaxed),
@@ -325,7 +339,7 @@ impl TimelineSnapshot {
         format!(
             "tl_ms(q={} tr={} slot={} drv={} store={} wake={})",
             fmt_phase_ms(self.enqueue_us, self.dequeue_us),
-            fmt_phase_ms(self.translate_start_us, self.translate_end_us),
+            if self.translate_end_us == 0 { "-".to_string() } else { (self.translate_us / 1000).to_string() },
             fmt_phase_ms(self.slot_enter_us, self.slot_exit_us),
             fmt_phase_ms(self.driver_start_us, self.driver_end_us),
             fmt_phase_ms(self.driver_end_us, self.complete_us),

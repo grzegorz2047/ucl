@@ -1511,7 +1511,9 @@ unsafe fn pc_execute_validated<E>(
     // (main's ordered queue turn: re-entrant, so a caller already in it keeps it)
     super::super::queue_submit::with(q as usize, || {
         validate()?;
-        super::super::deferred_queue::submit_execute_raw(q, &one, || f(q, 1, one.as_ptr()));
+        super::super::deferred_queue::submit_execute_raw(q, &one, || {
+            super::super::submit_stalls::timed(super::super::submit_stalls::Kind::Copies, || f(q, 1, one.as_ptr()));
+        });
         Ok(())
     })
 }

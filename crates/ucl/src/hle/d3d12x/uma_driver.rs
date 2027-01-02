@@ -281,7 +281,7 @@ pub(super) struct Remade {
 /// of the first coherent window; a 16-window layout's further ones are one CUSTOM heap each).
 pub(super) unsafe fn remake_window(device: &ID3D12Device, base: usize, size: usize, first: bool) -> Result<Remade, String> {
     if let Some(ranges) = mixed_ranges().filter(|_| first) {
-        if gpu_upload_heaps(device) {
+        if gpu_upload_heaps_inner(device) {
             return remake_mixed(device, base, size, &ranges);
         }
         crate::xlog_warn!("D3D12.X: UCL_UMA_DRIVER=mixed: the adapter has no GPU_UPLOAD heaps (Resizable BAR off?), so the coherent window is one CUSTOM heap");
@@ -294,7 +294,12 @@ pub(super) unsafe fn remake_window(device: &ID3D12Device, base: usize, size: usi
 /// Whether the adapter makes `GPU_UPLOAD` heaps (`D3D12_OPTIONS16`; needs Resizable BAR). Asked
 /// before the window is released: a segment's mapping stays with the driver after its heap is
 /// dropped, so a window cannot be made whole again once a segment has been mapped.
-unsafe fn gpu_upload_heaps(device: &ID3D12Device) -> bool {
+#[cfg(test)]
+pub(super) unsafe fn gpu_upload_heaps(device: &ID3D12Device) -> bool {
+    gpu_upload_heaps_inner(device)
+}
+
+unsafe fn gpu_upload_heaps_inner(device: &ID3D12Device) -> bool {
     let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
     device
         .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16, &mut opts as *mut _ as *mut c_void, std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS16>() as u32)
@@ -425,7 +430,7 @@ unsafe fn stop_unbacked(base: usize, size: usize, got: *mut c_void, why: &str) -
 /// (a segment that refuses it fails the remake); the `GPU_UPLOAD` ones are not, and are read
 /// through `read_vram_bytes`. On failure the window is the title's memory again, its pages as they
 /// were.
-unsafe fn remake_mixed(device: &ID3D12Device, base: usize, size: usize, vram_ranges: &[(usize, usize)]) -> Result<Remade, String> {
+pub(super) unsafe fn remake_mixed(device: &ID3D12Device, base: usize, size: usize, vram_ranges: &[(usize, usize)]) -> Result<Remade, String> {
     let t0 = std::time::Instant::now();
     let spec = build_segments(size, vram_ranges)?;
     let min_seg = spec.iter().map(|s| s.1).min().unwrap_or(64 << 20);
@@ -614,7 +619,7 @@ impl Drop for VramReader {
     }
 }
 
-unsafe fn make_readback(device: &ID3D12Device, cap: usize) -> Result<(ID3D12Resource, *mut u8), String> {
+pub(super) unsafe fn make_readback(device: &ID3D12Device, cap: usize) -> Result<(ID3D12Resource, *mut u8), String> {
     let mut rb: Option<ID3D12Resource> = None;
     let desc = D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_NONE, ..buffer_desc(cap) };
     device

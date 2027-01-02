@@ -727,7 +727,7 @@ struct State {
 
 mod two_pass_buffers;
 use two_pass_buffers::*;
-pub(super) use two_pass_buffers::{sample_scratch_pressure, two_pass_submitted};
+pub(super) use two_pass_buffers::{sample_scratch_pressure, two_pass_counts, two_pass_submitted};
 
 mod two_pass_holders;
 use two_pass_holders::*;
@@ -745,16 +745,17 @@ pub(super) use shared_records::{lock_warp_tests_for_test, make_and_let_go_two_pa
 
 mod free_buffers;
 use free_buffers::*;
-pub(super) use free_buffers::{drain_free_res, release_allocator_res};
+pub(super) use free_buffers::{drain_free_res, release_allocator_res, trim_free_res};
 
 mod states;
 use states::*;
 pub use states::activity;
 pub use states::draws_including_pc;
 pub(super) use states::{
-    clear_after_legacy_uav_barrier, clear_rt_ds_dirty, clear_uav_dirty, clear_uma_uav_dirty,
-    is_legacy_uav_only, is_rt_ds_dirty, is_uav_dirty, is_uma_uav_dirty, last_global_barrier,
-    mark_rt_ds_dirty, mark_uav_dirty, note_last_global_barrier, reset_uav_dirty,
+    clear_after_copy_barrier_fallback, clear_after_legacy_uav_barrier, clear_rt_ds_dirty,
+    clear_uav_dirty, clear_uma_uav_dirty, has_list_uav_write, is_legacy_uav_only, is_rt_ds_dirty,
+    is_uav_dirty, is_uma_uav_dirty, last_global_barrier, mark_rt_ds_dirty, mark_uav_dirty,
+    note_last_global_barrier, reset_uav_dirty,
 };
 #[cfg(feature = "pipeline-resolution-bench")]
 pub use states::BindStateBench;

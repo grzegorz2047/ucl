@@ -1,7 +1,7 @@
 #![cfg(feature = "t-core-host")]
 use super::{
-    add, add_code, add_source, code_of, direct_sources, token, Tok, PER_LANE_SOURCES, PREPARATION_LAYOUT_SOURCES,
-    TRANSLATOR_SOURCES,
+    add, add_code, add_source, code_of, direct_sources, quoted_switches, token, Tok, PER_LANE_SOURCES,
+    PREPARATION_LAYOUT_SOURCES, TRANSLATOR_SOURCES,
 };
 
 fn hash(f: fn(&mut u64, &[u8]), text: &[u8]) -> u64 {
@@ -316,4 +316,11 @@ fn every_recomp_source_is_accounted_for() {
             );
         }
     }
+}
+
+#[test]
+fn quoted_switches_are_whole_names_between_quotes() {
+    let source = r#"var("UCL_B_2"); // UCL_COMMENT and "UCL_A"
+        log("UCL_LOG=1 is on"); starts_with("UCL_"); var("UCL_B_2"); "UCL_lower""#;
+    assert_eq!(quoted_switches(source), ["UCL_A", "UCL_B_2"]);
 }

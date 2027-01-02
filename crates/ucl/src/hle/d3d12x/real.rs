@@ -230,7 +230,7 @@ use compute_pso::*;
 mod uma_windows;
 use uma_windows::*;
 pub use uma_windows::{console_buffer, console_buffers, uma_gpu_va, uma_va_of, uma_window_vas};
-pub(super) use uma_windows::{UniqueConsoleBuffer, console_buffer_room_at_va, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_window_buffer_gpu, uma_window_va};
+pub(super) use uma_windows::{UniqueConsoleBuffer, console_buffer_room_at_va, forget_late_release_uma_buffer, set_uma_window, try_any_console_buffer_overlaps_va, try_any_other_console_buffer_overlaps_va, try_unique_console_buffer_at_va, uma_window_buffer_gpu, uma_window_raws, uma_window_va};
 pub(crate) use uma_windows::uma_dxgi_bytes_for;
 #[cfg(test)]
 pub(super) use uma_windows::note_test_late_release_uma_buffer;
@@ -1130,7 +1130,7 @@ pub(super) unsafe fn raw_native_queue_execute_unlocked(queue: &ID3D12CommandQueu
     let raw = queue.as_raw();
     type F = unsafe extern "system" fn(*mut c_void, u32, *const *mut c_void);
     let f: F = std::mem::transmute(native_queue_fn(raw, 10));
-    f(raw, lists.len() as u32, lists.as_ptr());
+    super::submit_stalls::timed(super::submit_stalls::Kind::Held, || f(raw, lists.len() as u32, lists.as_ptr()));
 }
 
 /// Direct native PC `Signal` without acquiring `queue_submit` (for `deferred_queue` flushing).
@@ -1168,7 +1168,7 @@ pub(crate) unsafe fn native_queue_execute(queue: &ID3D12CommandQueue, list: &ID3
         super::deferred_queue::submit_execute(queue, list, || {
             let f: F = std::mem::transmute(f);
             let list = list.as_raw();
-            f(raw, 1, &list);
+            super::submit_stalls::timed(super::submit_stalls::Kind::Other, || f(raw, 1, &list));
         });
     });
 }
@@ -2948,6 +2948,9 @@ pub(super) unsafe extern "system" fn dev_create_committed_resource3(
     this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, a7: usize, a8: usize, riid: *const GUID, ppv: *mut *mut c_void,
 ) -> HRESULT {
     let hr = dev_create_committed_resource3_inner(this, a1, a2, a3, a4, a5, a6, a7, a8, riid, ppv);
+    if hr >= 0 {
+        super::submit_stalls::committed_made(a1, a3);
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !is_own_object(Kind::Resource) {
         note_adopted_committed_resource(this, *ppv);
     }
@@ -2959,6 +2962,9 @@ pub(super) unsafe extern "system" fn dev_create_committed_resource(
     this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, riid: *const GUID, ppv: *mut *mut c_void,
 ) -> HRESULT {
     let hr = dev_create_committed_resource_inner(this, a1, a2, a3, a4, a5, riid, ppv);
+    if hr >= 0 {
+        super::submit_stalls::committed_made(a1, a3);
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !is_own_object(Kind::Resource) {
         note_adopted_committed_resource(this, *ppv);
     }
@@ -2970,6 +2976,9 @@ pub(super) unsafe extern "system" fn dev_create_committed_resource1(
     this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, riid: *const GUID, ppv: *mut *mut c_void,
 ) -> HRESULT {
     let hr = dev_create_committed_resource1_inner(this, a1, a2, a3, a4, a5, a6, riid, ppv);
+    if hr >= 0 {
+        super::submit_stalls::committed_made(a1, a3);
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !is_own_object(Kind::Resource) {
         note_adopted_committed_resource(this, *ppv);
     }
@@ -2981,6 +2990,9 @@ pub(super) unsafe extern "system" fn dev_create_committed_resource2(
     this: *mut c_void, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize, a6: usize, riid: *const GUID, ppv: *mut *mut c_void,
 ) -> HRESULT {
     let hr = dev_create_committed_resource2_inner(this, a1, a2, a3, a4, a5, a6, riid, ppv);
+    if hr >= 0 {
+        super::submit_stalls::committed_made(a1, a3);
+    }
     if hr >= 0 && !ppv.is_null() && !(*ppv).is_null() && !is_own_object(Kind::Resource) {
         note_adopted_committed_resource(this, *ppv);
     }
@@ -3025,6 +3037,7 @@ unsafe fn placed_in_heap_x(this: *mut c_void, heap: usize, offset: usize, desc: 
                 }
                 return hr;
             }
+            // Note: place_at_title_address already logged xlog_error! once for coherent-window failures.
         }
     }
     if let Some(hr) = own_memory_if_larger_on_the_pc(this, heap, offset, desc, state, clear, riid, ppv) {
@@ -3336,6 +3349,7 @@ unsafe fn native_create_committed_resource_raw(
         let f: F = std::mem::transmute(orig_fn(raw, pc_slot!("ID3D12Device", "CreateCommittedResource")));
         let hr = f(raw, heap, 0, desc, state, std::ptr::null(), iid, &mut out);
         if hr >= 0 && !out.is_null() {
+            super::submit_stalls::committed_made(heap as *const _ as usize, desc as *const _ as usize);
             return Ok(ID3D12Resource::from_raw(out));
         }
         return Err(if hr < 0 { hr } else { windows_sys::Win32::Foundation::E_FAIL });
@@ -5747,7 +5761,9 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
         super::queue_submit::with(this as usize, || {
             if n > 0 && !lists.is_null() {
                 let slice = std::slice::from_raw_parts(lists, n as usize);
-                super::deferred_queue::submit_execute_raw(this, slice, || f(this, n, lists));
+                super::deferred_queue::submit_execute_raw(this, slice, || {
+                    super::submit_stalls::timed(super::submit_stalls::Kind::Own, || f(this, n, lists));
+                });
             } else if !super::deferred_queue::is_queue_held(this as usize) {
                 f(this, n, lists);
             }
@@ -5904,7 +5920,9 @@ unsafe extern "system" fn q_execute_command_lists(this: *mut c_void, n: u32, lis
                                         {
                                             let _in_driver = super::gpu_watchdog::in_driver(super::gpu_watchdog::Call::Execute);
                                             super::deferred_queue::submit_execute_raw(this, exec_lists, || {
-                                                f(this, exec_lists.len() as u32, exec_lists.as_ptr());
+                                                super::submit_stalls::timed(super::submit_stalls::Kind::Title, || {
+                                                    f(this, exec_lists.len() as u32, exec_lists.as_ptr());
+                                                });
                                             });
                                         }
                                         let took = started.elapsed();

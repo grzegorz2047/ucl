@@ -1909,6 +1909,51 @@ pub(super) fn drain_free() -> u64 {
     bytes
 }
 
+/// OOM recovery helper for [`take`]: always tries the driver first, drains idle upload buffers
+/// and retries once if any were freed, then delegates to `reclaim_and_retry` (per-class `OomRest`
+/// for `OomClass::Upload`). If resting (`None`), keeps the original OOM error so `upload_rounds`
+/// retries the batch later without starving or losing stores.
+fn take_with_oom_recovery<T, E>(
+    req_bytes: u64,
+    cap_bytes: u64,
+    mut try_create: impl FnMut() -> Result<T, E>,
+    drain_idle: impl FnOnce() -> u64,
+    reclaim_and_retry: impl FnOnce(&mut dyn FnMut() -> Result<T, E>) -> Option<Result<T, E>>,
+    is_oom: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    static UPLOAD_OOM_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let first = try_create();
+    let Err(err) = first else { return first };
+    if !is_oom(&err) {
+        return Err(err);
+    }
+    let freed_idle = drain_idle();
+    let mut after_idle = Err(err);
+    if freed_idle > 0 {
+        let retry_idle = try_create();
+        match retry_idle {
+            ok @ Ok(_) => return ok,
+            Err(e2) if !is_oom(&e2) => return Err(e2),
+            Err(e2) => after_idle = Err(e2),
+        }
+    }
+    let mut outcome_label = "rested";
+    let final_res = match reclaim_and_retry(&mut try_create) {
+        Some(r) => {
+            outcome_label = if r.is_ok() { "reclaimed_ok" } else { "reclaimed_oom" };
+            r
+        }
+        None => after_idle,
+    };
+    let n = UPLOAD_OOM_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 8 || n.is_power_of_two() {
+        crate::xlog_info!(
+            "D3D12.X: texture upload take OOM #{n}: req_bytes={req_bytes} cap_bytes={cap_bytes} freed_idle={freed_idle} outcome={outcome_label}",
+        );
+    }
+    final_res
+}
+
 /// A job whose buffer takes `bytes` bytes.
 unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
     let key = dev.as_raw() as usize;
@@ -1938,19 +1983,27 @@ unsafe fn take(dev: &ID3D12Device, bytes: u64) -> Result<Job, String> {
         ..Default::default()
     };
     let mut buf: Option<ID3D12Resource> = None;
-    let create_res = super::title_textures::own_work(|| {
-        dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
-    });
-    let create_res = match create_res {
-        Err(err) if err.code() == windows::Win32::Foundation::E_OUTOFMEMORY => {
-            let _ = drain_free();
-            super::vram::reclaim_under_pressure_for(dev.as_raw());
+    let create_res = take_with_oom_recovery(
+        bytes,
+        cap,
+        || {
+            buf = None;
             super::title_textures::own_work(|| {
                 dev.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buf)
             })
-        }
-        other => other,
-    };
+        },
+        || drain_free(),
+        |retry| {
+            super::vram::reclaim_and_retry_for_as(
+                dev.as_raw(),
+                super::vram::OomClass::Upload,
+                super::vram::OomCaller::Upload,
+                retry,
+                |r| r.is_ok(),
+            )
+        },
+        |err| err.code() == windows::Win32::Foundation::E_OUTOFMEMORY,
+    );
     create_res.map_err(e)?;
     let buf = buf.ok_or("texture upload buffer")?;
     let mut p: *mut c_void = std::ptr::null_mut();

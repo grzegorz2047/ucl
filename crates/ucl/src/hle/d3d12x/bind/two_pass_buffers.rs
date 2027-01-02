@@ -28,6 +28,43 @@ pub(super) const OVER_BUDGET_KEEP_BYTES: u64 = 64 << 20;
 /// consecutive presents without recreating them every frame.
 pub(super) const OVER_BUDGET_KEEP_PRESENTS: u64 = 8;
 
+/// Under hard pressure the idle buffers are kept for this many presents, at most
+/// `HARD_KEEP_BYTES` of them. A frame takes about 15 blocks of arguments (256 KiB) and is longer
+/// than `HARD_IDLE`, so without this each frame made its own. vkd3d clears each new one in a
+/// submit of its own, and a submit waits (a frame of the GPU's, about a second) once 16 of those
+/// are not done.
+pub(super) const HARD_KEEP_PRESENTS: u64 = 3;
+pub(super) const HARD_KEEP_BYTES: u64 = 8 << 20;
+
+/// `UCL_TWO_PASS_HARD_KEEP=<presents>`: instead of `HARD_KEEP_PRESENTS`; 0 keeps none.
+fn hard_keep_presents() -> u64 {
+    static KEEP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = parse_keep_override(std::env::var("UCL_TWO_PASS_HARD_KEEP").ok().as_deref()).unwrap_or(HARD_KEEP_PRESENTS);
+        crate::xlog_info!("D3D12.X: under hard pressure up to {} MiB of idle two-pass buffers are kept for {keep} presents (UCL_TWO_PASS_HARD_KEEP)", HARD_KEEP_BYTES >> 20);
+        keep
+    })
+}
+
+/// How many presents the idle buffers are kept for under hard pressure: `hard`, not longer than
+/// the title's setting says for a healthy time, and none before it presents.
+pub(super) fn hard_keep(hard: u64, explicit_keep: Option<u64>, active_presenting: bool) -> u64 {
+    if active_presenting { explicit_keep.map_or(hard, |k| k.min(hard)) } else { 0 }
+}
+
+pub(super) fn hard_keep_now() -> u64 {
+    hard_keep(hard_keep_presents(), two_pass_keep_override(), active_presenting(super::super::present::counters()))
+}
+
+fn active_presenting((presents, boundaries): (u64, u64)) -> bool {
+    boundaries > 0 || presents >= 4
+}
+
+/// `FreePool::keep` and `keep_bytes`: `keep` presents, under hard pressure `hard_keep`.
+fn keep_limits(hard: bool, keep: u64, hard_keep: u64) -> (u64, u64) {
+    if hard { (hard_keep, HARD_KEEP_BYTES) } else { (keep, u64::MAX) }
+}
+
 pub(super) fn parse_keep_override(env: Option<&str>) -> Option<u64> {
     env.and_then(|v| v.trim().parse().ok())
 }
@@ -138,7 +175,7 @@ pub(super) fn effective_two_pass_keep(
 ///   `HARD_IDLE` (`250 ms`) expiry once unused past `keep` presents.
 /// - Severe / hard pressure (`severe_pressure` = total residency near OS wall or low host RAM, or
 ///   `adaptive_pressure >= 2` from `governor::Level::Hard`): `<= 64 MiB` / `0` extra presents /
-///   `HARD_IDLE` (`250 ms`).
+///   `HARD_IDLE` (`250 ms`). (`free_res_with_policy` keeps the few of `hard_keep` longer.)
 /// - Explicit OOM recovery (`reclaim_under_pressure` -> `drain_free_res()`) always calls
 ///   `drain_all()` to release 100% down to `0 MiB` immediately.
 pub(super) fn resolve_free_res_policy(
@@ -175,7 +212,7 @@ pub(super) fn free_res_with_policy(
 ) -> (std::sync::MutexGuard<'static, FreePool<TwoPassBuf>>, std::time::Duration) {
     use super::super::vram;
     let (presents, boundaries) = super::super::present::counters();
-    let active_presenting = boundaries > 0 || presents >= 4;
+    let active_presenting = active_presenting((presents, boundaries));
     let local_over_budget = vram::local_over_budget_active()
         || vram::local_pressure_active()
         || vram::hard_reclaim_active();
@@ -189,10 +226,13 @@ pub(super) fn free_res_with_policy(
         severe_pressure,
         adaptive_pressure,
     );
+    let hard = severe_pressure || adaptive_pressure >= 2;
+    let (keep, keep_bytes) = keep_limits(hard, keep, hard_keep_now());
     let mut free = FREE_RES.lock().unwrap();
     free.presents = presents.max(boundaries);
     free.cap = cap;
     free.keep = keep;
+    free.keep_bytes = keep_bytes;
     (free, idle)
 }
 
@@ -643,6 +683,11 @@ pub(super) fn note_two_pass_add(k: usize, delta: u64) {
     );
 }
 
+/// Two-pass buffers made, taken again and let go so far.
+pub(in crate::hle::d3d12x) fn two_pass_counts() -> [u64; 3] {
+    [TP_MADE, TP_REUSED, TP_GONE].map(|k| TWO_PASS[k].load(Ordering::Relaxed))
+}
+
 pub(super) fn hold_res_until_reset(allocator: usize, mut bufs: Vec<TwoPassBuf>) {
     if bufs.is_empty() {
         return;
@@ -768,6 +813,90 @@ mod healthy_reuse_tests {
         assert_eq!(drained, vec![91, 92]);
         assert_eq!(freed, 12 * mib);
         assert_eq!((pool.bytes, pool.free.len()), (0, 0));
+    }
+
+    /// Pressure 2, frames of 800 ms, 16 blocks a frame, two frames not done on the GPU, and the
+    /// reclaim worker at every fifth frame: the blocks made for the first frames go round. What no
+    /// frame takes goes after 3 presents, and past 8 MiB as soon as it is idle.
+    #[test]
+    fn hard_pressure_keeps_the_blocks_the_next_frames_take() {
+        assert_eq!(hard_keep(3, None, true), 3);
+        assert_eq!(hard_keep(3, None, false), 0);
+        assert_eq!(hard_keep(3, Some(0), true), 0);
+        assert_eq!(hard_keep(0, Some(240), true), 0);
+        assert_eq!(keep_limits(false, 240, 3), (240, u64::MAX));
+        const BLOCK: u64 = 256 << 10;
+        let slow = Duration::from_millis(800);
+        let mut now = Instant::now();
+        let mut run = |hard: u64, worker: bool| {
+            let (cap, keep, idle) = resolve_free_res_policy(FREE_RES_CAP, None, true, true, false, 2);
+            let mut pool: FreePool<u32> = FreePool::new(cap);
+            (pool.keep, pool.keep_bytes) = keep_limits(true, keep, hard);
+            let (mut made, mut per_frame) = (0, Vec::new());
+            let mut on_gpu = std::collections::VecDeque::new();
+            for frame in 0..40 {
+                pool.presents += 1;
+                now += slow;
+                pool.take_idle(now, idle);
+                if worker && frame % 5 == 4 {
+                    pool.take_all_but(now, hard, HARD_KEEP_BYTES);
+                }
+                let before = made;
+                let bufs: Vec<u32> = (0..16).map(|_| pool.take(1, BLOCK, BLOCK).unwrap_or_else(|| { made += 1; made })).collect();
+                per_frame.push(made - before);
+                on_gpu.push_back(bufs);
+                if on_gpu.len() > 2 {
+                    for b in on_gpu.pop_front().unwrap() {
+                        assert!(pool.put(now, BLOCK, 1, b).is_empty());
+                    }
+                }
+            }
+            (per_frame, pool, idle)
+        };
+        for worker in [false, true] {
+            let (per_frame, ..) = run(0, worker);
+            assert!(per_frame.iter().all(|&n| n == 16), "UCL_TWO_PASS_HARD_KEEP=0: as it was, {per_frame:?}");
+            let (per_frame, ..) = run(HARD_KEEP_PRESENTS, worker);
+            assert_eq!(per_frame[..3], [16; 3]);
+            assert!(per_frame[3..].iter().all(|&n| n == 0), "worker {worker}: {per_frame:?}");
+        }
+
+        // (frames that need 5 leave the other 11: they go at the third present)
+        let (_, mut pool, idle) = run(HARD_KEEP_PRESENTS, false);
+        for k in 1..=3 {
+            pool.presents += 1;
+            now += slow;
+            assert_eq!(pool.take_idle(now, idle).len(), if k == 3 { 11 } else { 0 }, "present {k}");
+            let used: Vec<u32> = (0..5).map(|_| pool.take(1, BLOCK, BLOCK).unwrap()).collect();
+            for b in used {
+                pool.put(now, BLOCK, 1, b);
+            }
+        }
+        for b in 100..140 {
+            pool.put(now, BLOCK, 1, b);
+        }
+        assert_eq!(pool.take_idle(now + idle, idle).len(), 45 - 32);
+        assert_eq!(pool.bytes, HARD_KEEP_BYTES);
+    }
+
+    #[test]
+    fn the_reclaim_worker_leaves_what_the_next_frames_take() {
+        let mib = 1u64 << 20;
+        let t = Instant::now();
+        let mut pool: FreePool<u32> = FreePool::new(1 << 30);
+        (pool.keep, pool.presents) = (240, 10);
+        pool.put(t, 4 * mib, 1, 1);
+        pool.presents = 12;
+        for b in [2, 3, 4] {
+            pool.put(t, 4 * mib, 1, b);
+        }
+        assert!(pool.take_all_but(t, 3, 16 * mib).is_empty());
+        pool.presents = 13;
+        assert_eq!(pool.take_all_but(t, 3, 16 * mib), vec![1]);
+        assert_eq!(pool.take_all_but(t, 3, 8 * mib), vec![2]);
+        assert_eq!((pool.keep, pool.keep_bytes), (240, u64::MAX), "the policy stays");
+        assert_eq!(pool.take_all_but(t, 0, 8 * mib), vec![3, 4], "UCL_TWO_PASS_HARD_KEEP=0: all, as it was");
+        assert_eq!(pool.bytes, 0);
     }
 
     #[test]

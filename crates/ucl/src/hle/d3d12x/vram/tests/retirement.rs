@@ -2277,3 +2277,103 @@ fn oom_reclaims_rest_after_passes_that_did_not_help() {
     assert!(!r.may_run(t0 + OomRest::MIN - Duration::from_millis(1)));
     assert!(r.may_run(t0 + OomRest::MIN));
 }
+
+#[test]
+fn oom_rest_classes_are_isolated() {
+    use std::time::Duration;
+    let dev = 0xCAFE_5024usize;
+    let t0 = std::time::Instant::now();
+    let pass = Duration::from_millis(400);
+    let mut rests: std::collections::HashMap<(usize, OomClass), OomRest> =
+        std::collections::HashMap::new();
+
+    rests.entry((dev, OomClass::Upload)).or_default().done(t0, pass, false);
+    assert!(!rests.entry((dev, OomClass::Upload)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::SmallHeap)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::Deferred)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::Title)).or_default().may_run(t0 + Duration::from_millis(100)));
+
+    // A resting multi-MiB small-texture heap must NOT deny a 64 KiB Deferred bind or Title alloc.
+    rests.entry((dev, OomClass::SmallHeap)).or_default().done(t0, pass, false);
+    assert!(!rests.entry((dev, OomClass::SmallHeap)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::Deferred)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::Title)).or_default().may_run(t0 + Duration::from_millis(100)));
+
+    rests.entry((dev, OomClass::Deferred)).or_default().done(t0, pass, false);
+    assert!(!rests.entry((dev, OomClass::Deferred)).or_default().may_run(t0 + Duration::from_millis(100)));
+    assert!(rests.entry((dev, OomClass::Title)).or_default().may_run(t0 + Duration::from_millis(100)));
+}
+
+#[test]
+fn oom_rest_bounds_100_failing_upload_allocations_and_recovers_when_memory_returns() {
+    use std::time::Duration;
+    let t0 = std::time::Instant::now();
+    let pass = Duration::from_millis(400);
+    let mut r = OomRest::new();
+    let mut now = t0;
+    let mut runs = 0u64;
+    for _ in 0..100 {
+        if r.may_run(now) {
+            runs += 1;
+            now += pass;
+            r.done(now, pass, false);
+        } else {
+            now += Duration::from_millis(100);
+        }
+    }
+    assert!(runs <= 3, "100 failing uploads at 100 ms spacing ran {runs} passes");
+    assert_eq!(runs + r.skipped(), 100);
+    assert!(r.skipped() >= 95);
+
+    // Memory returns: helped=true clears the rest immediately.
+    r.done(now, pass, true);
+    assert!(r.may_run(now));
+}
+
+#[test]
+fn reclaim_by_cause_formats_oom_caller_labels() {
+    let empty_causes = [ReclaimCauseStats::default(); 4];
+    let empty_callers = [OomCallerStats::default(); OomCaller::COUNT];
+    assert_eq!(format_reclaim_by_cause_line_with_callers(&empty_causes, &empty_callers), None);
+
+    let mut causes = [ReclaimCauseStats::default(); 4];
+    causes[ReclaimCause::Oom as usize] = ReclaimCauseStats {
+        calls: 5,
+        total_ns: 1_500_000_000,
+        max_ns: 650_000_000,
+        local_freed_bytes: 16 << 20,
+        staging_trimmed_bytes: 0,
+    };
+    let mut callers = [OomCallerStats::default(); OomCaller::COUNT];
+    callers[OomCaller::Upload as usize] = OomCallerStats {
+        calls: 2,
+        skipped: 14,
+        total_ns: 900_000_000,
+        max_ns: 500_000_000,
+    };
+    callers[OomCaller::SmallTex as usize] = OomCallerStats {
+        calls: 1,
+        skipped: 7,
+        total_ns: 400_000_000,
+        max_ns: 400_000_000,
+    };
+    callers[OomCaller::Placement as usize] = OomCallerStats {
+        calls: 2,
+        skipped: 0,
+        total_ns: 200_000_000,
+        max_ns: 120_000_000,
+    };
+    let line = format_reclaim_by_cause_line_with_callers(&causes, &callers).unwrap();
+    assert!(line.starts_with("reclaim_by_cause: oom(calls=5,"), "{line}");
+    assert!(line.contains("oom_callers: "), "{line}");
+    assert!(line.contains("upload(calls=2, skip=14, total=900.0ms, max=500.0ms)"), "{line}");
+    assert!(line.contains("small_tex(calls=1, skip=7, total=400.0ms, max=400.0ms)"), "{line}");
+    assert!(line.contains("placement(calls=2, skip=0, total=200.0ms, max=120.0ms)"), "{line}");
+    assert!(!line.contains("deferred("), "zero caller must be omitted: {line}");
+    assert!(!line.contains("device("), "zero caller must be omitted: {line}");
+    assert!(!line.contains("other("), "zero caller must be omitted: {line}");
+
+    // Skips alone still emit a status line so resting callers are visible.
+    let skip_only = format_reclaim_by_cause_line_with_callers(&empty_causes, &callers).unwrap();
+    assert!(skip_only.starts_with("reclaim_by_cause: oom_callers: "), "{skip_only}");
+}
