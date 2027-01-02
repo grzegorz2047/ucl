@@ -426,32 +426,42 @@ pub(super) enum Change {
     Parts(Vec<(usize, usize)>),
 }
 
-struct ComparePage {
+/// One coalesced read. The first and last pages may both be partial,
+/// so a 128 KiB read can still touch 33 separate page hashes.
+struct CompareGroup {
     texture: usize,
     at: usize,
     len: usize,
-    /// its hash among the texture's
     slot: *mut u64,
-    differs: AtomicBool,
+    differs: AtomicU64,
 }
-// SAFETY: each page's slot is its own, and the hashes outlive the workers' use of them
-unsafe impl Sync for ComparePage {}
 
-#[derive(Default)]
-struct CompareScratch {
-    pages: Vec<ComparePage>,
-    groups: Vec<std::ops::Range<usize>>,
-}
+// SAFETY: the hash vectors are held in `taken` and never resized until
+// the workers join. All worker access to slots is atomic, even if a dirty
+// list names a page twice. Each group is processed by one worker.
+unsafe impl Sync for CompareGroup {}
+// Leave bit 63 clear so consuming the final run never shifts by 64.
+const _: () = assert!(COMPARE_READ <= 62 * PAGE && READ <= 62 * PAGE);
+const _: () = assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<AtomicU64>());
 
 thread_local! {
-    static COMPARE_SCRATCH: RefCell<CompareScratch> = RefCell::new(CompareScratch::default());
+    static COMPARE_SCRATCH: RefCell<Vec<CompareGroup>> = const { RefCell::new(Vec::new()) };
+}
+
+fn append_change(change: &mut Change, from: usize, to: usize) {
+    match change {
+        Change::Parts(v) => match v.last_mut() {
+            Some(l) if l.1 >= from => l.1 = l.1.max(to),
+            _ => v.push((from, to)),
+        },
+        c => *c = Change::Parts(vec![(from, to)]),
+    }
 }
 
 unsafe fn changed_with_scratch(
     textures: &[Written],
     trust: bool,
-    pages: &mut Vec<ComparePage>,
-    groups: &mut Vec<std::ops::Range<usize>>,
+    groups: &mut Vec<CompareGroup>,
 ) -> (Vec<Change>, usize) {
     let mut out: Vec<Change> = vec![Change::None; textures.len()];
     // (taken out while they are worked on, put back below)
@@ -462,8 +472,8 @@ unsafe fn changed_with_scratch(
             (std::mem::take(&mut k.hashes), k.forgotten)
         })
         .collect();
-    pages.clear();
     groups.clear();
+    let mut bytes = 0usize;
     for (k, (t, (h, _))) in textures.iter().zip(taken.iter_mut()).enumerate() {
         let (first, end) = (t.src / PAGE * PAGE, t.src + t.size);
         if h.len() != pages_of(t.src, t.size) {
@@ -473,55 +483,62 @@ unsafe fn changed_with_scratch(
             }
             continue;
         }
+        let cap = if t.pages.is_some() { READ } else { COMPARE_READ };
+        let slots = h.as_mut_ptr();
         for &p in t.dirty.iter().filter(|&&p| p >= first && p < end) {
             let (at, to) = (p.max(t.src), (p + PAGE).min(end));
-            pages.push(ComparePage { texture: k, at, len: to - at, slot: h.as_mut_ptr().add((p - first) / PAGE), differs: AtomicBool::new(!trust) });
+            bytes += to - at;
+            if !trust {
+                append_change(&mut out[k], at - t.src, to - t.src);
+                continue;
+            }
+            if let Some(g) = groups.last_mut() {
+                if g.texture == k && g.at + g.len == at && to - g.at <= cap {
+                    g.len = to - g.at;
+                    continue;
+                }
+            }
+            groups.push(CompareGroup {
+                texture: k, at, len: to - at,
+                slot: slots.add((p - first) / PAGE),
+                differs: AtomicU64::new(0),
+            });
         }
     }
-    let bytes: usize = pages.iter().map(|p| p.len).sum();
-    if trust && !pages.is_empty() {
+    if !groups.is_empty() {
         let whole_zero = whole_zero_hash();
-        // neighbours are read together (up to `COMPARE_READ` when direct/title memory so larger
-        // textures avoid splitting into 64 KiB `ReadProcessMemory` syscalls, capped at `READ` for
-        // `PageMap` reads so `SCRATCH` stays hot)
-        for (k, p) in pages.iter().enumerate() {
-            let group_cap = if textures[p.texture].pages.is_some() { READ } else { COMPARE_READ };
-            match groups.last_mut() {
-                Some(g)
-                    if pages[k - 1].texture == p.texture
-                        && pages[k - 1].at + pages[k - 1].len == p.at
-                        && p.at + p.len - pages[g.start].at <= group_cap =>
-                {
-                    g.end = k + 1;
-                }
-                _ => groups.push(k..k + 1),
-            }
-        }
         #[cfg(target_arch = "x86_64")]
         let use_avx2 = std::arch::is_x86_feature_detected!("avx2");
-        let look = |g: usize| {
-            let group = &pages[groups[g].clone()];
-            let (first, last) = (&group[0], &group[group.len() - 1]);
-            read(textures[first.texture].pages, first.at, last.at + last.len - first.at, |b| {
-                for p in group {
-                    let slice = &b[p.at - first.at..][..p.len];
-                    // SAFETY: see `ComparePage`
-                    let slot = unsafe { &mut *p.slot };
-                    if p.len == PAGE
-                        && *slot == whole_zero
-                        && bytes_all_zero_fast(
-                            slice,
-                            #[cfg(target_arch = "x86_64")]
-                            use_avx2,
-                        )
-                    {
-                        continue;
+        let look = |index: usize| {
+            let g = &groups[index];
+            read(textures[g.texture].pages, g.at, g.len, |b| {
+                let mut mask = 0u64;
+                let mut start = 0;
+                let mut i = 0;
+                loop {
+                    let end = g.len.min(start + PAGE - (g.at + start) % PAGE);
+                    let slice = &b[start..end];
+                    // SAFETY: every covered page passed the texture bounds check
+                    // and every group stays within one contiguous hash vector.
+                    let slot = unsafe { AtomicU64::from_ptr(g.slot.add(i)) };
+                    let prior = slot.load(Ordering::Relaxed);
+                    if !(slice.len() == PAGE && prior == whole_zero && bytes_all_zero_fast(
+                        slice,
+                        #[cfg(target_arch = "x86_64")]
+                        use_avx2,
+                    )) {
+                        let hash = content_hash(slice);
+                        if prior != hash {
+                            slot.store(hash, Ordering::Relaxed);
+                            mask |= 1 << i;
+                        }
                     }
-                    let h = content_hash(slice);
-                    if *slot != h {
-                        *slot = h;
-                        p.differs.store(true, Ordering::Relaxed);
-                    }
+                    if end == g.len { break }
+                    start = end;
+                    i += 1;
+                }
+                if mask != 0 {
+                    g.differs.store(mask, Ordering::Relaxed);
                 }
             });
         };
@@ -531,17 +548,19 @@ unsafe fn changed_with_scratch(
             (0..groups.len()).for_each(look);
         }
     }
-    for p in pages.iter().filter(|p| p.differs.load(Ordering::Relaxed)) {
-        let from = p.at - textures[p.texture].src;
-        match &mut out[p.texture] {
-            Change::Parts(v) => match v.last_mut() {
-                Some(l) if l.1 >= from => l.1 = l.1.max(from + p.len),
-                _ => v.push((from, from + p.len)),
-            },
-            c => *c = Change::Parts(vec![(from, from + p.len)]),
+    for g in groups.iter() {
+        let mut mask = g.differs.load(Ordering::Relaxed);
+        let base = g.at / PAGE * PAGE;
+        let src = textures[g.texture].src;
+        while mask != 0 {
+            let lo = mask.trailing_zeros();
+            let hi = lo + (mask >> lo).trailing_ones();
+            let from = (base + lo as usize * PAGE).max(g.at);
+            let to = (base + hi as usize * PAGE).min(g.at + g.len);
+            append_change(&mut out[g.texture], from - src, to - src);
+            mask &= u64::MAX << hi;
         }
     }
-    pages.clear();
     groups.clear();
     for (t, (h, forgotten)) in textures.iter().zip(taken) {
         let mut k = t.known.lock().unwrap();
@@ -697,14 +716,8 @@ pub(super) unsafe fn populate_hashes_for_test(known: &Known, src: usize, size: u
 /// Also the bytes compared. `trust` false: a written page has changed (nothing is compared).
 pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>, usize) {
     COMPARE_SCRATCH.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut scratch) => {
-            let CompareScratch { pages, groups } = &mut *scratch;
-            changed_with_scratch(textures, trust, pages, groups)
-        }
-        Err(_) => {
-            let (mut pages, mut groups) = (Vec::new(), Vec::new());
-            changed_with_scratch(textures, trust, &mut pages, &mut groups)
-        }
+        Ok(mut groups) => changed_with_scratch(textures, trust, &mut groups),
+        Err(_) => changed_with_scratch(textures, trust, &mut Vec::new()),
     })
 }
 
@@ -714,7 +727,6 @@ pub(super) unsafe fn changed(textures: &[Written], trust: bool) -> (Vec<Change>,
 
 thread_local! {
     static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    static READ_STATUS_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]
@@ -869,30 +881,7 @@ pub(super) unsafe fn read_with_status<R>(
             f(&s[..len], ok)
         });
     }
-    if let Some(bytes) = super::uma_driver::read_vram_bytes(at, len) {
-        return f(&bytes, true);
-    }
-    if crate::gpu::uma::get().is_some_and(|u| u.in_committed_window(at, len)) {
-        return f(std::slice::from_raw_parts(at as *const u8, len), true);
-    }
-    READ_STATUS_BUF.with(|b| match b.try_borrow_mut() {
-        Ok(mut buf) => {
-            if buf.len() < len {
-                buf.resize(len, 0);
-            }
-            let ok = super::title_textures::read_committed_into(at, &mut buf[..len]);
-            let r = f(&buf[..len], ok);
-            if buf.capacity() > super::title_textures::title_bytes_kept_cap() {
-                *buf = Vec::new();
-            }
-            r
-        }
-        Err(_) => {
-            let mut v = vec![0u8; len];
-            let ok = super::title_textures::read_committed_into(at, &mut v);
-            f(&v, ok)
-        }
-    })
+    super::title_textures::with_title_bytes_status(at, len, f)
 }
 
 #[cfg(target_arch = "x86_64")]
