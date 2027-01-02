@@ -496,6 +496,8 @@ impl Em {
     fn rla_uniform_fn(&self) -> &'static str {
         if self.x64() {
             "ucl_x_rla_uniform"
+        } else if matches!(self.opt.mode, Mode::Pixel(_)) {
+            "rla_uniform"
         } else {
             "rla"
         }
@@ -1370,7 +1372,15 @@ mod tests {
                 uint last_live = 32u * last_word + firstbithigh(live[last_word]);\n\
                 // WaveReadLaneAt in rla_ref is undefined for a completely inactive quad.\n\
                 uint empty_q = firstbitlow(~wqm(live.x));\n\
-                bool ok_empty = empty_q == 0xFFFFFFFFu || rla(v, empty_q & 31u) == 0u;\n\
+                uint eq = empty_q & 31u;\n\
+                uint eq_d = (eq ^ lane_id) & ~3u;\n\
+                uint eq_fbh = eq_d != 0u ? (uint)firstbithigh(eq_d) : 2u;\n\
+                uint eq_s = 1u << eq_fbh;\n\
+                uint eq_base = eq & ~(eq_s - 1u);\n\
+                uint eq_bmask = eq_s >= 32u ? 0xFFFFFFFFu : ((1u << (eq_s & 31u)) - 1u) << (eq_base & 31u);\n\
+                uint eq_m = live.x & eq_bmask;\n\
+                uint eq_want = eq_m != 0u ? rla_ref(v, (firstbitlow(eq_m) & ~3u) | (eq & 3u)) : v;\n\
+                bool ok_empty = empty_q == 0xFFFFFFFFu || rla(v, eq) == eq_want;\n\
                 uint qx = rla(v, lane_id ^ 1u);\n\
                 uint qy = rla(v, lane_id ^ 2u);\n\
                 bool ok_q = qx == rla_ref(v, lane_id ^ 1u) && qy == rla_ref(v, lane_id ^ 2u) && rla(v, lane_id ^ 3u) == rla_ref(v, lane_id ^ 3u);\n\

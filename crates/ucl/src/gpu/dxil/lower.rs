@@ -551,6 +551,10 @@ pub struct Lw {
     pub(super) pending_masks: Vec<(Dst, Value)>,
     /// pixel shaders: compares whose mask needs less than the per-quad form (`recomp::ps_masks`)
     pub ps_masks: std::collections::BTreeMap<u64, crate::gpu::recomp::ps_masks::Form>,
+    /// Pixel shaders: when a partner quad has no live lanes in `rla`, keep the reading lane's own
+    /// value `v` and keep all `WaveReadLaneAt` indices in range (default `true`; disabled with
+    /// `UCL_PS_ABSENT_LANE_OWN=0` for side-by-side comparison).
+    pub ps_absent_lane_own: bool,
     /// set when an exchange was needed where it is not supported
     pub exchange_error: Option<String>,
     pub pc: u64,

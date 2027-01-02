@@ -45,17 +45,21 @@ fn rt32_mask_formats_and_cache_key() {
     assert!(rt1.to_string_lossy().ends_with("_rt32_02.bin"));
 
     let cache = Mutex::new(ShaderCache::new(1 << 20));
-    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, quad_sample_mask: false, nv_user_zero: false, intel_workarounds: false, exact_rcp: false, compact_lds: false, execz_middle: false, cache_dir: "cache".into() };
+    let k0 = ShaderKey { hash: 99, stage: Stage::Pixel, sampler_base: 0, windows: 1, split_wave64: false, rt32_mask: 0, quad_sample_mask: false, ps_absent_lane_own: true, nv_user_zero: false, intel_workarounds: false, exact_rcp: false, compact_lds: false, execz_middle: false, cache_dir: "cache".into() };
     let k1 = ShaderKey { rt32_mask: 1 << 1, ..k0.clone() };
     let k_qm = ShaderKey { quad_sample_mask: true, ..k0.clone() };
+    let k_alo0 = ShaderKey { ps_absent_lane_own: false, ..k0.clone() };
     let mk = |m: u8| Compiled { dispatch_chain: None, dxil: vec![m; 68], samplers: Vec::new(), dispatch_remap: None };
     let a = cached_shader(&cache, k0, blob, || Ok(mk(1))).unwrap();
     let b = cached_shader(&cache, k1, blob, || Ok(mk(2))).unwrap();
     let c = cached_shader(&cache, k_qm, blob, || Ok(mk(3))).unwrap();
+    let d = cached_shader(&cache, k_alo0, blob, || Ok(mk(4))).unwrap();
     assert!(!Arc::ptr_eq(&a, &b));
     assert!(!Arc::ptr_eq(&a, &c));
+    assert!(!Arc::ptr_eq(&a, &d));
     assert_eq!(b.dxil[67], 2);
     assert_eq!(c.dxil[67], 3);
+    assert_eq!(d.dxil[67], 4);
 
     // `#2176` P1: `quad_sample_mask == false` preserves the exact default disk filename and ident,
     // while `quad_sample_mask == true` partitions both filename (`_qm`) and disk cache identity.
@@ -71,4 +75,22 @@ fn rt32_mask_formats_and_cache_key() {
     let qm_id = translated::quad_mask_ident(0x1234, Stage::Pixel, true);
     assert_ne!(qm_id, 0x1234);
     assert_ne!(qm_id, 0);
+
+    // `ps_absent_lane_own == true` (default) preserves the exact default disk filename
+    // and ident, while `false` (`UCL_PS_ABSENT_LANE_OWN=0`) partitions Pixel only (`_alo0`).
+    let alo_on = translated::file_for_ps_alo(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 0, false, true);
+    let alo_off = translated::file_for_ps_alo(dir, 0x1234, blob, Stage::Pixel, 0, 1, false, 0, false, false);
+    let alo_vs = translated::file_for_ps_alo(dir, 0x1234, blob, Stage::Vertex, 0, 1, false, 0, false, false);
+    let alo_cs = translated::file_for_ps_alo(dir, 0x1234, blob, Stage::Compute, 0, 1, false, 0, false, false);
+    assert_eq!(alo_on, base, "ps_absent_lane_own == true must preserve default filename");
+    assert_ne!(alo_off, base, "ps_absent_lane_own == false must use a distinct filename");
+    assert!(alo_off.to_string_lossy().ends_with("_alo0.bin"));
+    assert_eq!(alo_vs, translated::file(dir, 0x1234, blob, Stage::Vertex, 0, 1, false));
+    assert_eq!(alo_cs, translated::file(dir, 0x1234, blob, Stage::Compute, 0, 1, false));
+    assert_eq!(translated::ps_absent_lane_own_ident(0x1234, Stage::Pixel, true), 0x1234);
+    assert_eq!(translated::ps_absent_lane_own_ident(0x1234, Stage::Vertex, false), 0x1234);
+    assert_eq!(translated::ps_absent_lane_own_ident(0x1234, Stage::Compute, false), 0x1234);
+    let alo_id = translated::ps_absent_lane_own_ident(0x1234, Stage::Pixel, false);
+    assert_ne!(alo_id, 0x1234);
+    assert_ne!(alo_id, 0);
 }

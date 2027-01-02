@@ -253,7 +253,7 @@ pub fn translate_mode(code: &[u8], mode: &Mode, o: KernelOptions, validate: bool
         Mode::Kernel => kernel::translate_entry_rodata(code, o, kernel::Entry::Kernel, rodata),
         Mode::Compute(cs) => kernel::translate_entry_rodata(code, o, kernel::Entry::Compute(cs.clone()), rodata),
         Mode::Vertex(vs) => kernel::translate_entry_rodata(code, o, kernel::Entry::Vertex(vs.clone()), rodata),
-        Mode::Pixel(ps) => kernel::translate_entry_rodata(code, o, kernel::Entry::Pixel(ps.clone()), rodata),
+        Mode::Pixel(ps) => kernel::translate_entry_rodata_ps(code, o, kernel::Entry::Pixel(ps.clone()), rodata, 0, false),
         Mode::Mesh(ms) => kernel::translate_entry_rodata(code, o, kernel::Entry::Mesh(ms.clone()), rodata),
         Mode::Geometry(g) => kernel::translate_geometry(code, o, g),
     }));

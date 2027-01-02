@@ -125,6 +125,49 @@ pub(super) fn plan_present_double_buf(
     }
 }
 
+/// Pure helper implementing the pixel-shader empty-quad block fallback rule:
+/// given `own_lane`, `target_lane` (whose quad is empty), and the target 32-lane word's
+/// `live_word`, returns the first live lane in the partner's aligned power-of-two block
+/// (or `None` when the entire block is empty, meaning the reader keeps its own value `v`).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn ps_rla_block_fallback_lane(own_lane: u32, target_lane: u32, live_word: u32) -> Option<u32> {
+    let d = (target_lane ^ own_lane) & !3;
+    if d == 0 {
+        return None;
+    }
+    let fbh = 31 - d.leading_zeros();
+    let s = 1u32 << fbh;
+    let base = target_lane & !(s - 1);
+    let block_mask = if s >= 32 {
+        u32::MAX
+    } else {
+        ((1u32 << (s & 31)) - 1) << (base & 31)
+    };
+    let m = live_word & block_mask;
+    (m != 0).then(|| m.trailing_zeros())
+}
+
+/// Pure helper implementing the pixel-shader uniform absent-lane fallback rule:
+/// returns the last live lane strictly below `target_lane` in `(lo, hi)`, or the first live
+/// lane in `(lo, hi)` if no live lane is below `target_lane`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn ps_rla_uniform_fallback_lane(target_lane: u32, lo: u32, hi: u32) -> u32 {
+    let l31 = target_lane & 31;
+    let in_hi = target_lane >= 32;
+    let sub_mask = (1u32 << l31) - 1;
+    let lo_below = lo & if in_hi { u32::MAX } else { sub_mask };
+    let hi_below = hi & if in_hi { sub_mask } else { 0 };
+    if hi_below != 0 {
+        32 + (31 - hi_below.leading_zeros())
+    } else if lo_below != 0 {
+        31 - lo_below.leading_zeros()
+    } else if lo != 0 {
+        lo.trailing_zeros()
+    } else {
+        32 + hi.trailing_zeros()
+    }
+}
+
 impl Lw {
     /// Groupshared storage, created in the entry block before anything else:
     /// the program's LDS (`lds_words` > 0), multi-wave safe-barrier counters
@@ -1678,7 +1721,7 @@ impl Lw {
     /// `v` of lane `l` (the same index in every lane: v_readlane, v_readfirstlane).
     pub fn read_lane_uniform(&mut self, v: Value, l: Value) -> Value {
         if !self.split {
-            return self.rla(v, l);
+            return self.rla_uniform(v, l);
         }
         let l31 = self.andc(l, 31);
         let m = self.s.wave_read_lane_at(v, l31);
@@ -1721,12 +1764,15 @@ impl Lw {
     /// The HLSL `rla(v, l)`: `WaveReadLaneAt(v, l + 32 · ucl_half)`; in a pixel shader, lanes
     /// of the reader's own quad through quad reads (they see helper lanes, wave reads do
     /// not), and a helper lane of another quad through a live lane of that quad.
+    /// When `self.ps_absent_lane_own` is true (default), an empty partner quad falls back to the
+    /// first live quad of the partner's aligned power-of-two block, or the reading
+    /// lane's own value `v` if that entire block is empty.
     pub fn rla(&mut self, v: Value, l: Value) -> Value {
         let h = self.hw_lane(l);
-        let w = self.s.wave_read_lane_at(v, h);
         if !self.is_pixel() {
-            return w;
+            return self.s.wave_read_lane_at(v, h);
         }
+        let legacy_w = (!self.ps_absent_lane_own).then(|| self.s.wave_read_lane_at(v, h));
         let q: Vec<Value> = (0..4u32).map(|k| {
             let kk = self.c(k);
             self.s.quad_read_lane_at(v, kk)
@@ -1760,15 +1806,149 @@ impl Lw {
         let qbase = self.andc(h, !3);
         let fl = self.firstbitlow(nib);
         let src = self.add(qbase, fl);
-        let r: Vec<Value> = q.iter().map(|&qq| self.s.wave_read_lane_at(qq, src)).collect();
-        let rv = pick(self, &r);
         let h3 = self.andc(h, 3);
         let own = self.bin(BinOp::LShr, nib, h3);
         let own = self.andc(own, 1);
         let helper = self.cmpc(Pred::Eq, own, 0);
         let nnz = self.nz(nib);
         let use_r = self.land(nnz, helper);
-        let w = self.sel(use_r, rv, w);
+        let w = if self.ps_absent_lane_own {
+            let d_raw = self.xor(l, self.lane);
+            let d = self.andc(d_raw, !3);
+            let d_nz = self.nz(d);
+            let fbh_raw = self.firstbithigh(d);
+            let k2 = self.c(2);
+            let fbh = self.sel(d_nz, fbh_raw, k2);
+            let k1 = self.c(1);
+            let s = self.bin(BinOp::Shl, k1, fbh);
+            let sm1 = self.sub(s, k1);
+            let all1 = self.c(u32::MAX);
+            let not_sm1 = self.xor(sm1, all1);
+            let base = self.and(l, not_sm1);
+            let s31 = self.andc(s, 31);
+            let one_s = self.bin(BinOp::Shl, k1, s31);
+            let raw_m = self.sub(one_s, k1);
+            let b31 = self.andc(base, 31);
+            let sh_m = self.bin(BinOp::Shl, raw_m, b31);
+            let is_full = self.cmpc(Pred::UGe, s, 32);
+            let block_mask = self.sel(is_full, all1, sh_m);
+            let m = self.and(lvw, block_mask);
+            let has_m = self.nz(m);
+            let h_word = self.andc(h, !31);
+            let fl_m = self.firstbitlow(m);
+            let fb_src = self.add(h_word, fl_m);
+            let me = self.hw_lane(self.lane);
+            let fb_or_me = self.sel(has_m, fb_src, me);
+            let src_safe = self.sel(nnz, src, fb_or_me);
+            let live = self.nz(own);
+            let h_safe = self.sel(live, h, src_safe);
+            let w0 = self.s.wave_read_lane_at(v, h_safe);
+            let r: Vec<Value> = q.iter().map(|&qq| self.s.wave_read_lane_at(qq, src_safe)).collect();
+            let rv = pick(self, &r);
+            let w_live = self.sel(live, w0, rv);
+            let has_live = self.lor(nnz, has_m);
+            self.sel(has_live, w_live, v)
+        } else {
+            let w0 = legacy_w.unwrap();
+            let r: Vec<Value> = q.iter().map(|&qq| self.s.wave_read_lane_at(qq, src)).collect();
+            let rv = pick(self, &r);
+            self.sel(use_r, rv, w0)
+        };
+        let lq = self.lshrc(l, 2);
+        let mq = self.lshrc(self.lane, 2);
+        let same = self.cmp(Pred::Eq, lq, mq);
+        self.sel(same, qv, w)
+    }
+
+    /// Pixel-shader uniform lane read (`v_readlane`, `v_readfirstlane`): when the requested
+    /// lane's quad has no live lanes, read the last live lane strictly below `l` (or the first
+    /// live lane in the wave if none is below) so every lane receives the exact same scalar
+    /// value. Non-pixel stages return immediately; `UCL_PS_ABSENT_LANE_OWN=0`
+    /// falls back to `rla`.
+    pub fn rla_uniform(&mut self, v: Value, l: Value) -> Value {
+        if !self.is_pixel() {
+            let h = self.hw_lane(l);
+            return self.s.wave_read_lane_at(v, h);
+        }
+        if !self.ps_absent_lane_own {
+            return self.rla(v, l);
+        }
+        let h = self.hw_lane(l);
+        let q: Vec<Value> = (0..4u32).map(|k| {
+            let kk = self.c(k);
+            self.s.quad_read_lane_at(v, kk)
+        }).collect();
+        let pick = |lw: &mut Lw, r: &[Value]| -> Value {
+            let b1 = lw.andc(l, 1);
+            let b1 = lw.nz(b1);
+            let b2 = lw.andc(l, 2);
+            let b2 = lw.nz(b2);
+            let hi = lw.sel(b1, r[3], r[2]);
+            let lo = lw.sel(b1, r[1], r[0]);
+            lw.sel(b2, hi, lo)
+        };
+        let qv = pick(self, &q);
+        let t = self.s.m.i1c(true);
+        let lv = self.s.wave_ballot(t);
+        let wi = self.lshrc(h, 5);
+        let k3 = self.c(3);
+        let wi = self.umin(wi, k3);
+        let lvw = {
+            let mut x = lv[3];
+            for k in (0..3).rev() {
+                let is = self.cmpc(Pred::Eq, wi, k);
+                x = self.sel(is, lv[k as usize], x);
+            }
+            x
+        };
+        let sh = self.andc(h, 28);
+        let nib = self.bin(BinOp::LShr, lvw, sh);
+        let nib = self.andc(nib, 15);
+        let qbase = self.andc(h, !3);
+        let fl = self.firstbitlow(nib);
+        let src = self.add(qbase, fl);
+        let h3 = self.andc(h, 3);
+        let own = self.bin(BinOp::LShr, nib, h3);
+        let own = self.andc(own, 1);
+        let helper = self.cmpc(Pred::Eq, own, 0);
+        let live = self.nz(own);
+        let nnz = self.nz(nib);
+        let lo = match self.gfx_half {
+            Some(half) => self.sel(half, lv[1], lv[0]),
+            None => lv[0],
+        };
+        let z = self.c(0);
+        let hi = if self.wave64 { lv[1] } else { z };
+        let l31 = self.andc(l, 31);
+        let in_hi = self.cmpc(Pred::UGe, l, 32);
+        let k1 = self.c(1);
+        let one_l = self.bin(BinOp::Shl, k1, l31);
+        let sub_mask = self.sub(one_l, k1);
+        let all1 = self.c(u32::MAX);
+        let lo_mask = self.sel(in_hi, all1, sub_mask);
+        let hi_mask = self.sel(in_hi, sub_mask, z);
+        let lo_below = self.and(lo, lo_mask);
+        let hi_below = self.and(hi, hi_mask);
+        let fl_lo = self.firstbitlow(lo);
+        let fl_hi = self.firstbitlow(hi);
+        let fl_hi32 = self.addc(fl_hi, 32);
+        let lo_nz = self.nz(lo);
+        let first_any = self.sel(lo_nz, fl_lo, fl_hi32);
+        let fh_lo = self.firstbithigh(lo_below);
+        let fh_hi = self.firstbithigh(hi_below);
+        let fh_hi32 = self.addc(fh_hi, 32);
+        let lo_b_nz = self.nz(lo_below);
+        let hi_b_nz = self.nz(hi_below);
+        let lo_or_first = self.sel(lo_b_nz, fh_lo, first_any);
+        let fb_console = self.sel(hi_b_nz, fh_hi32, lo_or_first);
+        let fb_hw = self.hw_lane(fb_console);
+        let src_safe = self.sel(nnz, src, fb_hw);
+        let h_safe = self.sel(live, h, src_safe);
+        let w0 = self.s.wave_read_lane_at(v, h_safe);
+        let r: Vec<Value> = q.iter().map(|&qq| self.s.wave_read_lane_at(qq, src_safe)).collect();
+        let rv = pick(self, &r);
+        let use_r = self.land(nnz, helper);
+        let w = self.sel(use_r, rv, w0);
         let lq = self.lshrc(l, 2);
         let mq = self.lshrc(self.lane, 2);
         let same = self.cmp(Pred::Eq, lq, mq);

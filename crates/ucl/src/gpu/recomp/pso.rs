@@ -575,6 +575,7 @@ fn console_to_dxil_in_cache(
     }
     let nv_user_zero = matches!(stage, Stage::Vertex | Stage::Pixel) && crate::gpu::dxil::kernel::nv_user_zero_enabled();
     let exact_rcp = crate::gpu::dxil::kernel::exact_rcp_enabled();
+    let ps_absent_lane_own = stage != Stage::Pixel || crate::gpu::dxil::kernel::ps_absent_lane_own_enabled();
     let (compact_lds, execz_middle) = split_compute_modes(blob, stage, split_wave64);
     let key = ShaderKey {
         hash: crate::gpu::shader::fnv64(blob),
@@ -584,6 +585,7 @@ fn console_to_dxil_in_cache(
         split_wave64,
         rt32_mask,
         quad_sample_mask,
+        ps_absent_lane_own,
         nv_user_zero,
         intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
         exact_rcp,
@@ -773,12 +775,18 @@ mod translated {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn file_for_ps(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8, quad_sample_mask: bool) -> PathBuf {
+        file_for_ps_alo(dir, ident, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn file_for_ps_alo(dir: &Path, ident: u64, blob: &[u8], stage: Stage, sampler_base: u32, windows: u32, split: bool, rt32_mask: u8, quad_sample_mask: bool, ps_absent_lane_own: bool) -> PathBuf {
         let rt_suffix = if rt32_mask != 0 { format!("_rt32_{rt32_mask:02x}") } else { String::new() };
         let qm_suffix = if stage == Stage::Pixel && quad_sample_mask { "_qm" } else { "" };
+        let alo_suffix = if stage == Stage::Pixel && !ps_absent_lane_own { "_alo0" } else { "" };
         dir.join("translated")
             .join("v2")
             .join(format!("{ident:016x}"))
-            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{rt_suffix}{qm_suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
+            .join(format!("{:016x}_{stage:?}_{sampler_base}_{windows}_{}{rt_suffix}{qm_suffix}{alo_suffix}.bin", crate::gpu::shader::fnv64(blob), split as u8))
     }
 
     fn header(ident: u64, blob: &[u8]) -> Vec<u8> {
@@ -1061,6 +1069,16 @@ mod translated {
     pub(super) fn quad_mask_ident(ident: u64, stage: Stage, quad_sample_mask: bool) -> u64 {
         if ident != 0 && stage == Stage::Pixel && quad_sample_mask {
             identity_for(&format!("{ident:016x}"), "ucl-ps-quad-sample-mask-1")
+        } else {
+            ident
+        }
+    }
+
+    /// Partitions translated disk cache identities when `UCL_PS_ABSENT_LANE_OWN=0` disables the
+    /// default own-value fallback for empty partner quads in pixel shaders.
+    pub(super) fn ps_absent_lane_own_ident(ident: u64, stage: Stage, ps_absent_lane_own: bool) -> u64 {
+        if ident != 0 && stage == Stage::Pixel && !ps_absent_lane_own {
+            identity_for(&format!("{ident:016x}"), "ucl-ps-absent-lane-own-0")
         } else {
             ident
         }
@@ -1521,9 +1539,12 @@ mod translated {
         // Salting both routes also isolates cached failures and complete dispatch-chain records.
         let ident = x64_execz_middle_identity(ident, execz_middle);
         let rerouted_direct = x64_execz_middle_identity(rerouted_direct, execz_middle);
+        let ps_absent_lane_own = stage != Stage::Pixel || crate::gpu::dxil::kernel::ps_absent_lane_own_enabled();
+        let ident = ps_absent_lane_own_ident(ident, stage, ps_absent_lane_own);
+        let rerouted_direct = ps_absent_lane_own_ident(rerouted_direct, stage, ps_absent_lane_own);
         let rerouted = rerouted_identity(ident, rerouted_direct);
         for id in [ident, rerouted] {
-            if let Some(c) = load_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob) {
+            if let Some(c) = load_in(&file_for_ps_alo(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask, ps_absent_lane_own), id, blob) {
                 super::dxc::note_memory_hit();
                 if stage == Stage::Compute {
                     super::note_compute_path(
@@ -1538,7 +1559,7 @@ mod translated {
                 return Ok(c);
             }
         }
-        let err_path = file_for_ps(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask).with_extension("err");
+        let err_path = file_for_ps_alo(dir, rerouted, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask, ps_absent_lane_own).with_extension("err");
         if let Some(reason) = load_err_in(&err_path, rerouted, blob) {
             return Err(reason);
         }
@@ -1549,7 +1570,7 @@ mod translated {
                     let _ = std::fs::remove_file(&err_path);
                 }
                 let id = if direct { rerouted } else { ident };
-                store_in(&file_for_ps(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask), id, blob, &c);
+                store_in(&file_for_ps_alo(dir, id, blob, stage, sampler_base, windows, split, rt32_mask, quad_sample_mask, ps_absent_lane_own), id, blob, &c);
                 Ok(c)
             }
             Err(reason) => {
@@ -1809,6 +1830,7 @@ struct ShaderKey {
     split_wave64: bool,
     rt32_mask: u8,
     quad_sample_mask: bool,
+    ps_absent_lane_own: bool,
     nv_user_zero: bool,
     intel_workarounds: bool,
     exact_rcp: bool,
@@ -2520,6 +2542,7 @@ fn console_mesh_cs_with(
             split_wave64: split,
             rt32_mask: 0,
             quad_sample_mask: false,
+            ps_absent_lane_own: true,
             nv_user_zero: false,
             intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
@@ -2704,6 +2727,7 @@ pub fn console_direct_mesh(
             split_wave64: elig.split_wave64,
             rt32_mask: 0,
             quad_sample_mask: false,
+            ps_absent_lane_own: true,
             nv_user_zero: crate::gpu::dxil::kernel::nv_user_zero_enabled(),
             intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
@@ -2872,6 +2896,7 @@ fn console_geometry_cs_with(
             split_wave64,
             rt32_mask: 0,
             quad_sample_mask: false,
+            ps_absent_lane_own: true,
             nv_user_zero: false,
             intel_workarounds: crate::gpu::dxil::kernel::intel_workarounds_enabled(),
             exact_rcp: crate::gpu::dxil::kernel::exact_rcp_enabled(),
