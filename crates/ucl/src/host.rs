@@ -29,6 +29,22 @@ fn system_memory_perf() -> (u64, u64, u64) {
     }
 }
 
+/// Opt-in gate for the once-a-minute `deferred_memory_census()` (`UCL_DEFERRED_MEM_CENSUS=1`,
+/// default off because its `VirtualQuery` walk stalls frames for ~0.9-2.8 s).
+pub(crate) fn parse_deferred_mem_census_env(val: Option<&str>) -> bool {
+    match val.map(str::trim) {
+        Some(v) => matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"),
+        None => false,
+    }
+}
+
+fn deferred_memory_census_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        parse_deferred_mem_census_env(std::env::var("UCL_DEFERRED_MEM_CENSUS").ok().as_deref())
+    })
+}
+
 /// Format a periodic (~30 s) process-private-memory, working-set, and page-fault breakdown line
 /// combining OS process counters with UCL's tracked commit owners and live PSO counts.
 fn format_process_memory_breakdown(
@@ -632,9 +648,11 @@ pub fn host_main(boot_path: &Path) -> i32 {
                     }
                 }
                 if activity_ticks % 30 == 0 {
-                    let from = std::time::Instant::now();
-                    if let Some(line) = crate::hle::d3d12x::vram::deferred_memory_census() {
-                        crate::xlog_info!("{line} (counted in {} ms)", from.elapsed().as_millis());
+                    if deferred_memory_census_enabled() {
+                        let from = std::time::Instant::now();
+                        if let Some(line) = crate::hle::d3d12x::vram::deferred_memory_census() {
+                            crate::xlog_info!("{line} (counted in {} ms)", from.elapsed().as_millis());
+                        }
                     }
                     if let Some(fb_line) = crate::hle::d3d12x::vram::deferred_fallback_table_line() {
                         crate::xlog_info!("{fb_line}");

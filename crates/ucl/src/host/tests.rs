@@ -97,3 +97,13 @@ fn parse_zero_scan_mode_defaults_off_and_recognizes_window_and_full() {
         assert_eq!(parse_zero_scan_mode(full), ZeroScanMode::Full, "expected Full for {full:?}");
     }
 }
+
+#[test]
+fn parse_deferred_mem_census_defaults_off() {
+    for off in [None, Some(""), Some("0"), Some("off"), Some("OFF"), Some("false"), Some("no"), Some("bogus")] {
+        assert!(!parse_deferred_mem_census_env(off), "expected false for {off:?}");
+    }
+    for on in [Some("1"), Some(" 1 "), Some("true"), Some("TRUE"), Some("on"), Some("yes")] {
+        assert!(parse_deferred_mem_census_env(on), "expected true for {on:?}");
+    }
+}
