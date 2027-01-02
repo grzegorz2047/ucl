@@ -231,6 +231,29 @@ pub(super) unsafe fn note_two_pass_gs(
     );
 }
 
+/// Record only variants the title actually requested and the driver accepted.
+/// The owned stream keeps the shader pointers valid until it has been serialized.
+fn note_masked_mesh(recipe: &Recipe) {
+    static RECORD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(||
+        std::env::var("UCL_RECORD_QUAD_MASK").is_ok_and(|v| v.trim() == "1"));
+    if !*RECORD || crate::state::boot().is_none() { return; }
+    use super::super::{gfx_records::{self, MeshPath}, pso_manifest};
+    let (owned, path) = match recipe {
+        Recipe::DirectMesh { owned, .. } => (owned, MeshPath::DirectMask),
+        Recipe::TwoPassMesh { owned, .. } => (owned, MeshPath::TwoPassMask),
+        _ => return,
+    };
+    let OwnedDesc::Stream(_, stream, ..) = owned else { return };
+    if let Some(payload) = unsafe { record_mesh_stream(stream) }.and_then(|p| gfx_records::masked_mesh(p, path)) {
+        // Publish once, after a successful cold build and before this draw resumes.
+        // A failed attempt must not add an unbuildable recipe to the startup prefix.
+        if let Some(event) = gfx_records::masked_use(&payload) {
+            pso_manifest::note(event);
+        }
+        gfx_records::note(payload);
+    }
+}
+
 unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>, HRESULT> {
     #[cfg(test)]
     if let Recipe::TestFixed { variant_pso, variant_rs } = entry.recipe {
@@ -509,6 +532,7 @@ unsafe fn build_variant(entry: &Arc<QuadMaskEntry>) -> Result<Arc<QuadMaskBuilt>
         static BUILT_COUNT: AtomicU64 = AtomicU64::new(0);
         static BUILT_US: AtomicU64 = AtomicU64::new(0);
         let dt_us = build_t0.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        note_masked_mesh(&entry.recipe);
         let tot_us = BUILT_US.fetch_add(dt_us, Ordering::Relaxed) + dt_us;
         let n = BUILT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
         if n <= 8 || n.is_power_of_two() {

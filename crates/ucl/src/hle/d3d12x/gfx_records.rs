@@ -15,6 +15,8 @@
 //!          | 4 key u64 shaders [u64; 5] state input*     a pipeline with depth bounds enabled
 //!          | 5 key u64 shaders [u64; 5] subobjects input* view_instancing
 //!                                                         a native graphics pipeline stream
+//!          | 6 key u64 shaders [u64; 2] layout state     direct mesh with the quad-mask PS
+//!          | 7 key u64 shaders [u64; 2] layout state     two-pass mesh with the quad-mask PS
 //! key      = `real::shaders_key` of the set, in mesh then PS order for mesh; in a shader entry,
 //!            `real::shader_key` of it
 //! shaders  = `real::shader_key` of VS, PS, DS, HS, GS, or mesh, PS (0: none)
@@ -49,6 +51,8 @@ const SHADER: u8 = 2;
 const MESH_PIPELINE: u8 = 3;
 const DEPTH_BOUNDS_PIPELINE: u8 = 4;
 const GRAPHICS_STREAM_PIPELINE: u8 = 5;
+const DIRECT_MASK: u8 = 6;
+const TWO_PASS_MASK: u8 = 7;
 const MAX_MESH_LAYOUT: usize = 19; // includes four inactive shader slots and an empty input layout
 const MAX_GRAPHICS_STREAM_SUBOBJECTS: usize = 24;
 
@@ -57,12 +61,11 @@ pub(crate) fn payload_key(payload: &[u8]) -> u64 {
     crate::gpu::shader::fnv64(payload)
 }
 
-/// Shader-set key (`real::shaders_key`) of a serialized pipeline payload (`PIPELINE`,
-/// `MESH_PIPELINE`, `DEPTH_BOUNDS_PIPELINE`, `GRAPHICS_STREAM_PIPELINE`). `None` for shader
-/// entries or truncated payloads.
+/// Shader-set key of a serialized pipeline payload, shared by a base and its quad-mask PS.
+/// The recipe key includes the tag, so the two native pipelines stay distinct.
 pub(crate) fn payload_shader_set_key(payload: &[u8]) -> Option<u64> {
     let (&tag, rest) = payload.split_first()?;
-    if !matches!(tag, PIPELINE | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE) || rest.len() < 8 {
+    if !matches!(tag, PIPELINE | MESH_PIPELINE | DIRECT_MASK | TWO_PASS_MASK | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE) || rest.len() < 8 {
         return None;
     }
     let key = u64::from_le_bytes(rest[..8].try_into().ok()?);
@@ -325,6 +328,30 @@ pub(crate) fn encode_mesh(key: u64, shaders: [u64; 2], layout: &[u32], d: &D3D12
     Some(out)
 }
 
+/// Only after a real masked draw needed this specialization. No shader bytes
+/// or pointers are added to the ordinary title-local graphics history.
+pub(super) fn masked_mesh(mut payload: Vec<u8>, path: MeshPath) -> Option<Vec<u8>> {
+    if payload.first() != Some(&MESH_PIPELINE) { return None; }
+    payload[0] = match path {
+        MeshPath::Base => return None,
+        MeshPath::DirectMask => DIRECT_MASK,
+        MeshPath::TwoPassMask => TWO_PASS_MASK,
+    };
+    decode(&payload)?;
+    Some(payload)
+}
+
+/// A manifest prefix selects graphics by full recipe identity, including the masked path.
+pub(super) fn masked_use(payload: &[u8]) -> Option<super::pso_manifest::Event<'static>> {
+    if !matches!(payload.first().copied(), Some(DIRECT_MASK | TWO_PASS_MASK)) { return None; }
+    Some(super::pso_manifest::Event::Use {
+        key: payload_shader_set_key(payload)?,
+        compute: false,
+        ready: false,
+        recipe: Some(payload_key(payload)),
+    })
+}
+
 /// Canonical pointer-free input element passed to `encode_graphics_stream`.
 pub(crate) struct StreamInput<'a> {
     /// `None` when `SemanticName` was null; `Some(bytes)` (without trailing NUL) otherwise.
@@ -539,9 +566,13 @@ impl Record {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MeshPath { Base, DirectMask, TwoPassMask }
+
 pub(crate) struct MeshRecord {
     pub key: u64,
     pub shaders: [u64; 2],
+    pub path: MeshPath,
     pub layout: Vec<u32>,
     pub depth_bounds: bool,
     desc: Box<D3D12_GRAPHICS_PIPELINE_STATE_DESC>,
@@ -720,10 +751,10 @@ fn decode_graphics_stream(key: u64, mut r: Reader<'_>) -> Option<GraphicsStreamR
     })
 }
 
-fn decode_mesh(key: u64, mut r: Reader<'_>) -> Option<MeshRecord> {
+fn decode_mesh(key: u64, mut r: Reader<'_>, path: MeshPath) -> Option<MeshRecord> {
     let shaders = [r.u64()?, r.u64()?];
     let n = *r.bytes(1)?.first()? as usize;
-    if key == 0 || n > MAX_MESH_LAYOUT {
+    if key == 0 || n > MAX_MESH_LAYOUT || (path != MeshPath::Base && shaders[1] == 0) {
         return None;
     }
     let layout: Vec<u32> = r.bytes(n)?.iter().map(|&id| id.into()).collect();
@@ -737,7 +768,7 @@ fn decode_mesh(key: u64, mut r: Reader<'_>) -> Option<MeshRecord> {
         None => valid = false,
     });
     let depth_bounds = layout.contains(&(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1.0 as u32)) && r.bounded_var(1)? != 0;
-    (valid && r.0.is_empty()).then_some(MeshRecord { key, shaders, layout, desc, depth_bounds })
+    (valid && r.0.is_empty()).then_some(MeshRecord { key, shaders, path, layout, desc, depth_bounds })
 }
 
 /// The entry of `payload` (None: not one this version writes).
@@ -748,8 +779,13 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Entry> {
     if tag == SHADER {
         return Some(Entry::Shader(key, r.0.to_vec()));
     }
-    if tag == MESH_PIPELINE {
-        return decode_mesh(key, r).map(Entry::MeshPipeline);
+    if matches!(tag, MESH_PIPELINE | DIRECT_MASK | TWO_PASS_MASK) {
+        let path = match tag {
+            DIRECT_MASK => MeshPath::DirectMask,
+            TWO_PASS_MASK => MeshPath::TwoPassMask,
+            _ => MeshPath::Base,
+        };
+        return decode_mesh(key, r, path).map(Entry::MeshPipeline);
     }
     if tag == GRAPHICS_STREAM_PIPELINE {
         return decode_graphics_stream(key, r).map(Entry::GraphicsStream);
@@ -906,7 +942,7 @@ fn read_complete<T>(path: &Path, allow_incomplete_tail: bool, mut take: impl FnM
         // A newer recorder can add a tag without changing the frame format.
         if allow_incomplete_tail
             && bytes.first().is_some_and(|tag| {
-                !matches!(*tag, PIPELINE | SHADER | MESH_PIPELINE | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE)
+                !matches!(*tag, PIPELINE | SHADER | MESH_PIPELINE | DIRECT_MASK | TWO_PASS_MASK | DEPTH_BOUNDS_PIPELINE | GRAPHICS_STREAM_PIPELINE)
             })
         {
             return Ok(());
@@ -1314,6 +1350,52 @@ mod tests {
         assert_eq!(record.state().RTVFormats, desc.RTVFormats);
         assert!(record.state().PS.pShaderBytecode.is_null());
         assert_eq!(encode_mesh(record.key, record.shaders, &record.layout, record.state(), record.depth_bounds).unwrap(), payload);
+    }
+
+    #[test]
+    fn quad_mask_mesh_history_keeps_both_recipes_for_one_shader_set() {
+        let dir = directory("quad-mesh");
+        let path = dir.0.join("job.bin");
+        for ms in [24, 25] {
+            let base = encode_mesh(17, [2, 3], &[0, ms, 2, 21, 15], &described(), true).unwrap();
+            assert!(masked_use(&base).is_none());
+            assert!(masked_mesh(base.clone(), MeshPath::Base).is_none());
+            let mut writer = Writer::open(&path, u64::MAX).unwrap();
+            assert_eq!(writer.add(&base).unwrap(), Added::New);
+            for path in [MeshPath::DirectMask, MeshPath::TwoPassMask] {
+                let variant = masked_mesh(base.clone(), path).unwrap();
+                assert_ne!(payload_key(&base), payload_key(&variant));
+                assert_eq!(payload_shader_set_key(&variant), Some(17));
+                assert_eq!(&base[1..], &variant[1..]);
+                assert!(matches!(masked_use(&variant), Some(super::super::pso_manifest::Event::Use {
+                    key: 17, compute: false, ready: false, recipe: Some(id),
+                }) if id == payload_key(&variant)));
+                assert_eq!(writer.add(&variant).unwrap(), Added::New);
+                assert_eq!(writer.add(&variant).unwrap(), Added::Known);
+            }
+        }
+        let history = read_history_payloads(&path).unwrap();
+        let job = read_job(&path).unwrap();
+        assert_eq!((history.len(), job.len()), (6, 6));
+        for (i, (key, entry)) in job.into_iter().enumerate() {
+            let Entry::MeshPipeline(record) = entry else { panic!("mesh expected") };
+            assert_eq!(key, payload_key(&history[i]));
+            assert_eq!(record.path, [MeshPath::Base, MeshPath::DirectMask, MeshPath::TwoPassMask][i % 3]);
+            assert_eq!(record.shaders, [2, 3]);
+            assert!(record.depth_bounds);
+        }
+    }
+
+    #[test]
+    fn quad_mask_mesh_requires_a_complete_recipe_and_pixel_shader() {
+        for path in [MeshPath::DirectMask, MeshPath::TwoPassMask] {
+            assert!(masked_mesh(shader_entry(1, b"example"), path).is_none());
+            assert!(masked_mesh(encode_mesh(1, [1, 0], &[25, 2], &described(), false).unwrap(), path).is_none());
+            let mut payload = encode_mesh(1, [1, 2], &[25, 2], &described(), false).unwrap();
+            assert!(masked_mesh(masked_mesh(payload.clone(), path).unwrap(), path).is_none());
+            payload.pop();
+            assert!(masked_mesh(payload, path).is_none());
+        }
     }
 
     #[test]

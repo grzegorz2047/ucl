@@ -195,6 +195,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
         if matches!(name.as_str(),
             "UCL_HOST" | "UCL_DATA_ROOT" | "UCL_ADAPTER" | "UCL_DXIL_CACHE" | "UCL_UMA_MB" |
             "UCL_PRECOMPILE_PARENT" | "UCL_PREPARATION_PARENT" | "UCL_PREPARATION_MENU" |
+            "UCL_RECORD_QUAD_MASK" |
             "UCL_BUFFER_UAV_DELTA" | "UCL_BUFFER_UAV_TRACE" |
             "UCL_BUFFER_TITLE_WIDTH" | "UCL_BUFFER_TITLE_TRACE" |
             "UCL_BUFFER_SRV_DELTA" | "UCL_BUFFER_NATIVE_TRACE" |
@@ -235,6 +236,7 @@ fn legacy_warm_settings(vars: impl IntoIterator<Item = (std::ffi::OsString, std:
 fn buffer_rebase_and_mirror_policy_is_cache_neutral() {
     let base = vec![(std::ffi::OsString::from("UCL_DIRECT_DXIL"), std::ffi::OsString::from("1"))];
     for key in [
+        "UCL_RECORD_QUAD_MASK",
         "UCL_BUFFER_UAV_DELTA", "UCL_BUFFER_UAV_TRACE",
         "UCL_BUFFER_TITLE_WIDTH", "UCL_BUFFER_TITLE_TRACE",
         "UCL_BUFFER_SRV_DELTA", "UCL_BUFFER_NATIVE_TRACE",
