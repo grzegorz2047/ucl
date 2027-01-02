@@ -1,5 +1,6 @@
 //! Mesh pipelines from console shaders: the build from a stream, its record for the preparation, and replaying that.
 use super::*;
+use super::super::gfx_records::MeshPath;
 
 /// Keep the source states the mesh translator will use again during preparation.
 pub(super) unsafe fn record_mesh_stream(stream: &[u8]) -> Option<Vec<u8>> {
@@ -120,9 +121,13 @@ pub(crate) unsafe fn replay_mesh_record(
     }
     let desc = [stream.0.len(), stream.0.as_ptr() as usize];
     let mut out = std::ptr::null_mut();
-    let hr = unsafe {
-        translated_mesh_stream(device as *mut c_void, desc.as_ptr().cast(), &pc_iid(Kind::PipelineState), &mut out)
-    };
+    // A masked recipe must not be certified by building the base pipeline.
+    let hr = with_switch_fallback(|| unsafe {
+        translated_mesh_stream_once(
+            device as *mut c_void, desc.as_ptr().cast(), &pc_iid(Kind::PipelineState), &mut out,
+            record.path,
+        )
+    });
     if !out.is_null() {
         forget_pso(out as usize);
     }
@@ -151,7 +156,7 @@ fn mesh_shader_slots<'a>(ms_slot: Option<&'a [u8]>, as_slot: Option<&'a [u8]>) -
 /// CreatePipelineState with a console MS: Some(hr) when it was a console mesh pipeline
 /// (translated, or E_INVALIDARG – console bytecode must not reach the driver).
 pub(super) unsafe fn translated_mesh_stream(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
-    with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv))
+    with_switch_fallback(|| translated_mesh_stream_once(this, desc, riid, ppv, MeshPath::Base))
 }
 
 /// Copy the title's graphics state subobjects onto `out`, translating console render-target/DSV
@@ -674,7 +679,19 @@ pub(super) unsafe fn translated_direct_mesh_quad_mask_variant(
     try_direct_mesh_stream(this, ms, ps, ps, &subs, rt_count, &rt_formats, rt32, true, riid, ppv)
 }
 
-unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void) -> Option<HRESULT> {
+/// Ordinary mesh creation may fall back. Replaying a specialization must build that route.
+fn try_direct_for(path: MeshPath, supported: bool) -> Result<bool, HRESULT> {
+    match path {
+        MeshPath::Base => Ok(supported),
+        MeshPath::TwoPassMask => Ok(false),
+        MeshPath::DirectMask if supported => Ok(true),
+        MeshPath::DirectMask => Err(E_INVALIDARG),
+    }
+}
+
+unsafe fn translated_mesh_stream_once(
+    this: *mut c_void, desc: *const c_void, riid: *const GUID, ppv: *mut *mut c_void, path: MeshPath,
+) -> Option<HRESULT> {
     use crate::gpu::recomp::pso::{console_mesh, is_console};
     if !crate::gpu::shader::readable(desc as usize, 16) {
         return None;
@@ -724,28 +741,36 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     }
     let ps = subs.iter().find(|s| s.0 == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS.0 as u32).and_then(|s| payload_shader(s.1));
     let console_ps = ps;
+    let quad_sample_mask = path != MeshPath::Base;
+    if quad_sample_mask && (!console_ps.is_some_and(is_console) || two_pass_trivial_ps()) {
+        return Some(E_INVALIDARG);
+    }
     let (rt_count, rt_formats) = stream_rt_formats(&subs);
     let rt32 = rt32_mask_d3d12(rt_count, &rt_formats);
     if let Some(p) = console_ps.filter(|p| is_console(p)) {
         super::gfx_export_audit::audit_console_ps(p, rt_count, &rt_formats);
     }
-    if crate::gpu::recomp::direct_mesh_wanted()
+    let direct = crate::gpu::recomp::direct_mesh_wanted()
         && two_pass_draw(this) == crate::gpu::recomp::pso::TwoPassDraw::Mesh
-        && !two_pass_trivial_ps()
-    {
+        && !two_pass_trivial_ps();
+    let try_direct = match try_direct_for(path, direct) {
+        Ok(try_direct) => try_direct,
+        Err(hr) => return Some(hr),
+    };
+    if try_direct {
         if ppv.is_null() {
             return Some(E_INVALIDARG);
         }
         *ppv = std::ptr::null_mut();
-        if let Some(hr) = try_direct_mesh_stream(this, ms, console_ps, ps, &subs, rt_count, &rt_formats, rt32, false, riid, ppv) {
-            if hr >= 0 && !(*ppv).is_null() && console_ps.is_some_and(is_console) {
+        if let Some(hr) = try_direct_mesh_stream(this, ms, console_ps, ps, &subs, rt_count, &rt_formats, rt32, quad_sample_mask, riid, ppv) {
+            if !quad_sample_mask && hr >= 0 && !(*ppv).is_null() && console_ps.is_some_and(is_console) {
                 if let Some(owned) = own_stream(desc) {
                     quad_mask_variant::note_direct_mesh(*ppv as usize, this, owned);
                 }
             }
             return Some(hr);
         }
-        if crate::gpu::recomp::dxc::cached_only_missed() {
+        if path == MeshPath::DirectMask || crate::gpu::recomp::dxc::cached_only_missed() {
             return None;
         }
     }
@@ -753,7 +778,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
         let _tr_guard = super::super::pso_async::enter_translate();
         console_mesh(ms, ps, wave32_only(this), two_pass_draw(this))
     };
-    let (tp, (ps, ps_samplers)) = match (ms_tp, two_pass_ps(ps, graphics_wave32(this), rt32)) {
+    let (tp, (ps, ps_samplers)) = match (ms_tp, two_pass_ps_with(ps, graphics_wave32(this), rt32, quad_sample_mask)) {
         (Ok(tp), Ok(ps)) => (tp, ps),
         (Err(e), _) => {
             note_translation_error(format!("MS: {e}"));
@@ -793,7 +818,7 @@ unsafe fn translated_mesh_stream_once(this: *mut c_void, desc: *const c_void, ri
     let node_mask = stream_node_mask(&subs);
     let views = view_instance_count(&subs);
     let tp_draw = tp.draw;
-    let qm_ms_dxil = (!two_pass_trivial_ps() && console_ps.is_some_and(is_console))
+    let qm_ms_dxil = (!quad_sample_mask && !two_pass_trivial_ps() && console_ps.is_some_and(is_console))
         .then(|| intern_shader_blob(&tp.ms));
     let tp_retry = injected_dynamic.then(|| clone_two_pass(&tp));
     let mut hr = finish_two_pass(this, &out, tp, rs, &ps_samplers, node_mask, "MS", riid, ppv);

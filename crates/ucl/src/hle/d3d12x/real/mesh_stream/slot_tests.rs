@@ -34,6 +34,70 @@ fn as_slot_ms_stream(ms: &[u8], ps: &[u8]) -> Vec<u8> {
     s
 }
 
+#[test]
+fn quad_mask_owned_route_is_strict_only_for_specializations() {
+    use super::{MeshPath::*, try_direct_for};
+    for supported in [true, false] {
+        assert_eq!(try_direct_for(Base, supported), Ok(supported));
+        assert_eq!(try_direct_for(TwoPassMask, supported), Ok(false));
+    }
+    assert_eq!(try_direct_for(DirectMask, true), Ok(true));
+    assert!(try_direct_for(DirectMask, false).is_err());
+}
+
+#[test]
+fn quad_mask_owned_stream_survives_source_drop_and_names_exact_manifest_recipes() {
+    use super::super::super::{gfx_records, pso_manifest};
+    use gfx_records::MeshPath;
+
+    let mut ids = std::collections::HashSet::new();
+    for slot in [24, 25] {
+        let (owned, set, shaders) = {
+            let ms = sample(13, &[fssm(&CODE, &[(8, 13)])]);
+            let ps = sample(0, &[fssm(&CODE, &[(5, 1)])]);
+            // Deliberately put PS first. The shader-set key is always MS then PS.
+            let mut source = sub(0, &0u64.to_le_bytes());
+            source.extend(sub(2, &bytecode(&ps)));
+            source.extend(sub(slot, &bytecode(&ms)));
+            source.extend(sub(9, &u32::MAX.to_le_bytes()));
+            let desc = [source.len(), source.as_ptr() as usize];
+            let owned = unsafe { super::own_stream(desc.as_ptr().cast()) }.unwrap();
+            let super::OwnedDesc::Stream(_, stream, blobs, ..) = &owned else { panic!("stream expected") };
+            // Verify the pointers before freeing the originals, even if ownership regresses.
+            let subs = super::stream_subobjects(stream).unwrap();
+            for (index, original) in [ms.as_slice(), ps.as_slice()].into_iter().enumerate() {
+                let bytes = unsafe { super::payload_shader(subs[2 - index].1) }.unwrap();
+                assert_eq!(bytes, original);
+                assert_ne!(bytes.as_ptr(), original.as_ptr());
+                assert!(std::ptr::eq(bytes, blobs[index].as_ref()));
+            }
+            let set = super::shader_set_key([ms.as_slice(), ps.as_slice()]);
+            (owned, set, [super::shader_key(&ms), super::shader_key(&ps)])
+        };
+        let super::OwnedDesc::Stream(_, stream, ..) = &owned else { panic!("stream expected") };
+        let base = unsafe { super::record_mesh_stream(stream) }.unwrap();
+        drop(owned);
+        assert!(ids.insert(gfx_records::payload_key(&base)));
+        assert!(gfx_records::masked_use(&base).is_none());
+        for path in [MeshPath::DirectMask, MeshPath::TwoPassMask] {
+            let payload = gfx_records::masked_mesh(base.clone(), path).unwrap();
+            let gfx_records::Entry::MeshPipeline(record) = gfx_records::decode(&payload).unwrap() else {
+                panic!("mesh expected")
+            };
+            assert_eq!(record.path, path);
+            assert_eq!(record.layout, [0, 2, slot, 9]);
+            assert_eq!((record.key, record.shaders), (set, shaders));
+            let recipe = crate::gpu::shader::fnv64(&payload);
+            assert!(ids.insert(recipe), "the base, both routes and both slots must stay distinct");
+            let event = gfx_records::masked_use(&payload).unwrap();
+            assert_eq!(
+                pso_manifest::line(1, 2, &event),
+                format!("1\t2\tuse\t{set:016x}\tgraphics\tcold\t{recipe:016x}")
+            );
+        }
+    }
+}
+
 /// `UCL_DUMP_TARGETS` notes a mesh pipeline's console MS (also from the AS slot) and its PS,
 /// render target 0's blend and the formats; a stream with a PC mesh shader is not noted.
 #[test]
