@@ -58,6 +58,46 @@ fn graphics_scope_prevents_cross_mode_deferral_of_a_two_pass_recipe() {
 }
 
 #[test]
+fn verified_mesh_direct_receipt_needs_exact_route_and_one_valid_graphics_file() {
+    let dir = std::env::temp_dir().join(format!("ucl-warm-direct-route-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let gfx = dir.join("gfx-direct.pso");
+    let cs = dir.join("tp-cs-fallback.pso");
+    std::fs::write(&gfx, b"gfx").unwrap();
+    std::fs::write(&cs, b"compute").unwrap();
+    let open = || Index::open(&dir, &driver_files(&dir).unwrap(), 1, 4).unwrap();
+    let replay = |direct: bool, graphics: Option<&[u8]>, compute: Option<&[u8]>| capture(|| {
+        if let Some(bytes) = graphics { accepted(Some(&gfx), bytes); }
+        if let Some(bytes) = compute { accepted(Some(&cs), bytes); }
+        if direct { direct_mesh_replayed(); }
+        true
+    }).1;
+    let book = open();
+    let direct = replay(true, Some(b"gfx"), None);
+    book.add(1, direct.clone(), true);
+    // A previous direct replay must not leak its marker to a fallback on the same thread.
+    book.add(2, replay(false, Some(b"gfx"), None), true);
+    book.add(3, replay(false, Some(b"gfx"), Some(b"wrong!!")), true);
+    book.add(4, replay(false, Some(b"gfx"), Some(b"compute")), true);
+    book.add(5, replay(true, Some(b"bad"), None), true);
+    book.add(6, replay(true, None, Some(b"compute")), true);
+    book.add(7, replay(true, Some(b"gfx"), Some(b"compute")), true);
+    book.add(8, direct, false);
+    book.save();
+    let saved = open();
+    for key in 1..=8 {
+        assert_eq!(saved.can_defer(key), matches!(key, 1 | 4), "recipe {key}");
+    }
+    std::fs::remove_file(&cs).unwrap();
+    let without_cs = open();
+    assert!(without_cs.can_defer(1));
+    assert!(!without_cs.can_defer(4));
+    std::fs::remove_file(&gfx).unwrap();
+    assert!(!open().can_defer(1));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn verified_mesh_needs_both_unchanged_driver_files() {
     let dir = std::env::temp_dir().join(format!("ucl-warm-mesh-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();

@@ -124,6 +124,11 @@ pub(crate) unsafe fn replay_mesh_record(
         translated_mesh_stream(device as *mut c_void, desc.as_ptr().cast(), &pc_iid(Kind::PipelineState), &mut out)
     };
     if !out.is_null() {
+        // Only the final successful native PSO proves the route. An attempted direct
+        // translation can fall back to two passes. The registry entry dies below.
+        if hr.is_some_and(|hr| hr >= 0) && is_direct_mesh_exact(out as usize) {
+            crate::shaders::warm_replay::direct_mesh_replayed();
+        }
         forget_pso(out as usize);
     }
     super::super::pso_async::release(out as usize);
