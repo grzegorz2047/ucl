@@ -740,6 +740,17 @@ pub(super) struct ReclaimedSmallTexHeap {
 
 static POOL: Mutex<Option<Pool>> = Mutex::new(None);
 
+#[inline]
+fn report_small_tex_oom_outcome(
+    pass_took: Option<std::time::Duration>,
+    placed: bool,
+    record: impl FnOnce(std::time::Duration, bool),
+) {
+    if let Some(took) = pass_took {
+        record(took, placed);
+    }
+}
+
 /// Reserve `n` 4 KiB placement units on `dev`, preferring L0 heaps when `prefer_l0` is true.
 /// Returns `(heap_raw, heap_index, first_unit, reused, newly_installed_l0_heap_raw)`.
 /// Never holds `POOL` across `make_heap`, `reclaim`, or dropping an unused candidate heap.
@@ -1344,7 +1355,8 @@ unsafe fn reserve_small_tex_units(
     };
     let budget_refused = std::cell::Cell::new(false);
     let l0_attempted = std::cell::Cell::new(false);
-    let Some((heap_raw, heap_index, first, reused, new_l0_heap_raw, old_owners)) = take_units_with_tier_and_bytes(
+    let oom_pass_took = std::cell::Cell::new(None);
+    let placed = take_units_with_tier_and_bytes(
         this as usize,
         n,
         heap_bytes,
@@ -1393,10 +1405,23 @@ unsafe fn reserve_small_tex_units(
             if budget_refused.get() {
                 let _ = super::vram::reclaim_for_soft_budget_refusal_for(this, heap_bytes);
             } else {
-                super::vram::reclaim_unless_resting_for(this);
+                oom_pass_took.set(super::vram::reclaim_unless_resting_for_as(
+                    this,
+                    super::vram::OomClass::SmallHeap,
+                    super::vram::OomCaller::SmallTex,
+                ));
             }
         },
-    ) else {
+    );
+    report_small_tex_oom_outcome(oom_pass_took.get(), placed.is_some(), |took, helped| {
+        super::vram::record_oom_rest_outcome_for(
+            this,
+            super::vram::OomClass::SmallHeap,
+            took,
+            helped,
+        );
+    });
+    let Some((heap_raw, heap_index, first, reused, new_l0_heap_raw, old_owners)) = placed else {
         if mark_tls_budget_refused && budget_refused.get() {
             super::vram::mark_local_budget_refused_place();
         }

@@ -563,3 +563,44 @@ fn reuse_owner_splits_shared_by_real_and_shared_by_placeholder() {
     assert_eq!(split_reuse_owner_shared_names(0x300, 0x999, lookup), (0, 3));
     assert_eq!(split_reuse_owner_shared_names(0x999, 0x100, lookup), (2, 0));
 }
+
+#[test]
+fn small_tex_oom_rest_records_failed_heap_pass_despite_committed_fallback() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+
+    let mut deferred_rest = super::super::vram::OomRest::new();
+    let mut now = Instant::now();
+    let pass_len = Duration::from_millis(300);
+    let mut passes = 0u32;
+    let mut committed_ok = 0u32;
+
+    for _ in 0..100 {
+        let took = Cell::new(None);
+        // Simulate heap creation failing both before and after reclaim, while the committed
+        // fallback always succeeds (so no subsequent caller reports failure).
+        if deferred_rest.may_run(now) {
+            passes += 1;
+            now += pass_len;
+            took.set(Some(pass_len));
+        }
+        let placed = false;
+        report_small_tex_oom_outcome(took.get(), placed, |d, helped| {
+            deferred_rest.done(now, d, helped);
+        });
+        // Committed fallback always works:
+        committed_ok += 1;
+        now += Duration::from_millis(3);
+    }
+
+    assert_eq!(committed_ok, 100);
+    assert!(passes <= 2, "100 failing small_tex heap allocs ran {passes} passes (expected <= 2)");
+    assert!(deferred_rest.skipped() >= 98);
+
+    // When a heap creation eventually succeeds after a pass, the rest clears immediately.
+    let took = Cell::new(Some(pass_len));
+    report_small_tex_oom_outcome(took.get(), true, |d, helped| {
+        deferred_rest.done(now, d, helped);
+    });
+    assert!(deferred_rest.may_run(now));
+}

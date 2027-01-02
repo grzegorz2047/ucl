@@ -303,11 +303,13 @@ use retirement::*;
 pub use retirement::{reclaim_by_cause_status_line, reclaim_soft_steps_status_line};
 pub(super) use retirement::{
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
-    reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, reclaim_and_retry_for, reclaim_unless_resting_for, before_execute,
+    OomClass, OomCaller,
+    reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, reclaim_and_retry_for_as,
+    reclaim_unless_resting_for_as, record_oom_rest_outcome_for, before_execute,
     before_execute_for_upload,
 };
 #[cfg(test)]
-pub(super) use retirement::{mapping_made_for_test, ordered_for_test};
+pub(super) use retirement::{OomRest, mapping_made_for_test, ordered_for_test};
 
 static PLACED_TEXTURES: super::sharded::Sharded<()> = super::sharded::Sharded::new();
 

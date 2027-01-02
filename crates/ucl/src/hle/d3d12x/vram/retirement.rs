@@ -1171,34 +1171,72 @@ impl ReclaimScope {
 /// allocation fails with `E_OUTOFMEMORY`.
 pub(in crate::hle::d3d12x) unsafe fn reclaim_under_pressure_for(this: *mut c_void) {
     let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
-    reclaim_under_pressure(dev, dev.as_raw() as usize);
+    reclaim_under_pressure_as(dev, dev.as_raw() as usize, OomCaller::Other);
 }
 
-/// [`reclaim_and_retry`] for callers outside `vram`.
-pub(in crate::hle::d3d12x) unsafe fn reclaim_and_retry_for<T>(
+/// [`reclaim_and_retry_as`] for callers outside `vram`.
+pub(in crate::hle::d3d12x) unsafe fn reclaim_and_retry_for_as<T>(
     this: *mut c_void,
+    class: OomClass,
+    caller: OomCaller,
     retry: impl FnOnce() -> T,
     worked: impl FnOnce(&T) -> bool,
 ) -> Option<T> {
     let dev = ID3D12Device::from_raw_borrowed(&this)?;
-    reclaim_and_retry(dev, dev.as_raw() as usize, retry, worked)
+    reclaim_and_retry_as(dev, dev.as_raw() as usize, class, caller, retry, worked)
 }
 
-/// A full OOM pass unless earlier ones did not help and still rest. For a caller with a fallback
-/// that asks through [`reclaim_and_retry_for`] next: that one records whether it helped.
-pub(in crate::hle::d3d12x) unsafe fn reclaim_unless_resting_for(this: *mut c_void) {
-    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
+/// A full OOM pass unless earlier ones for `(device, class)` did not help and still rest.
+/// Returns `Some(pass_duration)` when a pass ran, or `None` when resting (or `this` is null).
+/// Callers that do not invoke [`reclaim_and_retry_for_as`] next MUST report the outcome via
+/// [`record_oom_rest_outcome_for`].
+pub(in crate::hle::d3d12x) unsafe fn reclaim_unless_resting_for_as(
+    this: *mut c_void,
+    class: OomClass,
+    caller: OomCaller,
+) -> Option<std::time::Duration> {
+    let dev = ID3D12Device::from_raw_borrowed(&this)?;
     let key = dev.as_raw() as usize;
-    let run = !oom_rest_enabled()
-        || oom_rests()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entry(key)
-            .or_default()
-            .may_run(std::time::Instant::now());
-    if run {
-        reclaim_under_pressure(dev, key);
+    if oom_rest_enabled() {
+        let mut g = oom_rests().lock().unwrap_or_else(|e| e.into_inner());
+        let r = g.entry((key, class)).or_default();
+        if !r.may_run(std::time::Instant::now()) {
+            let n = r.skipped();
+            drop(g);
+            record_oom_caller_skipped(caller);
+            if n.is_power_of_two() {
+                crate::xlog_info!(
+                    "D3D12.X: {n} full OOM reclaims skipped [{}/{}]: earlier ones did not help",
+                    caller.label(),
+                    class.label(),
+                );
+            }
+            return None;
+        }
     }
+    let begun = std::time::Instant::now();
+    reclaim_under_pressure_as(dev, key, caller);
+    Some(begun.elapsed())
+}
+
+/// Record whether an allocation whose reclaim pass ran via [`reclaim_unless_resting_for_as`]
+/// succeeded afterwards.
+pub(in crate::hle::d3d12x) unsafe fn record_oom_rest_outcome_for(
+    this: *mut c_void,
+    class: OomClass,
+    took: std::time::Duration,
+    helped: bool,
+) {
+    if !oom_rest_enabled() {
+        return;
+    }
+    let Some(dev) = ID3D12Device::from_raw_borrowed(&this) else { return };
+    oom_rests()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry((dev.as_raw() as usize, class))
+        .or_default()
+        .done(std::time::Instant::now(), took, helped);
 }
 
 /// Rate-limited soft-budget refusal reclaim entry point for external callers (`device_x`,
@@ -1521,10 +1559,143 @@ pub(super) fn format_reclaim_by_cause_line(snap: &[ReclaimCauseStats; 4]) -> Opt
     }
 }
 
+/// Independent [`OomRest`] back-off buckets so failures in optional/deferrable allocations
+/// (`Upload`, `SmallHeap`, `Deferred`) never put title-facing allocations (`Title`) to rest,
+/// and a failed multi-MiB small-texture heap never denies a 64 KiB bind or small committed texture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(in crate::hle::d3d12x) enum OomClass {
+    Upload,
+    SmallHeap,
+    Deferred,
+    Title,
+}
+
+impl OomClass {
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::SmallHeap => "small_heap",
+            Self::Deferred => "deferred",
+            Self::Title => "title",
+        }
+    }
+}
+
+/// Caller label attached to `ReclaimCause::Oom` passes and skips in `reclaim_by_cause`.
+#[repr(usize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::hle::d3d12x) enum OomCaller {
+    Upload = 0,
+    SmallTex = 1,
+    Deferred = 2,
+    Device = 3,
+    Placement = 4,
+    Other = 5,
+}
+
+impl OomCaller {
+    pub(super) const COUNT: usize = 6;
+    pub(super) const ALL: [Self; Self::COUNT] = [
+        Self::Upload,
+        Self::SmallTex,
+        Self::Deferred,
+        Self::Device,
+        Self::Placement,
+        Self::Other,
+    ];
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::SmallTex => "small_tex",
+            Self::Deferred => "deferred",
+            Self::Device => "device",
+            Self::Placement => "placement",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Lock-free per-caller OOM counters indexed by `[OomCaller as usize]`:
+/// `[0]` calls, `[1]` skipped, `[2]` total_ns, `[3]` max_ns.
+static OOM_BY_CALLER: [[std::sync::atomic::AtomicU64; 4]; OomCaller::COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 4] }; OomCaller::COUNT];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct OomCallerStats {
+    pub(super) calls: u64,
+    pub(super) skipped: u64,
+    pub(super) total_ns: u64,
+    pub(super) max_ns: u64,
+}
+
+pub(super) fn record_oom_caller_pass(caller: OomCaller, elapsed_ns: u64) {
+    let row = &OOM_BY_CALLER[caller as usize];
+    row[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    row[2].fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+    row[3].fetch_max(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn record_oom_caller_skipped(caller: OomCaller) {
+    OOM_BY_CALLER[caller as usize][1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(super) fn oom_by_caller_snapshot() -> [OomCallerStats; OomCaller::COUNT] {
+    let mut out = [OomCallerStats::default(); OomCaller::COUNT];
+    for (i, row) in OOM_BY_CALLER.iter().enumerate() {
+        out[i] = OomCallerStats {
+            calls: row[0].load(std::sync::atomic::Ordering::Relaxed),
+            skipped: row[1].load(std::sync::atomic::Ordering::Relaxed),
+            total_ns: row[2].load(std::sync::atomic::Ordering::Relaxed),
+            max_ns: row[3].load(std::sync::atomic::Ordering::Relaxed),
+        };
+    }
+    out
+}
+
+pub(super) fn format_oom_callers_suffix(
+    snap: &[OomCallerStats; OomCaller::COUNT],
+) -> Option<String> {
+    let mut parts = Vec::new();
+    for caller in OomCaller::ALL {
+        let s = snap[caller as usize];
+        if s.calls == 0 && s.skipped == 0 {
+            continue;
+        }
+        parts.push(format!(
+            "{}(calls={}, skip={}, total={:.1}ms, max={:.1}ms)",
+            caller.label(),
+            s.calls,
+            s.skipped,
+            s.total_ns as f64 / 1_000_000.0,
+            s.max_ns as f64 / 1_000_000.0,
+        ));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(format!("oom_callers: {}", parts.join(", ")))
+    }
+}
+
+pub(super) fn format_reclaim_by_cause_line_with_callers(
+    cause_snap: &[ReclaimCauseStats; 4],
+    caller_snap: &[OomCallerStats; OomCaller::COUNT],
+) -> Option<String> {
+    let base = format_reclaim_by_cause_line(cause_snap);
+    let callers = format_oom_callers_suffix(caller_snap);
+    match (base, callers) {
+        (Some(b), Some(c)) => Some(format!("{b}; {c}")),
+        (Some(b), None) => Some(b),
+        (None, Some(c)) => Some(format!("reclaim_by_cause: {c}")),
+        (None, None) => None,
+    }
+}
+
 /// Periodic `UCL_ACTIVITY=1` status line summarizing VRAM pressure reclaim timing and yields by
-/// cause (`None` until at least one reclaim pass has run).
+/// cause, plus per-caller OOM pass/skip breakdowns (`None` until at least one reclaim pass/skip).
 pub fn reclaim_by_cause_status_line() -> Option<String> {
-    format_reclaim_by_cause_line(&reclaim_by_cause_snapshot())
+    format_reclaim_by_cause_line_with_callers(&reclaim_by_cause_snapshot(), &oom_by_caller_snapshot())
 }
 
 /// Per-step timing buckets for `ReclaimCause::SoftBudget` (Codex #2169 / Claude #2173 #4),
@@ -1945,22 +2116,22 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
 /// what the failed pass took, so useless passes keep a bounded share of the time on any machine.
 /// It goes by whether the retry got its memory, not by the bytes the pass counted.
 #[derive(Debug, Default)]
-pub(super) struct OomRest {
+pub(in crate::hle::d3d12x) struct OomRest {
     until: Option<std::time::Instant>,
     failures: u32,
     skipped: u64,
 }
 
 impl OomRest {
-    pub(super) const MIN: std::time::Duration = std::time::Duration::from_millis(250);
-    pub(super) const MAX: std::time::Duration = std::time::Duration::from_secs(10);
+    pub(in crate::hle::d3d12x) const MIN: std::time::Duration = std::time::Duration::from_millis(250);
+    pub(in crate::hle::d3d12x) const MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
-    pub(super) const fn new() -> Self {
+    pub(in crate::hle::d3d12x) const fn new() -> Self {
         Self { until: None, failures: 0, skipped: 0 }
     }
 
     /// Whether a full pass may run at `now`.
-    pub(super) fn may_run(&mut self, now: std::time::Instant) -> bool {
+    pub(in crate::hle::d3d12x) fn may_run(&mut self, now: std::time::Instant) -> bool {
         if self.until.is_some_and(|u| now < u) {
             self.skipped += 1;
             return false;
@@ -1969,7 +2140,7 @@ impl OomRest {
     }
 
     /// A pass of `took` ended at `now`; `helped`: the allocation it ran for worked afterwards.
-    pub(super) fn done(&mut self, now: std::time::Instant, took: std::time::Duration, helped: bool) {
+    pub(in crate::hle::d3d12x) fn done(&mut self, now: std::time::Instant, took: std::time::Duration, helped: bool) {
         if helped {
             self.until = None;
             self.failures = 0;
@@ -1980,13 +2151,13 @@ impl OomRest {
         self.until = Some(now + rest);
     }
 
-    pub(super) fn skipped(&self) -> u64 {
+    pub(in crate::hle::d3d12x) fn skipped(&self) -> u64 {
         self.skipped
     }
 }
 
-fn oom_rests() -> &'static Mutex<HashMap<usize, OomRest>> {
-    static RESTS: OnceLock<Mutex<HashMap<usize, OomRest>>> = OnceLock::new();
+fn oom_rests() -> &'static Mutex<HashMap<(usize, OomClass), OomRest>> {
+    static RESTS: OnceLock<Mutex<HashMap<(usize, OomClass), OomRest>>> = OnceLock::new();
     RESTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -1996,49 +2167,70 @@ fn oom_rest_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("UCL_OOM_REST").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Run a full OOM reclaim and then `retry`, unless earlier passes did not help and still rest:
-/// then `None`, and the caller keeps its first failure. `worked` tells whether the retry got its
-/// memory. No lock is held across the pass or the retry.
-pub(super) unsafe fn reclaim_and_retry<T>(
+/// Run a full OOM reclaim and then `retry`, unless earlier passes for `(dev_key, class)` did not
+/// help and still rest: then `None`, and the caller keeps its first failure. `worked` tells whether
+/// the retry got its memory. No lock is held across the pass or the retry.
+pub(super) unsafe fn reclaim_and_retry_as<T>(
     dev: &ID3D12Device,
     dev_key: usize,
+    class: OomClass,
+    caller: OomCaller,
     retry: impl FnOnce() -> T,
     worked: impl FnOnce(&T) -> bool,
 ) -> Option<T> {
     let rests = || oom_rests().lock().unwrap_or_else(|e| e.into_inner());
     if oom_rest_enabled() {
         let mut g = rests();
-        let r = g.entry(dev_key).or_default();
+        let r = g.entry((dev_key, class)).or_default();
         if !r.may_run(std::time::Instant::now()) {
             let n = r.skipped();
             drop(g);
+            record_oom_caller_skipped(caller);
             if n.is_power_of_two() {
-                crate::xlog_info!("D3D12.X: {n} full OOM reclaims skipped: earlier ones did not help");
+                crate::xlog_info!(
+                    "D3D12.X: {n} full OOM reclaims skipped [{}/{}]: earlier ones did not help",
+                    caller.label(),
+                    class.label(),
+                );
             }
             return None;
         }
     }
     let begun = std::time::Instant::now();
-    reclaim_under_pressure(dev, dev_key);
+    reclaim_under_pressure_as(dev, dev_key, caller);
     let took = begun.elapsed();
     let got = retry();
     let helped = worked(&got);
-    rests().entry(dev_key).or_default().done(std::time::Instant::now(), took, helped);
+    rests()
+        .entry((dev_key, class))
+        .or_default()
+        .done(std::time::Instant::now(), took, helped);
     Some(got)
 }
 
-/// Synchronous VRAM OOM recovery path: runs [`reclaim_under_pressure_scoped_with_cause`] with
-/// [`ReclaimScope::ALL`] and [`ReclaimCause::Oom`] unconditionally, and resets `local_budget`'s
-/// zero-yield backoff streak so a fresh OOM never inherits a prior local-only backoff delay.
-pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
+/// Synchronous VRAM OOM recovery path tagged with `caller`: runs
+/// [`reclaim_under_pressure_scoped_with_cause_caller_from`] with [`ReclaimScope::ALL`] and
+/// [`ReclaimCause::Oom`] unconditionally, and resets `local_budget`'s zero-yield backoff streak.
+pub(super) unsafe fn reclaim_under_pressure_as(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    caller: OomCaller,
+) {
     local_budget::reset_reclaim_backoff();
-    let _ = reclaim_under_pressure_scoped_with_cause(
+    let _ = reclaim_under_pressure_scoped_with_cause_caller_from(
         dev,
         dev_key,
         ReclaimScope::ALL,
         u64::MAX,
         ReclaimCause::Oom,
+        Some(caller),
+        std::time::Instant::now(),
     );
+}
+
+#[cfg(test)]
+pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) {
+    reclaim_under_pressure_as(dev, dev_key, OomCaller::Other);
 }
 
 /// Drain late releases while strictly honoring `total_deadline` when present (avoiding
@@ -2109,6 +2301,20 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     scope: ReclaimScope,
     local_need: u64,
     cause: ReclaimCause,
+    started_at: std::time::Instant,
+) -> u64 {
+    reclaim_under_pressure_scoped_with_cause_caller_from(
+        dev, dev_key, scope, local_need, cause, None, started_at,
+    )
+}
+
+unsafe fn reclaim_under_pressure_scoped_with_cause_caller_from(
+    dev: &ID3D12Device,
+    dev_key: usize,
+    scope: ReclaimScope,
+    local_need: u64,
+    cause: ReclaimCause,
+    oom_caller: Option<OomCaller>,
     started_at: std::time::Instant,
 ) -> u64 {
     let _reclaim = part(Part::Reclaim);
@@ -2552,9 +2758,12 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         if sparse_stats.lock_missed {
             extra.push_str(", sparse lock busy");
         }
+        let cause_label = match oom_caller {
+            Some(c) if cause == ReclaimCause::Oom => format!("{}/{}", cause.label(), c.label()),
+            _ => cause.label().to_string(),
+        };
         crate::xlog_info!(
-            "D3D12.X: VRAM pressure reclaim [{}/{}]: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
-            cause.label(),
+            "D3D12.X: VRAM pressure reclaim [{cause_label}/{}]: {} pooled reserved resource(s), {} pool heap(s) sealed ({} rolled back), {} idle arena(s) sealed ({} rolled back), {} MiB sparse pool(s), {} MiB upload/staging/two-pass/split-scratch{extra}",
             scope.label(),
             reserved_drained,
             pool_heaps_sealed,
@@ -2580,6 +2789,9 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
         .saturating_add(sparse_rb_freed);
     let elapsed_ns = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
     record_reclaim_cause_stats(cause, elapsed_ns, local_freed_bytes, staging_trimmed_bytes);
+    if let Some(c) = oom_caller {
+        record_oom_caller_pass(c, elapsed_ns);
+    }
     local_freed_bytes
 }
 

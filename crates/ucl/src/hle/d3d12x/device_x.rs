@@ -1741,7 +1741,13 @@ pub(super) unsafe extern "system" fn create_placed_resource_x(this: *mut c_void,
                 if hr == windows::Win32::Foundation::E_OUTOFMEMORY.0 {
                     used_l0 = false;
                     let again = || try_commit(&default_heap, &mut used_castable);
-                    if let Some(h) = super::vram::reclaim_and_retry_for(this, again, |h| *h >= 0) {
+                    if let Some(h) = super::vram::reclaim_and_retry_for_as(
+                        this,
+                        super::vram::OomClass::Title,
+                        super::vram::OomCaller::Device,
+                        again,
+                        |h| *h >= 0,
+                    ) {
                         hr = h;
                     }
                 }

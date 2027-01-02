@@ -2641,7 +2641,7 @@ unsafe fn materialize_deferred_inner(
         let mut res_attempt = within(Part::Driver, try_create_reserved);
         if res_attempt == Err(windows::Win32::Foundation::E_OUTOFMEMORY.0) {
             let again = || within(Part::Driver, try_create_reserved);
-            if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
+            if let Some(r) = reclaim_and_retry_as(dev, dev_key, OomClass::Deferred, OomCaller::Deferred, again, |r| r.is_ok()) {
                 res_attempt = r;
             }
         }
@@ -2741,7 +2741,7 @@ unsafe fn materialize_deferred_inner(
             let (mut outcome, mut ranges) = try_bind(levels);
             let mut bound_lazy = has_levels && matches!(outcome, BindOutcome::Bound(_, _));
             if matches!(outcome, BindOutcome::Failed) {
-                if let Some(r) = reclaim_and_retry(dev, dev_key, || try_bind(None), |r| !matches!(r.0, BindOutcome::Failed)) {
+                if let Some(r) = reclaim_and_retry_as(dev, dev_key, OomClass::Deferred, OomCaller::Deferred, || try_bind(None), |r| !matches!(r.0, BindOutcome::Failed)) {
                     (outcome, ranges) = r;
                 }
                 bound_lazy = false;
@@ -2845,7 +2845,7 @@ unsafe fn materialize_deferred_inner(
                         super::super::real::native_create_committed_resource_in(dev, &default_heap, &desc, initial_state)
                     })
                 };
-                if let Some(r) = reclaim_and_retry(dev, dev_key, again, |r| r.is_ok()) {
+                if let Some(r) = reclaim_and_retry_as(dev, dev_key, OomClass::Deferred, OomCaller::Deferred, again, |r| r.is_ok()) {
                     hr = r;
                 }
             }
