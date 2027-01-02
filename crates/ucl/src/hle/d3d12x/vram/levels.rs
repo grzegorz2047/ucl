@@ -987,6 +987,18 @@ pub(super) fn aliases_gpu_pages_for(
     pages: &std::collections::HashMap<usize, Page>,
     gpu_pages: &HashSet<usize>,
 ) -> bool {
+    aliases_gpu_pages_with_scratch(raw_va, va, console_bytes, pages, gpu_pages, &mut Default::default())
+}
+
+#[track_caller]
+pub(super) fn aliases_gpu_pages_with_scratch(
+    raw_va: usize,
+    va: usize,
+    console_bytes: Option<u64>,
+    pages: &std::collections::HashMap<usize, Page>,
+    gpu_pages: &HashSet<usize>,
+    scratch: &mut crate::hle::kernelx::PageHomeScratch,
+) -> bool {
     if gpu_pages.is_empty() || pages.is_empty() {
         return false;
     }
@@ -1001,11 +1013,12 @@ pub(super) fn aliases_gpu_pages_for(
         return false;
     }
     let _level_alias = super::super::texture_cost::level_part(Part::LevelAlias);
-    let keys = crate::hle::kernelx::resolve_title_page_homes_for(raw_first, first, count);
-    keys.iter().enumerate().any(|(i, &k)| {
-        let a = first.saturating_add(i.saturating_mul(PAGE));
-        (pages.contains_key(&k) && gpu_pages.contains(&k))
-            || (k != a && pages.contains_key(&a) && gpu_pages.contains(&a))
+    scratch.with_homes(raw_first, first, count, |keys| {
+        keys.iter().enumerate().any(|(i, &k)| {
+            let a = first.saturating_add(i.saturating_mul(PAGE));
+            (pages.contains_key(&k) && gpu_pages.contains(&k))
+                || (k != a && pages.contains_key(&a) && gpu_pages.contains(&a))
+        })
     })
 }
 

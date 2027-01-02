@@ -732,9 +732,10 @@ pub(super) fn should_skip_private_cpu_levels_remap(
     meta: TargetAliasMeta,
     pages: &HashMap<usize, Page>,
     gpu_pages: &HashSet<usize>,
+    scratch: &mut crate::hle::kernelx::PageHomeScratch,
 ) -> bool {
     target.is_private_cpu_levels()
-        && !aliases_gpu_pages_for(meta.raw_va, target.va, target.console_bytes, pages, gpu_pages)
+        && !aliases_gpu_pages_with_scratch(meta.raw_va, target.va, target.console_bytes, pages, gpu_pages, scratch)
 }
 
 /// Pure core for rebinding mapped shared-page groups of a `Levels` target against `all_new_keys`
@@ -1076,6 +1077,9 @@ impl Pages {
         let mut mark_unmapped_dirty = Vec::new();
         let pages_map = &self.pages;
         let gpu_pages = &self.gpu_pages;
+        // Only the storage lives across targets. Alias membership and both
+        // views are resolved anew for each candidate, even at the same VA.
+        let mut home_scratch = crate::hle::kernelx::PageHomeScratch::default();
         let mut visit = |key: usize, target: &Target, meta: TargetAliasMeta, retry_mapped: bool| {
             let hit = if retry_mapped {
                 true
@@ -1086,7 +1090,7 @@ impl Pages {
             if !hit {
                 return;
             }
-            if should_skip_private_cpu_levels_remap(target, meta, pages_map, gpu_pages) {
+            if should_skip_private_cpu_levels_remap(target, meta, pages_map, gpu_pages, &mut home_scratch) {
                 return;
             }
             if !target.mapped {
