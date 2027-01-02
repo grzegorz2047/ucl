@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) fn pipeline_key(blob: &[u8]) -> u64 {
-    crate::hle::d3d12x::real::shaders_key(&[blob.to_vec()])
+    crate::hle::d3d12x::real::shader_key(blob)
 }
 
 pub(super) fn parse_pipeline_keys(text: &str) -> std::collections::HashSet<u64> {
@@ -12,7 +12,9 @@ pub(super) fn parse_pipeline_keys(text: &str) -> std::collections::HashSet<u64> 
 /// The selector accepts the record hash printed by the compile log or the pipeline key written
 /// to `used-pipelines.txt`. Return the keys this record satisfied so unmatched inputs can be named.
 pub(super) fn selected_keys(blob: &[u8], selected: &std::collections::HashSet<u64>) -> Vec<u64> {
-    [shader::fnv64(blob), pipeline_key(blob)].into_iter().filter(|key| selected.contains(key)).collect()
+    let hash = shader::fnv64(blob);
+    let pipeline = crate::hle::d3d12x::real::shader_key_of_hash(hash);
+    [hash, pipeline].into_iter().filter(|key| selected.contains(key)).collect()
 }
 
 /// What `--pipelines` made of one program, with the driver's blob of an earlier run or without one

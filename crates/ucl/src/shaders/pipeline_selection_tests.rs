@@ -37,6 +37,21 @@ fn offline_pipeline_jobs_drop_their_inputs_after_each_build() {
 }
 
 #[test]
+fn borrowed_key_matches_the_single_shader_set_for_every_selector() {
+    let large: Vec<u8> = (0..131_073).map(|i| (i * 13) as u8).collect();
+    for bytes in [&[][..], &[0], &[1, 0, 0xff], large.as_slice(), &large[1..]] {
+        let record = shader::fnv64(bytes);
+        let pipeline = crate::hle::d3d12x::real::shaders_key(&[bytes]);
+        assert_eq!(pipeline_key(bytes), pipeline);
+        for allowed in [vec![], vec![record], vec![pipeline], vec![record, pipeline], vec![record ^ 2]] {
+            let selectors = allowed.into_iter().collect::<std::collections::HashSet<_>>();
+            let expected: Vec<_> = [record, pipeline].into_iter().filter(|k| selectors.contains(k)).collect();
+            assert_eq!(selected_keys(bytes, &selectors), expected);
+        }
+    }
+}
+
+#[test]
 fn selectors_name_record_and_pipeline_matches() {
     let blob = vec![1, 2, 3, 4];
     let record = shader::fnv64(&blob);
