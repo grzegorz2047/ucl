@@ -1449,14 +1449,9 @@ fn push_staging_parts(
         let remaining = copy.bytes - done;
         let (src, n) = span(at + done, remaining);
         assert!(n > 0 && n <= remaining);
-        jobs.push(UploadCopyJob {
-            at: at + done,
-            src,
-            off: copy.staging_offset + done,
-            n,
-            cap_piece: CAPTURE_SERIAL_PIECE,
-            cap_chunk: usize::MAX,
-        });
+        jobs.push(UploadCopyJob::new(
+            at + done, src, copy.staging_offset + done, n, CAPTURE_SERIAL_PIECE, usize::MAX,
+        ));
         done += n;
     }
 }
@@ -1470,7 +1465,7 @@ fn adjacent_uploads_keep_mirror_sources_and_respect_holes_windows_and_wrap() {
     let full = prepare_dirty_copy(0, 8192, 0, 16384, 0, 32768);
     let mut jobs = Vec::new();
     push_staging_parts(&mut jobs, 0, full, |at, n| (if at == 0 { 0x30000 } else { 0x70000 }, n.min(4096)));
-    assert_eq!(jobs.iter().map(|j| (j.at, j.src, j.off, j.n)).collect::<Vec<_>>(),
+    assert_eq!(jobs.iter().map(|j| (j.at, j.src, j.offset(), j.len())).collect::<Vec<_>>(),
         [(0, 0x30000, 0, 4096), (4096, 0x70000, 4096, 4096)]);
     assert_eq!(prepare_dirty_copy(0, 8192, 0, 4096, 0, 32768).bytes, 4096);
     assert_eq!(prepare_dirty_copy(0, 8192, 0, 16384, 28672, 32768).bytes, 4096);
@@ -2603,14 +2598,7 @@ impl State {
                     // SAFETY: `cs * CHUNK + done + copy.bytes <= piece_bytes.len()` because every
                     // `CapturedSpan` corresponds 1-to-1 to contiguous chunks in its piece buffer.
                     let src = unsafe { piece_bytes.as_ptr().add(cs * CHUNK + done) as usize };
-                    jobs.push(UploadCopyJob {
-                        at: cur,
-                        src,
-                        off: copy.staging_offset,
-                        n: copy.bytes,
-                        cap_piece: piece,
-                        cap_chunk,
-                    });
+                    jobs.push(UploadCopyJob::new(cur, src, copy.staging_offset, copy.bytes, piece, cap_chunk));
                 } else {
                     push_staging_parts(jobs, cur, copy, |at, n| self.cpu_span_cached(at, n, &mut last_cpu_tile));
                 }
@@ -2708,7 +2696,7 @@ impl State {
         captured: Option<&ScanCapture>,
         cap_outs: &[ScanCapture],
     ) -> Result<(), PreparationOutcome> {
-        if let Some(cap) = captured.filter(|_| jobs.iter().all(|j| j.cap_chunk != usize::MAX)) {
+        if let Some(cap) = captured.filter(|_| jobs.iter().all(|j| j.cap_chunk != u32::MAX)) {
             if copy_hash.cap_hash_runs.is_empty() {
                 run_captured_copies(jobs, p, copy_hash);
             } else {
@@ -2867,13 +2855,13 @@ impl State {
         // The partition checked every chunk and piece. A mixed batch can still
         // require the copy+hash fallback, so retain its complete job list.
         let direct_plan = cap_mode && cap_single.is_empty();
+        let staging_cap = staging_bytes();
         if direct_plan {
             copy_hash.cap_hash_runs.reserve(small.len());
         } else {
-            jobs.reserve(small.len());
+            jobs.reserve(scatter_job_reserve(small.len(), staging_cap));
         }
         let mut bound = None;
-        let staging_cap = staging_bytes();
         let ring = super::super::sparse_submit_ring::on();
         for piece in pieces.iter() {
             // the table of the piece and its chunks in one part of the ring
@@ -2938,7 +2926,7 @@ impl State {
                 } else {
                     (CAPTURE_SERIAL_PIECE, usize::MAX)
                 };
-                let job = UploadCopyJob { at: r.at, src: r.cpu_src, off: data, n: r.len, cap_piece, cap_chunk };
+                let job = UploadCopyJob::new(r.at, r.cpu_src, data, r.len, cap_piece, cap_chunk);
                 if direct_plan {
                     plan_capture_job(job, copy_hash);
                 } else {
@@ -3603,17 +3591,52 @@ fn partition_captured_small_runs(
     }
 }
 
+/// Each scatter job uses at least one chunk and one u32 table entry. Ring pressure
+/// submits and drains the open batch before more pieces are added. This only bounds
+/// the initial reservation, so ordinary copies can still append to a mixed batch.
+#[inline]
+fn scatter_job_reserve(runs: usize, staging_cap: usize) -> usize {
+    runs.min(staging_cap / (CHUNK + std::mem::size_of::<u32>()))
+}
+
 #[derive(Clone, Copy)]
 struct UploadCopyJob {
     at: usize,
     src: usize,
-    off: usize,
-    n: usize,
+    off: u32,
+    n: u32,
     /// Backing capture piece (`CAPTURE_SERIAL_PIECE` for serial `cap` or uncaptured copy+hash;
     /// `0..active_pieces` for parallel worker piece `scan_cap_outs[cap_piece as usize]`).
     cap_piece: u16,
-    /// Chunk index into the backing piece's `{bytes, hashes}` (`usize::MAX` for uncaptured title-memory copy+hash).
-    cap_chunk: usize,
+    /// Chunk index into the backing piece's `{bytes, hashes}` (`u32::MAX` for copy+hash).
+    cap_chunk: u32,
+}
+
+impl UploadCopyJob {
+    /// Only ring-relative offsets, lengths and local capture indices are narrowed.
+    /// Keep both guest and host addresses full width, including for mirrored tiles.
+    #[inline]
+    fn new(at: usize, src: usize, off: usize, n: usize, cap_piece: u16, cap_chunk: usize) -> Self {
+        const _: () = assert!(STAGING <= u32::MAX as usize);
+        assert!(off <= STAGING && n <= STAGING - off, "copy exceeds staging ring maximum");
+        let cap_chunk = if cap_chunk == usize::MAX {
+            u32::MAX
+        } else {
+            assert!(cap_chunk < u32::MAX as usize, "capture index collides with copy+hash marker");
+            cap_chunk as u32
+        };
+        Self { at, src, off: off as u32, n: n as u32, cap_piece, cap_chunk }
+    }
+
+    #[inline]
+    fn offset(&self) -> usize {
+        self.off as usize
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.n as usize
+    }
 }
 
 const _: () = assert!(CHUNK == 8 * std::mem::size_of::<u64>());
@@ -3711,18 +3734,18 @@ unsafe fn copy_and_hash_job_scalar(job: UploadCopyJob, staging: *mut u8, updates
 
 #[inline]
 unsafe fn copy_and_hash_job_runs_scalar(job: UploadCopyJob, staging: *mut u8, out: &mut PieceHashes) {
-    if job.n == 0 {
+    if job.len() == 0 {
         return;
     }
     let first = job.at.next_multiple_of(CHUNK);
-    let hi = (job.at + job.n) & !(CHUNK - 1);
+    let hi = (job.at + job.len()) & !(CHUNK - 1);
     if first >= hi {
-        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), job.n);
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.offset()), job.len());
         return;
     }
     let head = first - job.at;
     if head > 0 {
-        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), head);
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.offset()), head);
     }
     let count = (hi - first) / CHUNK;
     let start = out.hashes.len();
@@ -3731,7 +3754,7 @@ unsafe fn copy_and_hash_job_runs_scalar(job: UploadCopyJob, staging: *mut u8, ou
     let mut c = first;
     let mut off = head;
     while c < hi {
-        let hash = copy_and_hash_chunk_scalar((job.src + off) as *const u8, staging.add(job.off + off));
+        let hash = copy_and_hash_chunk_scalar((job.src + off) as *const u8, staging.add(job.offset() + off));
         out_ptr.write(hash);
         out_ptr = out_ptr.add(1);
         c += CHUNK;
@@ -3739,9 +3762,9 @@ unsafe fn copy_and_hash_job_runs_scalar(job: UploadCopyJob, staging: *mut u8, ou
     }
     out.hashes.set_len(start + count);
     out.runs.push(HashRun { at: first, start, count });
-    let tail = job.n - off;
+    let tail = job.len() - off;
     if tail > 0 {
-        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.off + off), tail);
+        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.offset() + off), tail);
     }
 }
 
@@ -3761,18 +3784,18 @@ unsafe fn copy_and_hash_job_avx2(job: UploadCopyJob, staging: *mut u8, updates: 
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn copy_and_hash_job_runs_avx2(job: UploadCopyJob, staging: *mut u8, out: &mut PieceHashes) {
-    if job.n == 0 {
+    if job.len() == 0 {
         return;
     }
     let first = job.at.next_multiple_of(CHUNK);
-    let hi = (job.at + job.n) & !(CHUNK - 1);
+    let hi = (job.at + job.len()) & !(CHUNK - 1);
     if first >= hi {
-        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), job.n);
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.offset()), job.len());
         return;
     }
     let head = first - job.at;
     if head > 0 {
-        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.off), head);
+        std::ptr::copy_nonoverlapping(job.src as *const u8, staging.add(job.offset()), head);
     }
     let count = (hi - first) / CHUNK;
     let start = out.hashes.len();
@@ -3781,7 +3804,7 @@ unsafe fn copy_and_hash_job_runs_avx2(job: UploadCopyJob, staging: *mut u8, out:
     let mut c = first;
     let mut off = head;
     while c < hi {
-        let hash = copy_and_hash_chunk_avx2((job.src + off) as *const u8, staging.add(job.off + off));
+        let hash = copy_and_hash_chunk_avx2((job.src + off) as *const u8, staging.add(job.offset() + off));
         out_ptr.write(hash);
         out_ptr = out_ptr.add(1);
         c += CHUNK;
@@ -3789,9 +3812,9 @@ unsafe fn copy_and_hash_job_runs_avx2(job: UploadCopyJob, staging: *mut u8, out:
     }
     out.hashes.set_len(start + count);
     out.runs.push(HashRun { at: first, start, count });
-    let tail = job.n - off;
+    let tail = job.len() - off;
     if tail > 0 {
-        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.off + off), tail);
+        std::ptr::copy_nonoverlapping((job.src + off) as *const u8, staging.add(job.offset() + off), tail);
     }
 }
 
@@ -3824,7 +3847,7 @@ fn partition_job_pieces(jobs: &[UploadCopyJob], total: usize, pieces: &mut Vec<(
     pieces.clear();
     let (mut from, mut bytes, mut count) = (0usize, 0usize, 0usize);
     for (k, j) in jobs.iter().enumerate() {
-        bytes += j.n;
+        bytes += j.len();
         count += 1;
         if bytes >= target_bytes || count >= target_jobs {
             pieces.push((from, k + 1, bytes));
@@ -3853,8 +3876,8 @@ fn coalesce_captured_copy_spans(jobs: &[UploadCopyJob], out: &mut Vec<CapturedCo
     let mut last_piece = 0u16;
     for &job in jobs {
         let src_ptr = job.src as *const u8;
-        let dst_off = job.off;
-        let len = job.n;
+        let dst_off = job.offset();
+        let len = job.len();
         if let Some(last) = out.last_mut() {
             if last_piece == job.cap_piece
                 && last.src_ptr.wrapping_add(last.len) == src_ptr
@@ -3923,17 +3946,17 @@ fn partition_captured_spans(
 /// across clean GPU gaps. Published hashes must never bridge those gaps.
 #[inline]
 fn plan_capture_job(job: UploadCopyJob, scratch: &mut CopyHashScratch) {
-    debug_assert!(job.cap_chunk != usize::MAX && job.at % CHUNK == 0 && job.n % CHUNK == 0);
+    debug_assert!(job.cap_chunk != u32::MAX && job.at % CHUNK == 0 && job.len() % CHUNK == 0);
     let src_ptr = job.src as *const u8;
     let same_piece = scratch.cap_hash_runs.last().is_some_and(|last| last.piece == job.cap_piece);
     match scratch.cap_copy_spans.last_mut() {
         Some(last) if same_piece
             && last.src_ptr.wrapping_add(last.len) == src_ptr
-            && last.dst_off + last.len == job.off => last.len += job.n,
-        _ => scratch.cap_copy_spans.push(CapturedCopySpan { src_ptr, dst_off: job.off, len: job.n }),
+            && last.dst_off + last.len == job.offset() => last.len += job.len(),
+        _ => scratch.cap_copy_spans.push(CapturedCopySpan { src_ptr, dst_off: job.offset(), len: job.len() }),
     }
-    let start = job.cap_chunk;
-    let count = job.n / CHUNK;
+    let start = job.cap_chunk as usize;
+    let count = job.len() / CHUNK;
     match scratch.cap_hash_runs.last_mut() {
         Some(last) if same_piece
             && last.at + last.count * CHUNK == job.at
@@ -4023,7 +4046,7 @@ unsafe fn run_copies_and_hash_into_scratch(
             unsafe { copy_and_hash_job_runs_scalar(job, st, dst) };
         }
     };
-    let total: usize = jobs.iter().map(|j| j.n).sum();
+    let total: usize = jobs.iter().map(UploadCopyJob::len).sum();
     let work_bytes = total.saturating_add(jobs.len().saturating_mul(CHUNK));
     if work_bytes < SHARE_FROM_WORK_BYTES || jobs.len() < 2 {
         if scratch.outs.is_empty() {
@@ -4105,6 +4128,56 @@ mod upload_hash_tests {
     use super::*;
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn compact_upload_job_preserves_addresses_capture_marker_and_ring_wrap() {
+        assert_eq!(std::mem::size_of::<UploadCopyJob>(), 32);
+        let at = 1usize << 36;
+        let src = 1usize << 42;
+        let last_chunk = SCAN_CAPTURE_MAX_PAGES * PAGE / CHUNK - 1;
+        for mb in MIN_STAGING_MB..=MAX_STAGING_MB {
+            let cap = mb << 20;
+            let write = 1024 * cap as u64 - CHUNK as u64;
+            let tail = prepare_dirty_copy(at, CHUNK, at, TILE, write, cap);
+            let job = UploadCopyJob::new(at, src, tail.staging_offset, tail.bytes, CAPTURE_SERIAL_PIECE, last_chunk);
+            assert_eq!((job.at, job.src), (at, src));
+            assert_eq!((job.offset(), job.len()), (cap - CHUNK, CHUNK));
+            assert_eq!((job.cap_piece, job.cap_chunk as usize), (CAPTURE_SERIAL_PIECE, last_chunk));
+            let wrapped = prepare_dirty_copy(at, 2 * CHUNK, at, TILE, write, cap);
+            let plain = UploadCopyJob::new(at, src, wrapped.staging_offset, wrapped.bytes, CAPTURE_SERIAL_PIECE, usize::MAX);
+            assert_eq!((plain.offset(), plain.len(), plain.cap_chunk), (0, 2 * CHUNK, u32::MAX));
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "copy exceeds staging ring maximum")]
+    fn compact_upload_job_rejects_range_past_ring_end() {
+        UploadCopyJob::new(0, 0, STAGING - 1, 2, CAPTURE_SERIAL_PIECE, usize::MAX);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    #[should_panic(expected = "capture index collides with copy+hash marker")]
+    fn compact_upload_job_rejects_capture_marker_collision() {
+        UploadCopyJob::new(0, 0, 0, CHUNK, 0, u32::MAX as usize);
+    }
+
+    #[test]
+    fn compact_upload_job_reservation_covers_one_ring_of_scatter_pieces() {
+        use super::super::super::scatter_upload::Scatter;
+        for mb in MIN_STAGING_MB..=MAX_STAGING_MB {
+            let cap = mb << 20;
+            let bound = scatter_job_reserve(usize::MAX, cap);
+            assert_eq!(scatter_job_reserve(SCATTER_FROM, cap), SCATTER_FROM);
+            // One chunk per run packs the most jobs. Full pieces have no table padding.
+            let bytes = |n: usize| {
+                (n / SCATTER_CHUNKS) * Scatter::bytes(SCATTER_CHUNKS) + Scatter::bytes(n % SCATTER_CHUNKS)
+            };
+            assert!(bytes(bound + 1) > cap);
+            assert!(bytes(bound) < cap + CHUNK);
+        }
+    }
+
+    #[test]
     fn run_copies_and_hash_matches_reference_serial_across_stripes_and_parallel_batches() {
         // Test unaligned start/end, multi-stripe (> 16 KiB) jobs, and >= 128 parallel jobs.
         let mut src = vec![0u8; 96 << 10];
@@ -4138,14 +4211,10 @@ mod upload_hash_tests {
                 c += CHUNK;
             }
             expected_staging[dst_off..dst_off + n].copy_from_slice(&src[src_off..src_off + n]);
-            jobs.push(UploadCopyJob {
-                at,
-                src: unsafe { src.as_ptr().add(src_off) } as usize,
-                off: dst_off,
-                n,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: usize::MAX,
-            });
+            jobs.push(UploadCopyJob::new(
+                at, unsafe { src.as_ptr().add(src_off) } as usize,
+                dst_off, n, CAPTURE_SERIAL_PIECE, usize::MAX,
+            ));
         }
 
         let mut actual_updates = Vec::new();
@@ -4170,14 +4239,10 @@ mod upload_hash_tests {
         for align_off in 0..8usize {
             let mut staging = vec![0xCCu8; 2 * CHUNK];
             let mut updates = Vec::new();
-            let job = UploadCopyJob {
-                at: 0x10_0000,
-                src: unsafe { backing.as_ptr().add(align_off) } as usize,
-                off: 0,
-                n: 2 * CHUNK,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: usize::MAX,
-            };
+            let job = UploadCopyJob::new(
+                0x10_0000, unsafe { backing.as_ptr().add(align_off) } as usize,
+                0, 2 * CHUNK, CAPTURE_SERIAL_PIECE, usize::MAX,
+            );
             unsafe {
                 copy_and_hash_job(job, staging.as_mut_ptr(), &mut updates);
             }
@@ -4519,14 +4584,10 @@ mod upload_hash_tests {
         let mut st_a = vec![0x11u8; 4096];
         let mut upd_s = Vec::new();
         let mut upd_a = Vec::new();
-        let job = UploadCopyJob {
-            at: 0x40_0000 + 19,
-            src: unsafe { src_buf.as_ptr().add(7) } as usize,
-            off: 33,
-            n: 3 * CHUNK + 29,
-            cap_piece: CAPTURE_SERIAL_PIECE,
-            cap_chunk: usize::MAX,
-        };
+        let job = UploadCopyJob::new(
+            0x40_0000 + 19, unsafe { src_buf.as_ptr().add(7) } as usize,
+            33, 3 * CHUNK + 29, CAPTURE_SERIAL_PIECE, usize::MAX,
+        );
         unsafe {
             copy_and_hash_job_scalar(job, st_s.as_mut_ptr(), &mut upd_s);
             copy_and_hash_job_avx2(job, st_a.as_mut_ptr(), &mut upd_a);
@@ -4600,14 +4661,10 @@ mod upload_hash_tests {
         //    and reuses `CopyHashScratch` buffers.
         let mut copy_scratch = CopyHashScratch::default();
         let mut small_jobs: Vec<UploadCopyJob> = (0..128usize)
-            .map(|k| UploadCopyJob {
-                at: 0xA000_0000 + k * 512,
-                src: unsafe { mem.as_ptr().add(k * 512) } as usize,
-                off: k * 512,
-                n: 512,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: usize::MAX,
-            })
+            .map(|k| UploadCopyJob::new(
+                0xA000_0000 + k * 512, unsafe { mem.as_ptr().add(k * 512) } as usize,
+                k * 512, 512, CAPTURE_SERIAL_PIECE, usize::MAX,
+            ))
             .collect();
         let mut st_small = vec![0u8; 128 * 512];
         let mut u_small = Vec::new();
@@ -4616,14 +4673,10 @@ mod upload_hash_tests {
         assert_eq!(u_small.len(), 128 * 8);
 
         let mut med_jobs: Vec<UploadCopyJob> = (0..256usize)
-            .map(|k| UploadCopyJob {
-                at: 0xA000_0000 + k * 512,
-                src: unsafe { mem.as_ptr().add(k * 512) } as usize,
-                off: k * 512,
-                n: 512,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: usize::MAX,
-            })
+            .map(|k| UploadCopyJob::new(
+                0xA000_0000 + k * 512, unsafe { mem.as_ptr().add(k * 512) } as usize,
+                k * 512, 512, CAPTURE_SERIAL_PIECE, usize::MAX,
+            ))
             .collect();
         let mut st_med = vec![0u8; 256 * 512];
         let mut u_med = Vec::new();
@@ -4635,14 +4688,10 @@ mod upload_hash_tests {
         const JOB_BYTES: usize = 512;
         let make_jobs = || -> Vec<UploadCopyJob> {
             (0..PAR_JOBS)
-                .map(|k| UploadCopyJob {
-                    at: 0xA000_0000 + k * JOB_BYTES,
-                    src: unsafe { mem.as_ptr().add(k * JOB_BYTES) } as usize,
-                    off: k * JOB_BYTES,
-                    n: JOB_BYTES,
-                    cap_piece: CAPTURE_SERIAL_PIECE,
-                    cap_chunk: usize::MAX,
-                })
+                .map(|k| UploadCopyJob::new(
+                    0xA000_0000 + k * JOB_BYTES, unsafe { mem.as_ptr().add(k * JOB_BYTES) } as usize,
+                    k * JOB_BYTES, JOB_BYTES, CAPTURE_SERIAL_PIECE, usize::MAX,
+                ))
                 .collect()
         };
         let mut st_par = vec![0u8; PAR_JOBS * JOB_BYTES];
@@ -5099,14 +5148,10 @@ mod upload_hash_tests {
         for &sp in &cap_par.spans {
             let pb = capture_piece_bytes(&cap_par, cap_outs, sp.piece);
             let chunk = sp.chunk as usize;
-            jobs.push(UploadCopyJob {
-                at: sp.at,
-                src: unsafe { pb.as_ptr().add(chunk * CHUNK) } as usize,
-                off: dst_off,
-                n: sp.len,
-                cap_piece: sp.piece,
-                cap_chunk: chunk,
-            });
+            jobs.push(UploadCopyJob::new(
+                sp.at, unsafe { pb.as_ptr().add(chunk * CHUNK) } as usize,
+                dst_off, sp.len, sp.piece, chunk,
+            ));
             dst_off += sp.len;
         }
         let mut ch_scratch = CopyHashScratch::default();
@@ -5294,10 +5339,10 @@ mod upload_hash_tests {
         let mut scratch = UploadScratch::default();
         let mut reference = Vec::new();
         for i in 0..32 {
-            let job = UploadCopyJob {
-                at: TILE + 2 * i * CHUNK, src: bytes[i * CHUNK..].as_ptr() as usize,
-                off: (i + 1) * CHUNK, n: CHUNK, cap_piece: (i / 16) as u16, cap_chunk: i % 16,
-            };
+            let job = UploadCopyJob::new(
+                TILE + 2 * i * CHUNK, bytes[i * CHUNK..].as_ptr() as usize,
+                (i + 1) * CHUNK, CHUNK, (i / 16) as u16, i % 16,
+            );
             plan_capture_job(job, &mut scratch.copy_hash);
             reference.push(job);
         }
@@ -5350,14 +5395,10 @@ mod upload_hash_tests {
             let dst_off = piece0_dst_base + k * CHUNK;
             expected_staging[dst_off..dst_off + CHUNK].copy_from_slice(&cap.bytes[k * CHUNK..(k + 1) * CHUNK]);
             // GPU address skips every odd 64B chunk (`2 * CHUNK` stride) -> clean 64B gaps!
-            jobs.push(UploadCopyJob {
-                at: 0x200_0000 + k * 2 * CHUNK,
-                src: unsafe { base_ptr.add(k * CHUNK) } as usize,
-                off: dst_off,
-                n: CHUNK,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: k,
-            });
+            jobs.push(UploadCopyJob::new(
+                0x200_0000 + k * 2 * CHUNK, unsafe { base_ptr.add(k * CHUNK) } as usize,
+                dst_off, CHUNK, CAPTURE_SERIAL_PIECE, k,
+            ));
         }
         // Second scatter piece starts at a disjoint staging offset (leaving a gap at [1664..2048)).
         let piece1_dst_base = 2048usize;
@@ -5365,14 +5406,10 @@ mod upload_hash_tests {
             let cap_idx = 24 + k;
             let dst_off = piece1_dst_base + k * CHUNK;
             expected_staging[dst_off..dst_off + CHUNK].copy_from_slice(&cap.bytes[cap_idx * CHUNK..(cap_idx + 1) * CHUNK]);
-            jobs.push(UploadCopyJob {
-                at: 0x201_0000 + k * 2 * CHUNK,
-                src: unsafe { base_ptr.add(cap_idx * CHUNK) } as usize,
-                off: dst_off,
-                n: CHUNK,
-                cap_piece: CAPTURE_SERIAL_PIECE,
-                cap_chunk: cap_idx,
-            });
+            jobs.push(UploadCopyJob::new(
+                0x201_0000 + k * 2 * CHUNK, unsafe { base_ptr.add(cap_idx * CHUNK) } as usize,
+                dst_off, CHUNK, CAPTURE_SERIAL_PIECE, cap_idx,
+            ));
         }
 
         let mut spans = Vec::new();
@@ -5604,32 +5641,21 @@ mod upload_hash_tests {
             let mut jobs = Vec::new();
             let mut dst_off = 0usize;
             for (r, &(piece, chunk)) in small.iter().zip(small_chunks.iter()) {
-                jobs.push(UploadCopyJob {
-                    at: r.at,
-                    src: r.cpu_src,
-                    off: dst_off,
-                    n: r.len,
-                    cap_piece: piece,
-                    cap_chunk: chunk,
-                });
+                jobs.push(UploadCopyJob::new(r.at, r.cpu_src, dst_off, r.len, piece, chunk));
                 dst_off += r.len;
             }
             for sp in adjacent_captured_runs(&single, true) {
                 let pb = capture_piece_bytes(&cap, cap_outs, sp.piece);
                 let chunk = sp.chunk as usize;
-                jobs.push(UploadCopyJob {
-                    at: sp.at,
-                    src: unsafe { pb.as_ptr().add(chunk * CHUNK) } as usize,
-                    off: dst_off,
-                    n: sp.len,
-                    cap_piece: sp.piece,
-                    cap_chunk: chunk,
-                });
+                jobs.push(UploadCopyJob::new(
+                    sp.at, unsafe { pb.as_ptr().add(chunk * CHUNK) } as usize,
+                    dst_off, sp.len, sp.piece, chunk,
+                ));
                 dst_off += sp.len;
             }
             assert_eq!(dst_off, total_bytes);
 
-            let job_meta: Vec<(usize, usize, usize)> = jobs.iter().map(|j| (j.at, j.off, j.n)).collect();
+            let job_meta: Vec<(usize, usize, usize)> = jobs.iter().map(|j| (j.at, j.offset(), j.len())).collect();
             let mut ch_scratch = CopyHashScratch::default();
             unsafe { run_captured_copies(&mut jobs, staging.as_mut_ptr(), &mut ch_scratch) };
             assert!(jobs.is_empty());
