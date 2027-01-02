@@ -1012,12 +1012,11 @@ fn superseded_uav_target_preserves_gpu_pattern_on_remap_unless_cpu_upload_skippe
         let dev_key = dev.as_raw() as usize;
 
         // Case 1: unmap + remap with NO skipped CPU upload -> GPU magenta pattern MUST survive.
-        // (mapped again as a use by the title, which tells `placements` too: the holder superseded
-        // the target, and the unmap waiting in `late_release` would take the tiles away later)
         super::super::super::vram::force_unmapped_for_test(dev_key, uav_raw);
-        super::super::super::placements::note_use(uav_raw);
-        assert!(!super::super::super::placements::is_superseded(uav_raw));
-        assert!(super::super::super::vram::tile_mappings_for(dev_key, uav_raw).is_some());
+        assert_eq!(
+            super::super::super::vram::remap_if_unmapped(&uav_res),
+            super::super::super::vram::RemapOutcome::Mapped
+        );
         let pending_after_remap = TEXTURES.lock().unwrap().by_res.get(&uav_raw).is_some_and(|e| e.pending);
         assert!(!pending_after_remap, "remap without skipped CPU upload must not overwrite e.target");
         refresh_held(&queue);
