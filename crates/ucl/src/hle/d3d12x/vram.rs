@@ -302,6 +302,7 @@ mod retirement;
 use retirement::*;
 pub use retirement::{reclaim_by_cause_status_line, reclaim_soft_steps_status_line};
 pub(super) use retirement::{
+    flush_scratch_releases,
     BeforeExecuteTiming, begin_before_execute_timing, take_before_execute_timing, forget_queue,
     reclaim_for_soft_budget_refusal_for, reclaim_under_pressure_for, reclaim_and_retry_for, reclaim_unless_resting_for, before_execute,
     before_execute_for_upload,

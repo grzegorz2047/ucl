@@ -4189,7 +4189,7 @@ fn execute_indirect_room_zero_without_whole_scales_rounds_and_writes_every_group
     // same test process, and remove any pre-existing COMPUTE shared slot so `scratch_for_list` is
     // forced to create a shrunk `LEAST = 2 MiB` private buffer.
     scratch_pool::reclaim_fenced();
-    scratch_pool::drain_free_scratch();
+    scratch_pool::drain_free_scratch(None);
     scratch_pool::remove_shared_slot_for_test(dev_raw, scratch_pool::ShareListType::Compute);
     let fill_bytes = scratch_total();
     LEDGER.charged.fetch_add(fill_bytes, Ordering::AcqRel);
@@ -4217,7 +4217,7 @@ fn execute_indirect_room_zero_without_whole_scales_rounds_and_writes_every_group
         let _guard = ScaleShrunkGuard::set(scale_on);
         let _pw_off = TestPreferWholeGuard::disable();
         scratch_pool::reclaim_fenced();
-        scratch_pool::drain_free_scratch();
+        scratch_pool::drain_free_scratch(None);
         scratch_pool::remove_shared_slot_for_test(dev_raw, scratch_pool::ShareListType::Compute);
         let (alloc, list): (ID3D12CommandAllocator, ID3D12GraphicsCommandList) =
             super::super::super::title_textures::own_work(|| unsafe {

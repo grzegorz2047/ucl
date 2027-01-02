@@ -917,6 +917,59 @@ static ZERO_FENCES: Mutex<Option<HashMap<usize, (usize, ID3D12Fence, u64)>>> = M
 /// Per-queue highest `SMALL_TEX_ZERO_VAL` already waited on. Leaf lock.
 static ZERO_WAITED: Mutex<Option<HashMap<usize, u64>>> = Mutex::new(None);
 
+/// A successful queue Wait orders future work. A removed device does not.
+#[inline]
+fn order_zero_copy(
+    completed: u64,
+    wanted: u64,
+    wait: impl FnOnce() -> bool,
+    remember: impl FnOnce(),
+) -> bool {
+    if completed == u64::MAX || (completed < wanted && !wait()) {
+        return false;
+    }
+    remember();
+    true
+}
+
+#[cfg(test)]
+mod zero65_tests {
+    use super::order_zero_copy;
+    use std::cell::Cell;
+
+    #[test]
+    fn zero65_removed_never_waits_or_remembers() {
+        for wanted in [1, 21, u64::MAX - 1] {
+            assert!(!order_zero_copy(u64::MAX, wanted, || panic!("wait after removal"), || panic!("false completion")));
+        }
+    }
+
+    #[test]
+    fn zero65_complete_remembers_without_a_wait() {
+        for done in [21, 22, u64::MAX - 1] {
+            let mut cached = 0;
+            assert!(order_zero_copy(done, 21, || panic!("unnecessary wait"), || cached += 1));
+            assert_eq!(cached, 1);
+        }
+    }
+
+    #[test]
+    fn zero65_wait_failure_can_retry_before_remembering() {
+        let cached = Cell::new(4);
+        let mut calls = 0;
+        for outcome in [false, true] {
+            let ok = order_zero_copy(4, 5, || {
+                assert_eq!(cached.get(), 4);
+                calls += 1;
+                outcome
+            }, || cached.set(5));
+            assert_eq!(ok, outcome);
+            assert_eq!(cached.get(), if outcome { 5 } else { 4 });
+        }
+        assert_eq!(calls, 2);
+    }
+}
+
 /// Wait on `queue` for any reused-slot zero-copies submitted on its device's upload queue.
 /// Fast path: 1 atomic load when no zero-copy has run, or 1 leaf lookup when already waited.
 pub(in crate::hle::d3d12x) unsafe fn wait_zero_copies(queue: &ID3D12CommandQueue) -> bool {
@@ -941,16 +994,22 @@ pub(in crate::hle::d3d12x) unsafe fn wait_zero_copies(queue: &ID3D12CommandQueue
     if queue_raw == upload_q_raw || dev_val == 0 {
         return true;
     }
-    if super::real::fence_completed(&fence) < dev_val {
-        if super::real::native_queue_wait(queue, &fence, dev_val).is_err() {
-            return false;
-        }
-        super::list_x::note_internal_wait(queue_raw, "small_tex zero-reuse", &fence, dev_val);
-    }
-    let mut g = ZERO_WAITED.lock().unwrap();
-    let e = g.get_or_insert_with(HashMap::new).entry(queue_raw).or_insert(0);
-    *e = (*e).max(dev_val);
-    true
+    order_zero_copy(
+        super::real::fence_completed(&fence),
+        dev_val,
+        || {
+            if super::real::native_queue_wait(queue, &fence, dev_val).is_err() {
+                return false;
+            }
+            super::list_x::note_internal_wait(queue_raw, "small_tex zero-reuse", &fence, dev_val);
+            true
+        },
+        || {
+            let mut g = ZERO_WAITED.lock().unwrap();
+            let e = g.get_or_insert_with(HashMap::new).entry(queue_raw).or_insert(0);
+            *e = (*e).max(dev_val);
+        },
+    )
 }
 
 pub(in crate::hle::d3d12x) unsafe fn wait_zero_copies_raw(queue_raw: *mut c_void) -> bool {
