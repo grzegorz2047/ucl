@@ -144,20 +144,35 @@ pub(crate) fn driver_files(dir: &Path) -> Option<Inventory> {
 pub(super) struct File { name: String, stamp: Stamp }
 type Recipes = HashMap<u64, Vec<File>>;
 
-thread_local! { static CAPTURE: RefCell<Option<Vec<File>>> = const { RefCell::new(None) }; }
+#[derive(Clone, Default)]
+pub(super) struct Capture {
+    files: Vec<File>,
+    direct_mesh: bool,
+}
 
-pub(super) fn capture(f: impl FnOnce() -> bool) -> (bool, Vec<File>) {
-    CAPTURE.with(|slot| { *slot.borrow_mut() = Some(Vec::new()); });
+thread_local! { static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) }; }
+
+pub(super) fn capture(f: impl FnOnce() -> bool) -> (bool, Capture) {
+    CAPTURE.with(|slot| { *slot.borrow_mut() = Some(Capture::default()); });
     let success = f();
-    let files = CAPTURE.with(|slot| slot.take().unwrap_or_default());
-    (success, files)
+    let captured = CAPTURE.with(|slot| slot.take().unwrap_or_default());
+    (success, captured)
+}
+
+/// Evidence for this replay only. Never infer the route from the blob count or settings.
+pub(crate) fn direct_mesh_replayed() {
+    CAPTURE.with(|slot| {
+        if let Some(captured) = slot.borrow_mut().as_mut() {
+            captured.direct_mesh = true;
+        }
+    });
 }
 
 /// Record only bytes accepted by the native driver that still occupy this cache file.
 pub(crate) fn accepted(path: Option<&Path>, bytes: &[u8]) {
     CAPTURE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let Some(files) = slot.as_mut() else { return };
+        let Some(captured) = slot.as_mut() else { return };
         let verified = || {
             let path = path?;
             let before = stamp(&path.metadata().ok()?)?;
@@ -165,7 +180,7 @@ pub(crate) fn accepted(path: Option<&Path>, bytes: &[u8]) {
             if stamp(&path.metadata().ok()?)? != before { return None; }
             Some(File { name: path.file_name()?.to_str()?.to_owned(), stamp: before })
         };
-        if let Some(file) = verified() { files.push(file); }
+        if let Some(file) = verified() { captured.files.push(file); }
     });
 }
 
@@ -203,8 +218,10 @@ impl Index {
         self.state.lock().unwrap().entries.contains_key(&hash)
     }
 
-    pub(super) fn add(&self, hash: u64, files: Vec<File>, mesh: bool) {
-        let complete = if mesh {
+    pub(super) fn add(&self, hash: u64, captured: Capture, mesh: bool) {
+        let Capture { files, direct_mesh } = captured;
+        if direct_mesh && !mesh { return; }
+        let complete = if mesh && !direct_mesh {
             let is_gfx = |name: &str| name.starts_with("gfx-") || name.starts_with("tp-ms-");
             files.len() == 2
                 && files.iter().any(|f| is_gfx(&f.name))
