@@ -138,6 +138,42 @@ fn blocks_of_a_level_detile_as_the_level_does() {
     }
 }
 
+#[test]
+fn dense_level_shortcut_matches_the_row_walk_and_reuses_scratch() {
+    let cfg = PipeConfig { pipes_log2: 3, pkrs_log2: 2 };
+    let mut spans = Vec::new();
+    let mut out = Vec::new();
+    for mode in [0, 1, 5, 9, 25, 27, MODE_GCN_1D_THIN] {
+        let c = Chain::new(Layout::new(mode, 2, cfg).unwrap(), 511, 505, 1, 9);
+        let b = c.layout.block_bytes;
+        let level = c.level_bytes(0);
+        let blocks = level.len() / b;
+        assert!(blocks >= 4);
+        let n = (blocks * 3).div_ceil(4) * b;
+        for start in [level.start, level.end - n] {
+            // Split the same interval in two so that the first piece alone is too short.
+            let split = start + n / 2;
+            let expected = c.parts(&[(start, split), (split, start + n)]);
+            assert_eq!(expected, [(0, Rect { x0: 0, y0: 0, x1: 511, y1: 505 })]);
+            c.parts_with_scratch(&[(start, start + n)], &mut spans, &mut out);
+            assert_eq!(out, expected);
+            assert!(spans.is_empty());
+        }
+        c.parts_with_scratch(&[(0, c.slice_bytes)], &mut spans, &mut out);
+        assert_eq!(out.len(), c.levels.len());
+        for (i, l) in c.levels.iter().enumerate() {
+            assert!(out.contains(&(i, Rect { x0: 0, y0: 0, x1: l.width, y1: l.height })));
+        }
+        let start = level.start;
+        c.parts_with_scratch(&[(start, start + 1)], &mut spans, &mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, 0);
+        assert!(out[0].1.y1 < 505);
+        c.parts_with_scratch(&[], &mut spans, &mut out);
+        assert!(out.is_empty());
+    }
+}
+
 /// `parts` of some bytes: the rectangles hold every element those bytes are part of, and none
 /// that lies in no block of theirs (unless the level goes as a whole).
 #[test]
