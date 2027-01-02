@@ -467,6 +467,11 @@ pub(super) fn start() {
     }
 }
 
+// Only this read uses the host path. Shutdown itself must run with normal VFS rules.
+fn read_stop_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
+    crate::vfs_hooks::without_vfs(|| std::fs::read(path))
+}
+
 /// `UCL_STOP_FILE`: read on a thread of its own, which calls nothing in the driver or DXGI before
 /// the title ends – a call that does not return (one on another thread never did in a driver
 /// error) must not keep the stop from being taken.
@@ -477,7 +482,7 @@ fn start_stop_file() {
         let mut empty = 0;
         loop {
             std::thread::sleep(Duration::from_millis(100));
-            let Ok(bytes) = std::fs::read(&path) else {
+            let Ok(bytes) = read_stop_file(&path) else {
                 empty = 0;
                 continue;
             };
