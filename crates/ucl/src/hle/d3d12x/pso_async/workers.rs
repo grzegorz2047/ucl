@@ -1677,21 +1677,74 @@ pub(in crate::hle::d3d12x) fn build_pieces(jobs: Vec<Job>, largest: usize) -> Ve
     results
 }
 
+/// Only a fixed tag may reach the log. Unrecognised or remapped caller files are safe.
+fn slow_foreground_message(
+    elapsed: std::time::Duration,
+    caller_file: &str,
+    ids: impl FnOnce() -> (u32, u64),
+) -> Option<String> {
+    if elapsed < std::time::Duration::from_millis(250) {
+        return None;
+    }
+    let caller = match caller_file.rsplit(['/', '\\']).next() {
+        Some("quad_mask_variant.rs") => "quad",
+        Some("remap_fallback.rs") => "remap",
+        _ => "other",
+    };
+    let (waiter_tid, seq) = ids();
+    let drv_seq = if seq == 0 { "unknown".to_owned() } else { seq.to_string() };
+    Some(format!(
+        "D3D12.X: slow foreground PSO build elapsed_ms={} waiter_tid={waiter_tid} drv_seq={drv_seq} caller={caller}",
+        elapsed.as_millis()
+    ))
+}
+
 /// Run one demanded auxiliary pipeline build on the foreground worker queue and wait for it.
 /// Unlike `build_pieces`, the caller never drains or executes the job itself.
+#[track_caller]
 pub(in crate::hle::d3d12x) fn build_foreground(job: Job) -> usize {
     if should_seal_new_schedule_for_cutoff(is_warm_cutoff()) {
         drop(job);
         return 0;
     }
     let build = Arc::new(Build::new(job, false));
-    let _want = build.want_guard();
-    schedule(&build, Priority::Blocking, false, None);
-    let _held = Held::new();
-    let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
-    let mut done = build.done.lock().unwrap();
-    while !*done {
-        done = build.cv.wait(done).unwrap();
+    // Caller wall time from requesting the build through completion, including queueing.
+    let start = std::time::Instant::now();
+    let (result, elapsed) = {
+        let _want = build.want_guard();
+        schedule(&build, Priority::Blocking, false, None);
+        let _held = Held::new();
+        let _stall = crate::stall::span(crate::stall::StallKind::PipelineWait);
+        let mut done = build.done.lock().unwrap();
+        while !*done {
+            done = build.cv.wait(done).unwrap();
+        }
+        (build.real.load(Ordering::Acquire), start.elapsed())
+    };
+    // Report after dropping the completion lock and all demand and wait guards.
+    if let Some(line) = slow_foreground_message(elapsed, std::panic::Location::caller().file(), || {
+        let tid = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
+        (tid, build.timeline.driver_seq())
+    }) {
+        crate::xlog_info!("{line}");
     }
-    build.real.load(Ordering::Acquire)
+    result
+}
+
+#[cfg(all(test, feature = "t-d3d12x-bind-pso"))]
+#[test]
+fn foreground_message_filters_short_builds_and_discloses_only_known_tags() {
+    use std::time::Duration;
+
+    assert!(slow_foreground_message(Duration::from_micros(249_999), "quad_mask_variant.rs", || {
+        panic!("no id lookup for a short build")
+    }).is_none());
+    for (file, ms, seq, expected) in [
+        (r"private\quad_mask_variant.rs", 250, 42, "drv_seq=42 caller=quad"),
+        ("private/remap_fallback.rs", 1450, 0, "drv_seq=unknown caller=remap"),
+        ("private/other_quad_mask_variant.rs", 300, 7, "drv_seq=7 caller=other"),
+    ] {
+        let message = slow_foreground_message(Duration::from_millis(ms), file, || (17, seq)).unwrap();
+        assert_eq!(message, format!("D3D12.X: slow foreground PSO build elapsed_ms={ms} waiter_tid=17 {expected}"));
+    }
 }
