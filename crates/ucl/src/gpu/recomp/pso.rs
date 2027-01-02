@@ -42,6 +42,7 @@ pub(crate) struct ComputePolicyKey {
     pub per_access_coherent: bool,
     pub coherent_images: bool,
     pub native_16bit_store: bool,
+    pub byte_store_check: bool,
     pub uniform_mem_handles: bool,
     pub wave_uniform_handles: bool,
     pub x64_lds_mask_demand: bool,
@@ -104,6 +105,11 @@ pub(crate) fn compute_policy_key_for_shader(shader: &[u8]) -> ComputePolicyKey {
         && !crate::gpu::dxil::compute_blob_uses_native_16bit_store(shader)
     {
         k.native_16bit_store = false;
+    }
+    if k.byte_store_check
+        && !crate::gpu::dxil::compute_blob_uses_subdword_store(shader)
+    {
+        k.byte_store_check = false;
     }
     if k.x64_pure_lane_w32 && !compute_blob_uses_pure_lane_split(shader) {
         k.x64_pure_lane_w32 = false;
@@ -249,6 +255,7 @@ pub(crate) fn compute_policy_key() -> ComputePolicyKey {
         coherent_images: crate::gpu::recomp::emit::coherent_images_mode()
             != crate::gpu::recomp::emit::CoherentImagesMode::Off,
         native_16bit_store: crate::gpu::recomp::emit::native_16bit_store_wanted(),
+        byte_store_check: crate::gpu::recomp::emit::byte_store_check_wanted(),
         uniform_mem_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted(),
         wave_uniform_handles: crate::gpu::recomp::emit::uniform_mem_handles_wanted()
             && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),
@@ -612,7 +619,7 @@ pub(crate) fn legacy_translation_cache_identity() -> u64 {
     translated::identity_from_source(env!("UCL_LEGACY_TRANSLATOR_SOURCE_ID"))
 }
 
-mod translated {
+pub(crate) mod translated {
     use super::{Compiled, Stage};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
@@ -1293,6 +1300,25 @@ mod translated {
         out
     }
 
+    pub(crate) fn salt_byte_store_check(
+        ident: u64,
+        stage: Stage,
+        direct_backend: bool,
+        wanted: bool,
+        shader_uses_subdword_store: bool,
+    ) -> u64 {
+        if ident != 0
+            && matches!(stage, Stage::Vertex | Stage::Pixel | Stage::Compute | Stage::Mesh)
+            && direct_backend
+            && wanted
+            && shader_uses_subdword_store
+        {
+            identity_for(&ident.to_string(), "ucl-byte-store-check-3")
+        } else {
+            ident
+        }
+    }
+
     pub(super) fn salt_x64_global_waitcnt_order(
         ident: u64,
         stage: Stage,
@@ -1473,6 +1499,20 @@ mod translated {
             coherent_sync,
         );
         let out = salt_x64_global_waitcnt_order(out, stage, direct, global_waitcnt);
+        let wanted_bsc = ident != 0
+            && hw_16.is_some()
+            && direct
+            && crate::gpu::recomp::emit::byte_store_check_wanted();
+        let uses_subdword = wanted_bsc
+            && hw_16.is_some_and(|hw| {
+                if hw == 6 {
+                    if let Some(f) = super::fspx(blob) {
+                        return crate::gpu::dxil::code_uses_subdword_store(f.code);
+                    }
+                }
+                crate::gpu::dxil::stage_blob_uses_subdword_store(blob, hw)
+            });
+        let out = salt_byte_store_check(out, stage, direct, wanted_bsc, uses_subdword);
         let out = salt_wave_uniform_handles(out, stage, direct, uniform, wave_uniform);
         let out = salt_x64_uniform_barrier_sync(out, stage, direct, uniform_barrier_sync, has_s_barrier);
         let out = salt_x64_partner_present_verified(out, stage, direct, partner_present_verified);

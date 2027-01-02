@@ -97,7 +97,64 @@ pub struct Kernel {
 pub use super::module::split::DispatchChain;
 
 pub fn dispatch_piece_limit() -> usize {
+    #[cfg(test)]
+    if let Some(lim) = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.get()) {
+        return lim;
+    }
     std::env::var("UCL_DIRECT_SPLIT_INSTRUCTIONS").ok().and_then(|s| s.parse().ok()).unwrap_or(12_500)
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DISPATCH_PIECE_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) struct TestDispatchPieceLimitGuard {
+    prev: Option<usize>,
+}
+
+#[cfg(test)]
+impl Drop for TestDispatchPieceLimitGuard {
+    fn drop(&mut self) {
+        TEST_DISPATCH_PIECE_LIMIT.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_dispatch_piece_limit_for_test(limit: usize) -> TestDispatchPieceLimitGuard {
+    let prev = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.replace(Some(limit)));
+    TestDispatchPieceLimitGuard { prev }
+}
+
+thread_local! {
+    static FORCE_DISABLE_BYTE_STORE_CHECK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct ForceDisableByteStoreCheckGuard {
+    prev: bool,
+}
+
+impl Drop for ForceDisableByteStoreCheckGuard {
+    fn drop(&mut self) {
+        FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.set(self.prev));
+    }
+}
+
+fn force_disable_byte_store_check() -> ForceDisableByteStoreCheckGuard {
+    let prev = FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.replace(true));
+    ForceDisableByteStoreCheckGuard { prev }
+}
+
+static BYTE_STORE_CHECK_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BYTE_STORE_CHECK_SPLIT_FALLBACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(programs_kept_checked, programs_reverted_because_of_pieces)` for `UCL_BYTE_STORE_CHECK=1`.
+pub(crate) fn byte_store_check_stats() -> (u64, u64) {
+    (
+        BYTE_STORE_CHECK_USED.load(std::sync::atomic::Ordering::Relaxed),
+        BYTE_STORE_CHECK_SPLIT_FALLBACK.load(std::sync::atomic::Ordering::Relaxed),
+    )
 }
 
 /// `UCL_DIRECT_COMPACT`: `1` forces the compact form, `0` forbids it, unset uses automatic selection.
@@ -782,6 +839,10 @@ fn translate_entry_with(
     #[cfg(test)]
     let native_16bit_store_test = crate::gpu::recomp::emit::native_16bit_store_test_override();
     #[cfg(test)]
+    let byte_store_check_test = crate::gpu::recomp::emit::byte_store_check_test_override();
+    #[cfg(test)]
+    let piece_limit_test = TEST_DISPATCH_PIECE_LIMIT.with(|c| c.get());
+    #[cfg(test)]
     let uniform_mem_handles_test = crate::gpu::recomp::emit::uniform_mem_handles_test_override();
     #[cfg(test)]
     let wave_uniform_handles_test = crate::gpu::recomp::emit::wave_uniform_handles_test_override();
@@ -824,6 +885,10 @@ fn translate_entry_with(
             #[cfg(test)]
             let _native16_guard = native_16bit_store_test.map(crate::gpu::recomp::emit::set_native_16bit_store_for_test);
             #[cfg(test)]
+            let _byte_store_check_guard = byte_store_check_test.map(crate::gpu::recomp::emit::set_byte_store_check_for_test);
+            #[cfg(test)]
+            let _piece_limit_guard = piece_limit_test.map(set_dispatch_piece_limit_for_test);
+            #[cfg(test)]
             let _uniform_handles_guard = uniform_mem_handles_test.map(crate::gpu::recomp::emit::set_uniform_mem_handles_for_test);
             #[cfg(test)]
             let _wave_uniform_handles_guard = wave_uniform_handles_test.map(crate::gpu::recomp::emit::set_wave_uniform_handles_for_test);
@@ -849,7 +914,26 @@ fn translate_entry_with(
             super::lower_image::POINT_SAMPLE_BIAS_OVERRIDE.with(|c| c.set(point_sample_bias_override));
             #[cfg(test)]
             super::lower_valu::EXACT_RCP_OVERRIDE.with(|c| c.set(exact_rcp_override));
-            translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own)
+            let try_bsc = crate::gpu::recomp::emit::byte_store_check_wanted()
+                && !FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.get())
+                && matches!(entry, Entry::Compute(_))
+                && super::code_uses_subdword_store(&code);
+            let res = translate_on_this_thread(&code, o, entry.clone(), compact, nest, rodata.clone(), ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own);
+            if try_bsc {
+                if let Ok(ref k) = res {
+                    if k.dispatch_chain.is_some() {
+                        let _off = force_disable_byte_store_check();
+                        let fb = BYTE_STORE_CHECK_SPLIT_FALLBACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                        let used = BYTE_STORE_CHECK_USED.load(std::sync::atomic::Ordering::Relaxed);
+                        crate::xlog_info!(
+                            "D3D12.X: byte_store_check: fell back to unchecked form (dispatch pieces): used={used}, split_fallback={fb}"
+                        );
+                        return translate_on_this_thread(&code, o, entry, compact, nest, rodata, ps_rt32_mask, ps_quad_sample_mask, ps_absent_lane_own);
+                    }
+                    BYTE_STORE_CHECK_USED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            res
         })
         .map_err(|e| format!("translator thread: {e}"))?
         .join()
@@ -2470,7 +2554,13 @@ impl Lw {
             heap_mem,
             per_access_coherent,
             cur_mem_coherent: true,
+            force_mem_coherent: false,
             native_16bit_store: uses_native_16bit_store(entry, crate::gpu::recomp::emit::native_16bit_store_wanted()),
+            byte_store_check: crate::gpu::recomp::emit::byte_store_check_wanted()
+                && !FORCE_DISABLE_BYTE_STORE_CHECK.with(|c| c.get()),
+            root_mem_coherent: coherent,
+            has_mem_cache_inv: crate::gpu::recomp::has_mem_cache_inv(insts),
+            cur_access_marked_coherent: false,
             uniform_mem_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted()),
             wave_uniform_handles: uses_uniform_mem_handles(entry, crate::gpu::recomp::emit::uniform_mem_handles_wanted())
                 && crate::gpu::recomp::emit::wave_uniform_handles_wanted(),

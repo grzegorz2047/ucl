@@ -677,6 +677,7 @@ std::thread_local! {
     static TEST_PER_ACCESS_COHERENT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_COHERENT_IMAGES: std::cell::Cell<Option<CoherentImagesMode>> = const { std::cell::Cell::new(None) };
     static TEST_NATIVE_16BIT_STORE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_BYTE_STORE_CHECK: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_UNIFORM_MEM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_WAVE_UNIFORM_HANDLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_X64_UNIFORM_BARRIER_SYNC: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -747,6 +748,40 @@ pub(crate) fn native_16bit_store_wanted() -> bool {
     }
     parse_opt_out_flag(std::env::var("UCL_NATIVE_16BIT_STORE").ok().as_deref())
         && native_16bit_ops_supported()
+}
+
+#[cfg(test)]
+pub(crate) struct TestByteStoreCheckGuard {
+    prev: Option<bool>,
+}
+
+#[cfg(test)]
+impl Drop for TestByteStoreCheckGuard {
+    fn drop(&mut self) {
+        TEST_BYTE_STORE_CHECK.with(|c| c.set(self.prev));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_byte_store_check_for_test(on: bool) -> TestByteStoreCheckGuard {
+    let prev = TEST_BYTE_STORE_CHECK.with(|c| c.replace(Some(on)));
+    TestByteStoreCheckGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) fn byte_store_check_test_override() -> Option<bool> {
+    TEST_BYTE_STORE_CHECK.with(|c| c.get())
+}
+
+/// Whether `st_part` / `st_part_on` sub-dword stores load the dword first and skip
+/// `InterlockedAnd` / `InterlockedOr` when bits need not be cleared / set. Opt-in
+/// (`UCL_BYTE_STORE_CHECK=1`, default off).
+pub(crate) fn byte_store_check_wanted() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_BYTE_STORE_CHECK.with(|c| c.get()) {
+        return v;
+    }
+    parse_opt_in_flag(std::env::var("UCL_BYTE_STORE_CHECK").ok().as_deref())
 }
 
 #[cfg(test)]

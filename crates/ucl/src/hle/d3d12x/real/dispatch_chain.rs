@@ -272,6 +272,19 @@ pub(crate) fn log_counts() {
         crate::xlog_info!("{}", format_counts_line_with_cancelled(&now, cancelled));
     }
     log_indirect_stats();
+    log_byte_store_check_stats();
+}
+
+fn log_byte_store_check_stats() {
+    static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
+    let now = crate::gpu::dxil::kernel::byte_store_check_stats();
+    if now != (0, 0) && std::mem::replace(&mut *LAST.lock().unwrap(), now) != now {
+        crate::xlog_info!(
+            "D3D12.X: byte_store_check: programs_checked={}, split_fallback={}",
+            now.0,
+            now.1
+        );
+    }
 }
 
 mod axes;

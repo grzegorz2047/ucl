@@ -1213,7 +1213,7 @@ mod shader;
 mod prelude;
 use prelude::*;
 pub(crate) use prelude::{
-    code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
+    byte_store_check_wanted, code_needs_selective_coherent_images, code_slices_need_selective_coherent_images,
     coherent_images_for_insts, coherent_images_mode, direct_mesh_wanted, has_glc_or_dlc_image_load,
     has_global_uav_sync, lds_order_wanted, native_16bit_store_wanted,
     parse_coherent_images_mode, parse_opt_in_flag, parse_opt_out_flag,
@@ -1228,8 +1228,8 @@ pub(crate) use prelude::{
 };
 #[cfg(test)]
 pub(crate) use prelude::{
-    coherent_images_test_override, native_16bit_store_test_override,
-    per_access_coherent_test_override, set_coherent_images_for_test,
+    byte_store_check_test_override, coherent_images_test_override, native_16bit_store_test_override,
+    per_access_coherent_test_override, set_byte_store_check_for_test, set_coherent_images_for_test,
     set_coherent_images_mode_for_test, set_native_16bit_store_for_test,
     set_per_access_coherent_for_test, set_two_pass_mesh_preclear_nan_for_test,
     set_uniform_mem_handles_for_test,

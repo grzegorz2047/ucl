@@ -184,6 +184,81 @@ pub(crate) fn stage_blob_uses_native_16bit_store(blob: &[u8], hw: u8) -> bool {
     code_uses_native_16bit_store(code)
 }
 
+/// Whether a single decoded RDNA2 instruction can lower through `Lw::st_bytes` /
+/// `Lw::st_bytes_format` into `st_part` / `st_part_on`, which is the only codegen affected by
+/// `UCL_BYTE_STORE_CHECK=1`.
+pub(crate) fn rdna2_op_uses_subdword_store(enc_name: &str, name: &str) -> bool {
+    match enc_name {
+        "ENC_MUBUF" | "ENC_MTBUF" => {
+            if matches!(buffer_op(name), Some((BufKind::FormatStore, _)))
+                || matches!(buffer_format_d16(name), Some((BufKind::FormatStore, _, _)))
+            {
+                return true;
+            }
+            let op = name.trim_start_matches("buffer_");
+            matches!(op, "store_byte" | "store_short")
+                || matches!(d16_small(op), Some((_, _, true, _)))
+        }
+        "ENC_FLAT" | "ENC_FLAT_GLBL" => {
+            let op = name.trim_start_matches("global_").trim_start_matches("flat_");
+            matches!(flat_small(op), Some((_, _, true, _)))
+        }
+        _ => false,
+    }
+}
+
+/// Scan decoded RDNA2 machine code bytes to determine whether `UCL_BYTE_STORE_CHECK=1` can alter
+/// the emitted DXIL.
+pub(crate) fn code_uses_subdword_store(code: &[u8]) -> bool {
+    for seg in crate::gpu::xbox::split_segments(code) {
+        if seg.counted_data {
+            continue;
+        }
+        let bytes = &code[seg.offset..seg.offset + seg.len];
+        let mut off = 0usize;
+        while off + 4 <= bytes.len() {
+            match rdna2::decode(&bytes[off..], off as u64) {
+                Ok(d) => {
+                    if matches!(d.enc.name, "ENC_MUBUF" | "ENC_MTBUF" | "ENC_FLAT" | "ENC_FLAT_GLBL") {
+                        let name = d.inst.name.to_ascii_lowercase();
+                        if rdna2_op_uses_subdword_store(d.enc.name, &name) {
+                            return true;
+                        }
+                    }
+                    off += d.len.max(4);
+                }
+                Err(_) => off += 4,
+            }
+        }
+    }
+    false
+}
+
+/// Scan a console shader container's RDNA2 microcode for hardware stage `hw` (`4` = VS, `5` = PS,
+/// `6` = CS, `7` = MS) to determine whether `UCL_BYTE_STORE_CHECK=1` can alter its translated
+/// DXIL.
+pub(crate) fn stage_blob_uses_subdword_store(blob: &[u8], hw: u8) -> bool {
+    let Some(sh) = crate::gpu::xbox::parse(blob) else {
+        return false;
+    };
+    let Some(f) = sh.fssm.iter().find(|f| f.stages.first().is_some_and(|s| s.hw == hw)) else {
+        return false;
+    };
+    let Some(p) = f.programs.first() else {
+        return false;
+    };
+    let Some(code) = f.data.get(p.offset..p.offset + p.len) else {
+        return false;
+    };
+    code_uses_subdword_store(code)
+}
+
+/// Scan a console compute shader container's RDNA2 microcode (`hw == 6`) to determine whether
+/// `UCL_BYTE_STORE_CHECK=1` can alter its translated DXIL.
+pub(crate) fn compute_blob_uses_subdword_store(blob: &[u8]) -> bool {
+    stage_blob_uses_subdword_store(blob, 6)
+}
+
 /// Scan a console compute shader container's RDNA2 microcode (`hw == 6`) to determine whether
 /// `UCL_NATIVE_16BIT_STORE=1` can alter its translated DXIL.
 pub(crate) fn compute_blob_uses_native_16bit_store(blob: &[u8]) -> bool {
@@ -1049,10 +1124,56 @@ impl Lw {
         let x = self.or(lo, hi);
         self.sel(sz, w[0], x)
     }
+    /// Checked partial-dword store on an already-resolved handle `h`:
+    /// loads `old` through `h`; one outer branch around both atomics skips everything when
+    /// `((old ^ vm) & m) == 0`. Inside, `And(~m | vm)` runs only if `(old & m & ~vm) != 0`,
+    /// followed by `Or(vm)` unconditionally so a concurrent clear on the same byte can never
+    /// lose both writers. Uses raw CFG blocks with no SSA variable writes so it is
+    /// safe inside `with_mem_void`.
+    fn st_part_checked_with_handle(&mut self, h: RawUav, b: Value, m: Value, nm: Value, v: Value) {
+        let old = self.s.raw_load(h, b, 1)[0];
+        let vm = self.and(v, m);
+        let diff = self.xor(old, vm);
+        let diff_m = self.and(diff, m);
+        let changed = self.cmpc(Pred::Ne, diff_m, 0);
+        let from_outer = self.cur();
+        let do_store = self.block(None);
+        let after_store = self.block(None);
+        self.cond_br(changed, do_store, after_store);
+        self.seal(do_store);
+        self.s.m.set_block(do_store);
+
+        let old_m = self.and(old, m);
+        let n_vm = self.not(vm);
+        let clear_bits = self.and(old_m, n_vm);
+        let need_and = self.cmpc(Pred::Ne, clear_bits, 0);
+        let do_and = self.block(None);
+        let after_and = self.block(None);
+        self.cond_br(need_and, do_and, after_and);
+        self.seal(do_and);
+        self.s.m.set_block(do_and);
+        let and_mask = self.or(nm, vm);
+        self.s.raw_atomic(h, AtomicOp::And, b, and_mask);
+        self.br(after_and);
+        self.ssa.seal_region_join(after_and, do_store, do_and, Vec::new());
+        self.s.m.set_block(after_and);
+
+        self.s.raw_atomic(h, AtomicOp::Or, b, vm);
+        self.br(after_store);
+        self.ssa.seal_region_join(after_store, from_outer, after_and, Vec::new());
+        self.s.m.set_block(after_store);
+    }
+
     /// `st_part`: atomically replace the bits `m` of the dword at `b` by `v`.
     fn st_part(&mut self, b: Value, m: Value, v: Value) {
         let nm = self.not(m);
-        if self.uniform_mem_handles {
+        if self.use_byte_store_check() {
+            let ready = self.guard_part(None, b, 4);
+            let prev_coh = self.force_mem_coherent;
+            self.force_mem_coherent = true;
+            self.with_mem_void(ready, &mut |lw, h| lw.st_part_checked_with_handle(h, b, m, nm, v));
+            self.force_mem_coherent = prev_coh;
+        } else if self.uniform_mem_handles {
             let vm = self.and(v, m);
             let ready = self.guard_part(None, b, 4);
             self.with_mem_void(ready, &mut |lw, h| {
@@ -1135,9 +1256,13 @@ impl Lw {
         match hoisted {
             Some(h) => {
                 let nm = self.not(m);
-                let vm = self.and(v, m);
-                self.s.raw_atomic(h, AtomicOp::And, b, nm);
-                self.s.raw_atomic(h, AtomicOp::Or, b, vm);
+                if self.use_byte_store_check() {
+                    self.st_part_checked_with_handle(h, b, m, nm, v);
+                } else {
+                    let vm = self.and(v, m);
+                    self.s.raw_atomic(h, AtomicOp::And, b, nm);
+                    self.s.raw_atomic(h, AtomicOp::Or, b, vm);
+                }
             }
             None => self.st_part(b, m, v),
         }
@@ -1589,9 +1714,14 @@ impl Lw {
                 let first = self.andc(a, !3);
                 ready = self.guard_part(None, first, 20);
             }
+            let prev_coh = self.force_mem_coherent;
+            if self.use_byte_store_check() {
+                self.force_mem_coherent = true;
+            }
             self.with_mem_void_opt(ready, false, &mut |lw, m| {
                 res = lw.st_bytes_rmw_body(Some(m), a, r, n, format_store);
             });
+            self.force_mem_coherent = prev_coh;
             res
         } else {
             self.st_bytes_rmw_body(None, a, r, n, format_store)
@@ -4903,7 +5033,7 @@ mod norm_decode_tests {
             let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
             let mem_windows = 8 | HEAP_WINDOWS | if flat { HEAP_FLAT } else { 0 } | if guard { PART_GUARD } else { 0 };
             let opts = KernelOptions { wave64: false, split: false, mem_windows, sampler_base: 0 };
-            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs));
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
             let (tid, _) = lw.setup_lanes_compute([32, 1, 1], false);
             let io = lw.init.io.expect("io");
             let zero = lw.c(0);
@@ -5110,7 +5240,7 @@ mod norm_decode_tests {
             let cs = CsInterface { threads: [32, 1, 1], user_sgprs: 2, tgid: [false; 3], tg_size: false, tid_components: 1, lds_bytes: None };
             let mem_windows = 4 | HEAP_WINDOWS | if flat { HEAP_FLAT } else { 0 };
             let opts = KernelOptions { wave64: false, split: false, mem_windows, sampler_base: 0 };
-            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs));
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
             let (tid, _) = lw.setup_lanes_compute([32, 1, 1], false);
             let io = lw.init.io.expect("io");
             let off_base = lw.c(0);
@@ -6488,6 +6618,745 @@ mod norm_decode_tests {
                     edge_mem[256 + lane * 4 + c]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn byte_store_check_cache_key_and_off_byte_identical() {
+        use super::super::kernel::{self, KernelOptions};
+        use super::super::validate;
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, pso, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 4,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let encode_cs = |insts: &[(&str, &str, &[(&str, u64)])]| -> Vec<u8> {
+            let mut code = Vec::new();
+            for (name, enc, fields) in insts {
+                code.extend(rdna2::encode(name, enc, fields, None).unwrap());
+            }
+            code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+            code
+        };
+
+        let code_byte = encode_cs(&[(
+            "GLOBAL_STORE_BYTE",
+            "ENC_FLAT_GLBL",
+            &[("ADDR", 0), ("DATA", 2), ("SADDR", 125)],
+        )]);
+        let code_buf_byte = encode_cs(&[(
+            "BUFFER_STORE_BYTE",
+            "ENC_MUBUF",
+            &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)],
+        )]);
+        let code_fmt = encode_cs(&[(
+            "BUFFER_STORE_FORMAT_X",
+            "ENC_MUBUF",
+            &[("VDATA", 1), ("VADDR", 0), ("SRSRC", 0), ("SOFFSET", 128), ("OFFEN", 1)],
+        )]);
+        let code_dword = encode_cs(&[(
+            "GLOBAL_STORE_DWORD",
+            "ENC_FLAT_GLBL",
+            &[("ADDR", 0), ("DATA", 2), ("SADDR", 125)],
+        )]);
+        assert!(super::code_uses_subdword_store(&code_byte));
+        assert!(super::code_uses_subdword_store(&code_buf_byte));
+        assert!(super::code_uses_subdword_store(&code_fmt));
+        assert!(!super::code_uses_subdword_store(&code_dword));
+
+        // Default is off and produces byte-for-byte identical DXIL as explicit off.
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+        let k_default = kernel::translate_compute(&code_byte, opts, &cs).expect("default");
+        let k_off = {
+            let _g = recomp::emit::set_byte_store_check_for_test(false);
+            assert!(!recomp::emit::byte_store_check_wanted());
+            kernel::translate_compute(&code_byte, opts, &cs).expect("off")
+        };
+        validate::validate(&k_default.dxil).expect("validate default");
+        assert_eq!(k_default.dxil, k_off.dxil, "switch off must emit byte-identical DXIL");
+
+        // Cache key salt only applies when wanted && direct && shader uses sub-dword stores.
+        let base_id = 0x1234_5678_9ABC_DEF0u64;
+        use pso::Stage;
+        assert_eq!(
+            pso::translated::salt_byte_store_check(base_id, Stage::Compute, true, false, true),
+            base_id
+        );
+        assert_eq!(
+            pso::translated::salt_byte_store_check(base_id, Stage::Compute, true, true, false),
+            base_id
+        );
+        assert_eq!(
+            pso::translated::salt_byte_store_check(base_id, Stage::Compute, false, true, true),
+            base_id
+        );
+        assert_ne!(
+            pso::translated::salt_byte_store_check(base_id, Stage::Compute, true, true, true),
+            base_id
+        );
+    }
+
+    #[test]
+    fn byte_store_check_stale_load_guard_and_coherent_handle_dxil() {
+        use super::super::kernel::{self, Entry, KernelOptions};
+        use super::super::lower::Lw;
+        use super::super::validate;
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 4,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+
+        // 1. Rank 1 form: non-coherent shader with GLOBAL_LOAD_DWORD + GLOBAL_STORE_BYTE + S_BARRIER.
+        //    Under heap windows, the byte-store check handle MUST carry IsGloballyCoherent (20491)
+        //    while the ordinary GLOBAL_LOAD_DWORD in the same shader stays non-coherent (4107).
+        let mut rank1_code = Vec::new();
+        rank1_code.extend(rdna2::encode("GLOBAL_LOAD_DWORD", "ENC_FLAT_GLBL", &[("VDST", 3), ("ADDR", 0), ("SADDR", 125)], None).unwrap());
+        rank1_code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 130)], None).unwrap());
+        rank1_code.extend(rdna2::encode("GLOBAL_STORE_BYTE", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 125)], None).unwrap());
+        rank1_code.extend(rdna2::encode("S_BARRIER", "ENC_SOPP", &[], None).unwrap());
+        rank1_code.extend(rdna2::encode("GLOBAL_STORE_DWORD", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 3), ("SADDR", 125), ("OFFSET", 4)], None).unwrap());
+        rank1_code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        // 2. Ranks 18/36/38 form: coherent GLOBAL_STORE_BYTE (GLC=1) + BUFFER_GL0_INV.
+        let mut coh_code = Vec::new();
+        coh_code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 130)], None).unwrap());
+        coh_code.extend(rdna2::encode("GLOBAL_STORE_BYTE", "ENC_FLAT_GLBL", &[("ADDR", 0), ("DATA", 2), ("SADDR", 125), ("GLC", 1)], None).unwrap());
+        coh_code.extend(rdna2::encode("BUFFER_GL0_INV", "ENC_MUBUF", &[], None).unwrap());
+        coh_code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        let _bsc = recomp::emit::set_byte_store_check_for_test(true);
+        let k_rank1 = kernel::translate_compute(&rank1_code, opts, &cs).expect("rank1");
+        let k_coh = kernel::translate_compute(&coh_code, opts, &cs).expect("coh");
+        validate::validate(&k_rank1.dxil).expect("validate rank1");
+        validate::validate(&k_coh.dxil).expect("validate coh");
+
+        if recomp::dxc::location().is_ok() {
+            let dis_r1 = validate::disassemble(&k_rank1.dxil).expect("dis rank1");
+            let r1_atomic_h = dis_r1
+                .lines()
+                .find_map(|l| {
+                    let rest = l.split("@dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle ").nth(1)?;
+                    Some(rest.split(',').next()?.trim().to_string())
+                })
+                .expect("rank1 form must keep guarded atomics");
+            let r1_load_same = dis_r1.lines().any(|l| {
+                l.contains(&format!("@dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle {r1_atomic_h},"))
+            });
+            assert!(r1_load_same, "rank1 form must load through same handle {r1_atomic_h} before byte store atomics:\n{dis_r1}");
+            let r1_ann_line = dis_r1
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{r1_atomic_h} = call %dx.types.Handle @dx.op.annotateHandle(")))
+                .expect("annotateHandle for rank1 check handle");
+            assert!(
+                r1_ann_line.contains("i32 20491"),
+                "rank1 check handle must carry IsGloballyCoherent (20491): {r1_ann_line}\n{dis_r1}"
+            );
+            // Ordinary GLOBAL_LOAD_DWORD handle in the same shader must stay non-coherent (4107).
+            let has_non_coh_load = dis_r1.lines().any(|l| {
+                if !l.contains("@dx.op.annotateHandle(") || !l.contains("i32 4107") {
+                    return false;
+                }
+                let Some(h) = l.trim_start().split(" = ").next() else { return false };
+                h != r1_atomic_h
+                    && dis_r1.lines().any(|ul| {
+                        ul.contains(&format!("@dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle {h},"))
+                    })
+            });
+            assert!(
+                has_non_coh_load,
+                "ordinary GLOBAL_LOAD_DWORD in rank1 shader must remain non-coherent (4107):\n{dis_r1}"
+            );
+
+            let dis_coh = validate::disassemble(&k_coh.dxil).expect("dis coh");
+            let atomic_handles: Vec<String> = dis_coh
+                .lines()
+                .filter_map(|l| {
+                    let rest = l.split("@dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle ").nth(1)?;
+                    Some(rest.split(',').next()?.trim().to_string())
+                })
+                .collect();
+            assert_eq!(atomic_handles.len(), 2, "expected And+Or atomics in coherent shader:\n{dis_coh}");
+            let load_handle = &atomic_handles[0];
+            assert!(
+                atomic_handles.iter().all(|h| h == load_handle),
+                "atomic handles must match: {atomic_handles:?}:\n{dis_coh}"
+            );
+            let coh_load_same = dis_coh.lines().any(|l| {
+                l.contains(&format!("@dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle {load_handle},"))
+            });
+            assert!(
+                coh_load_same,
+                "coherent GLC byte store must load through the same handle {load_handle}:\n{dis_coh}"
+            );
+            // Resource properties: RAW_BUFFER (11) | IsUAV (0x1000) | IsGloballyCoherent (0x4000) = 20491.
+            let ann_line = dis_coh
+                .lines()
+                .find(|l| l.trim_start().starts_with(&format!("{load_handle} = call %dx.types.Handle @dx.op.annotateHandle(")))
+                .expect("annotateHandle for coherent handle");
+            assert!(
+                ann_line.contains("i32 20491"),
+                "coherent handle must carry IsGloballyCoherent (20491): {ann_line}\n{dis_coh}"
+            );
+        }
+
+        // 3. Stale-load guard: non-coherent root windows (DXIL requires whole-resource coherence)
+        //    must disable byte_store_check and keep unconditional And+Or atomics (no rawBufferLoad).
+        let root_opts = KernelOptions { wave64: false, split: false, mem_windows: 4, sampler_base: 0 };
+        {
+            let mut lw = Lw::new(&[], &Default::default(), root_opts, &Entry::Compute(cs.clone()));
+            let _ = lw.setup_lanes_compute([32, 1, 1], false);
+            lw.byte_store_check = true;
+            lw.heap_mem = None;
+            lw.root_mem_coherent = false;
+            assert!(!lw.use_byte_store_check(), "root non-coherent: stale-load guard must disable check");
+            let b = lw.c(0);
+            let m = lw.c(0xFF);
+            let v = lw.c(2);
+            lw.st_part(b, m, v);
+            lw.s.m.ret();
+            let k = lw.finish([32, 1, 1], 32).expect("root non-coherent finish");
+            validate::validate(&k.dxil).expect("root non-coherent validate");
+            if recomp::dxc::location().is_ok() {
+                let dis = validate::disassemble(&k.dxil).expect("root non-coherent dis");
+                assert!(
+                    !dis.contains("@dx.op.rawBufferLoad.i32("),
+                    "root non-coherent: must not emit rawBufferLoad:\n{dis}"
+                );
+                assert_eq!(
+                    dis.matches("call i32 @dx.op.atomicBinOp.i32(").count(),
+                    2,
+                    "root non-coherent: must keep unconditional And+Or atomics:\n{dis}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_byte_store_check_correctness() {
+        use super::super::kernel::{Entry, KernelOptions};
+        use super::super::lower::{Lw, VAR_WIN};
+        use super::super::module::Pred;
+        use super::super::validate;
+        use crate::gpu::recomp::{self, pso, runner, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let build = |check_on: bool| -> Vec<u8> {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(check_on);
+            let cs = CsInterface {
+                threads: [32, 1, 1],
+                user_sgprs: 2,
+                tgid: [false; 3],
+                tg_size: false,
+                tid_components: 1,
+                lds_bytes: None,
+            };
+            let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
+            let (tid, _) = lw.setup_lanes_compute([32, 1, 1], false);
+            let z = lw.c(0);
+            lw.wr(VAR_WIN, z);
+
+            // 1. Lanes 0..4 write bytes 0,1,2,3 of dword at offset 0 concurrently (0x11, 0x22, 0x33, 0x44).
+            let lt4 = lw.cmpc(Pred::ULt, tid, 4);
+            lw.guarded(lt4, &mut |lw| {
+                let b0 = lw.c(0);
+                let byte_val = lw.addc(tid, 1);
+                let k17 = lw.c(0x11);
+                let byte_val = lw.mul(byte_val, k17);
+                let one = lw.c(1);
+                lw.st_bytes(tid, [byte_val, b0, b0, b0], one)
+            })
+            .expect("concurrent bytes");
+
+            // 2. Lane 0 writes byte 1, 2, 0, 3, 2 to byte offset 5 (dword at offset 4) and snapshots each step.
+            // 3. Lane 0 writes odd 16-bit store 0xBEEF at byte offset 11 (spanning dwords at 8 and 12).
+            let eq0 = lw.cmpc(Pred::Eq, tid, 0);
+            lw.guarded(eq0, &mut |lw| {
+                let addr5 = lw.c(5);
+                let addr4 = lw.c(4);
+                let one = lw.c(1);
+                for (i, val) in [1u32, 2, 0, 3, 2].into_iter().enumerate() {
+                    let vv = lw.c(val);
+                    lw.st_bytes(addr5, [vv, z, z, z], one)?;
+                    let snap = lw.mem_ld(addr4);
+                    let slot = lw.c(64 + (i as u32) * 4);
+                    lw.mem_st(slot, snap);
+                }
+                let addr11 = lw.c(11);
+                let beef = lw.c(0xBEEF);
+                let two = lw.c(2);
+                lw.st_bytes(addr11, [beef, z, z, z], two)
+            })
+            .expect("seq + odd16");
+
+            lw.s.m.ret();
+            let k = lw.finish([32, 1, 1], 32).expect("finish");
+            validate::validate(&k.dxil).expect("validate");
+            k.dxil
+        };
+
+        let dxil_off = build(false);
+        let dxil_on = build(true);
+        if recomp::dxc::location().is_ok() {
+            let dis_on = validate::disassemble(&dxil_on).expect("dis on");
+            assert!(dis_on.contains("@dx.op.rawBufferLoad.i32("), "on variant must load before atomics");
+        }
+        if runner::wave32_supported() != Ok(true) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
+        let Ok(dev) = runner::device() else {
+            runner::skip_test("no D3D12 device");
+            return;
+        };
+
+        use windows::Win32::Graphics::Direct3D12::*;
+        let rs = pso::abi_root_signature(&dev, false).expect("abi rs");
+        let run_once = |dxil: &[u8]| -> Vec<u32> {
+            let pso = unsafe {
+                let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() },
+                    ..Default::default()
+                };
+                let pso = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
+                std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+                pso
+            };
+            let mut init = vec![0u32; 64];
+            init[0] = 0xDEAD_BEEF;
+            init[1] = 0xAA55_CCEE;
+            init[2] = 0x1122_3344;
+            init[3] = 0x5566_7788;
+            runner::dispatch_on(&dev, &pso, &rs, [1, 1, 1], &[0, 0], &init).expect("dispatch")
+        };
+
+        let out_off = run_once(&dxil_off);
+        let out_on = run_once(&dxil_on);
+        assert_eq!(out_on, out_off, "UCL_BYTE_STORE_CHECK=1 must match default bit-for-bit");
+        assert_eq!(out_on[0], 0x4433_2211, "concurrent 4-lane byte stores");
+        assert_eq!(&out_on[16..21], &[0xAA55_01EE, 0xAA55_02EE, 0xAA55_00EE, 0xAA55_03EE, 0xAA55_02EE], "sequential 1->2->0->3->2");
+        assert_eq!(out_on[2], 0xEF22_3344, "odd 16-bit store low dword");
+        assert_eq!(out_on[3], 0x5566_77BE, "odd 16-bit store high dword");
+    }
+
+    /// Regression test: many lanes concurrently store 1 or 2 into the same byte
+    /// initialized to 3. Without "whoever clears also sets" (`need_or = vm != 0 && (need_and || set != 0)`),
+    /// both lanes load 3, clear the other's bit to 0, and skip `Or`, leaving 0.
+    #[test]
+    fn gpu_byte_store_check_same_byte_race_never_zero() {
+        use super::super::kernel::{Entry, KernelOptions};
+        use super::super::lower::{Lw, VAR_WIN};
+        use super::super::validate;
+        use crate::gpu::recomp::{self, pso, runner, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let _bsc = recomp::emit::set_byte_store_check_for_test(true);
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 2,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+        let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs));
+        let (tid, _) = lw.setup_lanes_compute([32, 1, 1], false);
+        let z = lw.c(0);
+        lw.wr(VAR_WIN, z);
+
+        // Lanes 0..31 race on the same byte 0 of dword 0 (or dword selected by group index `sgprs[0]`).
+        let io = lw.init.io.expect("io");
+        let target_dw = lw.s.raw_load(io, z, 1)[0];
+        let target_addr = lw.shlc(target_dw, 2);
+        let odd = lw.andc(tid, 1);
+        let val = lw.addc(odd, 1); // even lanes -> 1, odd lanes -> 2
+        let one = lw.c(1);
+        lw.st_bytes(target_addr, [val, z, z, z], one).expect("race st_bytes");
+        lw.s.m.ret();
+        let k = lw.finish([32, 1, 1], 32).expect("finish");
+        validate::validate(&k.dxil).expect("validate race");
+
+        if runner::wave32_supported() != Ok(true) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
+        let Ok(dev) = runner::device() else {
+            runner::skip_test("no D3D12 device");
+            return;
+        };
+
+        use windows::Win32::Graphics::Direct3D12::*;
+        let rs = pso::abi_root_signature(&dev, false).expect("abi rs");
+        let pso = unsafe {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: k.dxil.as_ptr() as _, BytecodeLength: k.dxil.len() },
+                ..Default::default()
+            };
+            let pso = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            pso
+        };
+
+        let init = vec![0xAABB_CC03u32; 4];
+        for round in 0..64u32 {
+            let out = runner::dispatch_on(&dev, &pso, &rs, [1, 1, 1], &[0, 0], &init).expect("race dispatch");
+            let b = out[0] & 0xFF;
+            assert!(
+                matches!(b, 1 | 2 | 3),
+                "round {round}: same-byte race produced invalid byte {b:#x} (full dword {:#x})",
+                out[0]
+            );
+            assert_eq!(out[0] & 0xFFFF_FF00, 0xAABB_CC00, "round {round}: neighbor bytes corrupted");
+        }
+    }
+
+    /// A program that fits in one piece without `UCL_BYTE_STORE_CHECK=1` but crosses
+    /// `dispatch_piece_limit()` with the check enabled must discard the split result and come out
+    /// byte-for-byte identical to the switch-off single-piece output.
+    #[test]
+    fn byte_store_check_falls_back_when_it_crosses_piece_limit() {
+        use super::super::kernel::{self, KernelOptions};
+        use crate::gpu::rdna2;
+        use crate::gpu::recomp::{self, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 4,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+
+        // Several byte stores so the checked form has noticeably more LLVM instructions than off.
+        let mut code = Vec::new();
+        code.extend(rdna2::encode("V_MOV_B32", "ENC_VOP1", &[("VDST", 2), ("SRC0", 130)], None).unwrap());
+        for off in 0..8u64 {
+            code.extend(
+                rdna2::encode(
+                    "GLOBAL_STORE_BYTE",
+                    "ENC_FLAT_GLBL",
+                    &[("ADDR", 0), ("DATA", 2), ("SADDR", 125), ("OFFSET", off)],
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        code.extend(rdna2::encode("S_ENDPGM", "ENC_SOPP", &[], None).unwrap());
+
+        let (_, fb_before) = kernel::byte_store_check_stats();
+        // Put the piece limit right between the unchecked and checked instruction counts.
+        // First verify unchecked stays 1 piece with a generous limit and find a threshold where
+        // only checked crosses it.
+        let k_off = {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(false);
+            let _lim = kernel::set_dispatch_piece_limit_for_test(100_000);
+            kernel::translate_compute(&code, opts, &cs).expect("off base")
+        };
+        assert!(k_off.dispatch_chain.is_none(), "off base must stay single piece");
+
+        // Binary-search the tightest limit that still keeps off single-piece (so checked crosses it).
+        let (mut lo, mut hi) = (1usize, 10_000usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            let k = {
+                let _bsc = recomp::emit::set_byte_store_check_for_test(false);
+                let _lim = kernel::set_dispatch_piece_limit_for_test(mid);
+                kernel::translate_compute(&code, opts, &cs).expect("probe")
+            };
+            if k.dispatch_chain.is_none() {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let tight = lo + 4; // just under limit without check, well over limit with 8 checked sites
+
+        let k_off_tight = {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(false);
+            let _lim = kernel::set_dispatch_piece_limit_for_test(tight);
+            kernel::translate_compute(&code, opts, &cs).expect("off tight")
+        };
+        assert!(k_off_tight.dispatch_chain.is_none(), "off at tight={tight} must stay single piece");
+
+        let k_on_tight = {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(true);
+            let _lim = kernel::set_dispatch_piece_limit_for_test(tight);
+            kernel::translate_compute(&code, opts, &cs).expect("on tight")
+        };
+        let (_, fb_after) = kernel::byte_store_check_stats();
+        assert!(k_on_tight.dispatch_chain.is_none(), "checked fallback at tight={tight} must stay single piece");
+        assert_eq!(
+            k_on_tight.dxil, k_off_tight.dxil,
+            "program crossing piece limit with byte_store_check must equal switch-off byte for byte (tight={tight})"
+        );
+        assert!(fb_after > fb_before, "split_fallback counter must increment ({fb_before} -> {fb_after})");
+    }
+
+    /// Verify coherent `byte_store_check` load observes external mutations without an
+    /// intervening UAV barrier (same command list: writer(2) -> coherent mutator(5) -> writer(2))
+    /// and across CPU writes into a CUSTOM L0 write-back UAV buffer.
+    /// Also prints diagnostic results for a non-coherent check handle on the same harness so we
+    /// report honestly whether D3D12 / the driver reproduces stale-L1 loss on this GPU.
+    #[test]
+    fn gpu_byte_store_check_external_mutation_no_barrier() {
+        use super::super::kernel::{Entry, KernelOptions};
+        use super::super::lower::{Lw, VAR_WIN};
+        use super::super::validate;
+        use crate::gpu::recomp::{self, pso, runner, CsInterface, HEAP_FLAT, HEAP_WINDOWS};
+
+        let cs = CsInterface {
+            threads: [32, 1, 1],
+            user_sgprs: 2,
+            tgid: [false; 3],
+            tg_size: false,
+            tid_components: 1,
+            lds_bytes: None,
+        };
+        let opts = KernelOptions { wave64: false, split: false, mem_windows: 4 | HEAP_WINDOWS | HEAP_FLAT, sampler_base: 0 };
+
+        let build_writer = |val: u32, force_coh: bool| -> Vec<u8> {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(true);
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
+            let _ = lw.setup_lanes_compute([32, 1, 1], false);
+            lw.byte_store_check = true;
+            let z = lw.c(0);
+            lw.wr(VAR_WIN, z);
+            let v = lw.c(val);
+            let one = lw.c(1);
+            if force_coh {
+                lw.st_bytes(z, [v, z, z, z], one).expect("coherent st_bytes");
+            } else {
+                // Diagnostic-only non-coherent handle that reads the old value.
+                let m = lw.c(0xFF);
+                let nm = lw.not(m);
+                lw.force_mem_coherent = false;
+                lw.with_mem_void(None, &mut |lw, h| {
+                    lw.st_part_checked_with_handle(h, z, m, nm, v);
+                });
+            }
+            lw.s.m.ret();
+            let k = lw.finish([32, 1, 1], 32).expect("writer finish");
+            validate::validate(&k.dxil).expect("writer validate");
+            k.dxil
+        };
+
+        let build_mutator = |val: u32| -> Vec<u8> {
+            let _bsc = recomp::emit::set_byte_store_check_for_test(false);
+            let mut lw = Lw::new(&[], &Default::default(), opts, &Entry::Compute(cs.clone()));
+            let _ = lw.setup_lanes_compute([32, 1, 1], false);
+            let z = lw.c(0);
+            lw.wr(VAR_WIN, z);
+            let m = lw.c(0xFF);
+            let nm = lw.not(m);
+            let v = lw.c(val);
+            lw.force_mem_coherent = true;
+            lw.with_mem_void(None, &mut |lw, h| {
+                lw.s.raw_atomic(h, super::super::ops::AtomicOp::And, z, nm);
+                lw.s.raw_atomic(h, super::super::ops::AtomicOp::Or, z, v);
+            });
+            lw.s.m.ret();
+            let k = lw.finish([32, 1, 1], 32).expect("mutator finish");
+            validate::validate(&k.dxil).expect("mutator validate");
+            k.dxil
+        };
+
+        let dxil_w2_coh = build_writer(2, true);
+        let dxil_w2_noncoh = build_writer(2, false);
+        let dxil_m5 = build_mutator(5);
+
+        if runner::wave32_supported() != Ok(true) {
+            runner::skip_test("no wave32 GPU");
+            return;
+        }
+        let Ok(dev) = runner::device() else {
+            runner::skip_test("no D3D12 device");
+            return;
+        };
+
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::*;
+        let rs = pso::abi_root_signature(&dev, false).expect("abi rs");
+        let make_pso = |dxil: &[u8]| unsafe {
+            let mut desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr() as _, BytecodeLength: dxil.len() },
+                ..Default::default()
+            };
+            let p = dev.CreateComputePipelineState(&desc).expect("CreateComputePipelineState");
+            std::mem::ManuallyDrop::drop(&mut desc.pRootSignature);
+            p
+        };
+        let pso_w2_coh = make_pso(&dxil_w2_coh);
+        let pso_w2_noncoh = make_pso(&dxil_w2_noncoh);
+        let pso_m5 = make_pso(&dxil_m5);
+
+        unsafe {
+            let queue: ID3D12CommandQueue = dev
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                    ..Default::default()
+                })
+                .expect("queue");
+            let fence: ID3D12Fence = dev.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("fence");
+            let mut fval = 0u64;
+
+            let l0_props = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+            };
+            let buf_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 4096,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut io: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&l0_props, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut io)
+                .expect("io buf");
+            let io = io.unwrap();
+            let mut mem: Option<ID3D12Resource> = None;
+            dev.CreateCommittedResource(&l0_props, D3D12_HEAP_FLAG_NONE, &buf_desc, D3D12_RESOURCE_STATE_COMMON, None, &mut mem)
+                .expect("mem buf");
+            let mem = mem.unwrap();
+
+            let mut io_p: *mut core::ffi::c_void = std::ptr::null_mut();
+            io.Map(0, None, Some(&mut io_p)).expect("map io");
+            std::ptr::write_bytes(io_p, 0, 4096);
+            let mut mem_p: *mut core::ffi::c_void = std::ptr::null_mut();
+            mem.Map(0, None, Some(&mut mem_p)).expect("map mem");
+
+            let heap: ID3D12DescriptorHeap = dev
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 8,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    NodeMask: 0,
+                })
+                .expect("heap");
+            let inc = dev.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let base_h = heap.GetCPUDescriptorHandleForHeapStart();
+            let uav_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: 0,
+                        NumElements: 4096 / 4,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            dev.CreateUnorderedAccessView(
+                &mem,
+                None,
+                Some(&uav_desc),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base_h.ptr + inc * (crate::gpu::recomp::MEM_HEAP_BASE as usize) },
+            );
+
+            let alloc: ID3D12CommandAllocator = dev.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).expect("alloc");
+            let list: ID3D12GraphicsCommandList = dev.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).expect("list");
+            list.Close().expect("initial close");
+            let mem_va = mem.GetGPUVirtualAddress();
+            let io_va = io.GetGPUVirtualAddress();
+
+            let mut run_case = |label: &str, writer: &ID3D12PipelineState, expect_pass: bool| -> u32 {
+                let mut fails_gpu = 0u32;
+                let mut fails_cpu = 0u32;
+                for _round in 0..64u32 {
+                    // (a) Single command list, NO barrier between writer(2) -> mutator(5) -> writer(2).
+                    std::ptr::write_volatile(mem_p.cast::<u32>(), 0xAABB_CC00);
+                    alloc.Reset().expect("alloc reset");
+                    list.Reset(&alloc, None).expect("list reset");
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&rs);
+                    list.SetComputeRootUnorderedAccessView(0, io_va);
+                    list.SetComputeRootUnorderedAccessView(1, mem_va);
+                    for k in 2..6 {
+                        list.SetComputeRootUnorderedAccessView(k, mem_va);
+                    }
+                    list.SetPipelineState(writer);
+                    list.Dispatch(1, 1, 1);
+                    list.SetPipelineState(&pso_m5);
+                    list.Dispatch(1, 1, 1);
+                    list.SetPipelineState(writer);
+                    list.Dispatch(1, 1, 1);
+                    list.Close().expect("close");
+                    let cl: ID3D12CommandList = list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cl)]);
+                    fval += 1;
+                    queue.Signal(&fence, fval).expect("signal");
+                    crate::gpu::fence::wait(&fence, fval, &dev, None, 5_000).expect("wait");
+                    let got_gpu = std::ptr::read_volatile(mem_p.cast::<u32>()) & 0xFF;
+                    if got_gpu != 2 {
+                        fails_gpu += 1;
+                    }
+
+                    // (b) Writer(2) -> fence -> CPU writes 5 directly into mapped L0 -> Writer(2).
+                    std::ptr::write_volatile(mem_p.cast::<u32>(), 0xAABB_CC05);
+                    alloc.Reset().expect("alloc reset 2");
+                    list.Reset(&alloc, None).expect("list reset 2");
+                    list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                    list.SetComputeRootSignature(&rs);
+                    list.SetComputeRootUnorderedAccessView(0, io_va);
+                    list.SetComputeRootUnorderedAccessView(1, mem_va);
+                    for k in 2..6 {
+                        list.SetComputeRootUnorderedAccessView(k, mem_va);
+                    }
+                    list.SetPipelineState(writer);
+                    list.Dispatch(1, 1, 1);
+                    list.Close().expect("close 2");
+                    let cl2: ID3D12CommandList = list.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cl2)]);
+                    fval += 1;
+                    queue.Signal(&fence, fval).expect("signal 2");
+                    crate::gpu::fence::wait(&fence, fval, &dev, None, 5_000).expect("wait 2");
+                    let got_cpu = std::ptr::read_volatile(mem_p.cast::<u32>()) & 0xFF;
+                    if got_cpu != 2 {
+                        fails_cpu += 1;
+                    }
+                }
+                eprintln!("[ext-mut {label}] fails_gpu_no_barrier={fails_gpu}/64 fails_cpu_l0={fails_cpu}/64");
+                if expect_pass {
+                    // Note: without a UAV barrier between dispatches, D3D12 allows `pso_m5` and
+                    // `writer` to overlap/reorder on the compute queue, so `fails_gpu` is logged
+                    // diagnostically rather than asserted. The fenced CPU L0 write before
+                    // `writer` IS strictly ordered and must never be dropped.
+                    assert_eq!(fails_cpu, 0, "{label}: coherent check missed CPU L0 mutation");
+                }
+                fails_gpu + fails_cpu
+            };
+
+            let _ = run_case("coherent", &pso_w2_coh, true);
+            let _ = run_case("noncoherent_diag", &pso_w2_noncoh, false);
+            mem.Unmap(0, None);
+            io.Unmap(0, None);
         }
     }
 }

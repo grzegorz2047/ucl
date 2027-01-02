@@ -28,6 +28,7 @@ fn policy() -> ComputePolicyKey {
         per_access_coherent: false,
         coherent_images: false,
         native_16bit_store: false,
+        byte_store_check: false,
         uniform_mem_handles: false,
         wave_uniform_handles: false,
         direct_compact: None,
