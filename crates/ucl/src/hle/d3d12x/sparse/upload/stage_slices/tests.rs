@@ -184,14 +184,10 @@ fn packed_staging_keeps_piece_boundaries_and_disjoint_hash_runs() {
         for j in 0..N {
             let i = piece * N + j;
             plan_capture_job(
-                UploadCopyJob {
-                    at: TILE + 2 * i * CHUNK,
-                    src: bytes[j * CHUNK..].as_ptr() as usize,
-                    off: (i + 1) * CHUNK,
-                    n: CHUNK,
-                    cap_piece: piece as u16,
-                    cap_chunk: j,
-                },
+                UploadCopyJob::new(
+                    TILE + 2 * i * CHUNK, bytes[j * CHUNK..].as_ptr() as usize,
+                    (i + 1) * CHUNK, CHUNK, piece as u16, j,
+                ),
                 &mut scratch.copy_hash,
             );
         }
@@ -256,14 +252,7 @@ fn submit_scan_stages_original_bytes_and_preserves_gpu_gaps_until_publish() {
         let src = &capture_piece_bytes(&cap, &scratch.scan_cap_outs, sp.piece)
             [start * CHUNK..start * CHUNK + sp.len];
         plan_capture_job(
-            UploadCopyJob {
-                at: sp.at,
-                src: src.as_ptr() as usize,
-                off: CHUNK + i * PAGE,
-                n: sp.len,
-                cap_piece: sp.piece,
-                cap_chunk: start,
-            },
+            UploadCopyJob::new(sp.at, src.as_ptr() as usize, CHUNK + i * PAGE, sp.len, sp.piece, start),
             &mut scratch.copy_hash,
         );
     }
