@@ -14,6 +14,7 @@ const PC_HEAP_FLAGS: u32 = 0x3FED;
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_heap(this: *mut c_void, desc: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let hr = dev_create_heap_pc(this, desc, riid, ppv);
     if hr >= 0 {
+        super::super::submit_stalls::heap_made(desc);
         note_heap_uma(desc, ppv);
         note_tracked_heap(this, desc, ppv);
     }
@@ -30,6 +31,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_heap(this: *mut 
     d.SizeInBytes = d.SizeInBytes.div_ceil(0x1_0000) * 0x1_0000;
     let hr2 = dev_create_heap_pc(this, &d as *const _ as usize, riid, ppv);
     if hr2 >= 0 {
+        super::super::submit_stalls::heap_made(&d as *const _ as usize);
         note_heap_uma(desc, ppv);
         note_tracked_heap(this, &d as *const _ as usize, ppv);
     }
@@ -46,6 +48,7 @@ pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_heap(this: *mut 
 pub(in crate::hle::d3d12x) unsafe extern "system" fn dev_create_heap1(this: *mut c_void, desc: usize, session: usize, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
     let hr = dev_create_heap1_pc(this, desc, session, riid, ppv);
     if hr >= 0 {
+        super::super::submit_stalls::heap_made(desc);
         note_heap_uma(desc, ppv);
         note_tracked_heap(this, desc, ppv);
     }

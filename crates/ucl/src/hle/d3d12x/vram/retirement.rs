@@ -2672,7 +2672,11 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_caller_from(
                     crate::util::under_wine(),
                     cause == ReclaimCause::SoftBudget,
                 ) {
-                    super::super::bind::drain_free_res()
+                    if cause == ReclaimCause::Oom {
+                        super::super::bind::drain_free_res()
+                    } else {
+                        super::super::bind::trim_free_res()
+                    }
                 } else {
                     0
                 };

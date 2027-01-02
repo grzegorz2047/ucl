@@ -1217,7 +1217,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                                     let _ = super::super::alloc_pool::note_resubmits(q_raw, lists);
                                 }
                             },
-                            |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
+                            |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || {
+                                super::super::submit_stalls::timed(super::super::submit_stalls::Kind::Title, || {
+                                    exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr());
+                                });
+                            }),
                         ) {
                             return (false, None);
                         }
@@ -1284,7 +1288,11 @@ pub unsafe extern "system" fn kickoff_x(this: *mut c_void) {
                             let _ = super::super::alloc_pool::note_resubmits(q_raw, &one);
                         }
                     },
-                    |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr())),
+                    |exec_lists| super::super::deferred_queue::submit_execute_raw(q_raw, exec_lists, || {
+                        super::super::submit_stalls::timed(super::super::submit_stalls::Kind::Title, || {
+                            exec(q_raw, exec_lists.len() as u32, exec_lists.as_ptr());
+                        });
+                    }),
                 );
                 if submitted {
                     if let Some(trace) = &current_trace {

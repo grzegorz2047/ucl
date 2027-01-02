@@ -85,6 +85,7 @@ mod gpu_watchdog;
 pub mod title_list;
 mod submit_cost;
 mod submit_markers;
+mod submit_stalls;
 mod texture_cost;
 mod texture_upload;
 pub(crate) use texture_upload::trim_free_under_hard_pressure as trim_upload_pool_under_pressure;

@@ -727,7 +727,7 @@ struct State {
 
 mod two_pass_buffers;
 use two_pass_buffers::*;
-pub(super) use two_pass_buffers::{sample_scratch_pressure, two_pass_submitted};
+pub(super) use two_pass_buffers::{sample_scratch_pressure, two_pass_counts, two_pass_submitted};
 
 mod two_pass_holders;
 use two_pass_holders::*;
@@ -745,7 +745,7 @@ pub(super) use shared_records::{lock_warp_tests_for_test, make_and_let_go_two_pa
 
 mod free_buffers;
 use free_buffers::*;
-pub(super) use free_buffers::{drain_free_res, release_allocator_res};
+pub(super) use free_buffers::{drain_free_res, release_allocator_res, trim_free_res};
 
 mod states;
 use states::*;
