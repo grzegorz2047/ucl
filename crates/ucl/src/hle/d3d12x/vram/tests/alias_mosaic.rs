@@ -88,6 +88,7 @@ fn private_cpu_levels_isolated_from_shared_pages_and_tail_rebind() {
         upload_skipped_while_unmapped: false,
     };
     assert!(target.is_private_cpu_levels());
+    let mut scratch = crate::hle::kernelx::PageHomeScratch::default();
     let meta = TargetAliasMeta {
         raw_va: va_a,
         placement_key: 0x1000,
@@ -95,17 +96,49 @@ fn private_cpu_levels_isolated_from_shared_pages_and_tail_rebind() {
         phys_dirty: false,
         rebind_gen: 0,
     };
-    assert!(should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages));
+    assert!(should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages, &mut scratch));
 
     // Unrelated GPU page must NOT trigger remap scanning of `target`.
     pages.insert(va_b, Page { tile: (0, 0), users: 1, idle_since: None });
     gpu_pages.insert(va_b);
-    assert!(should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages));
+    assert!(should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages, &mut scratch));
 
     // Overlapping GPU page at `va_a` MUST allow `collect_remap_candidates` to visit and promote.
     pages.insert(va_a, Page { tile: (0, 1), users: 1, idle_since: None });
     gpu_pages.insert(va_a);
-    assert!(!should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages));
+    assert!(!should_skip_private_cpu_levels_remap(&target, meta, &pages, &gpu_pages, &mut scratch));
+}
+
+#[test]
+fn remap_scratch_rechecks_first_alias_and_keeps_each_key_paired() {
+    use crate::hle::kernelx::{mirrors, PageHomeScratch};
+    let (gpu, cpu) = (0x9000_3500_0000usize, 0x9000_3600_0000usize);
+    let mut scratch = PageHomeScratch::default();
+    let mut pages = HashMap::new();
+    let mut marks = HashSet::new();
+    let mut probe = |pages: &HashMap<usize, Page>, marks: &HashSet<usize>, n: usize| {
+        aliases_gpu_pages_with_scratch(gpu, cpu, Some((n * PAGE) as u64), pages, marks, &mut scratch)
+    };
+    let page = || Page { tile: (0, 0), users: 1, idle_since: None };
+    pages.insert(gpu + PAGE, page());
+    marks.insert(gpu + PAGE);
+    assert!(!probe(&pages, &marks, 2));
+    // A named unmap resolves to the GPU address, including on the very next query.
+    mirrors::set_for_watch_test(gpu + PAGE, 0, 0);
+    let first_alias = probe(&pages, &marks, 2);
+    let smaller = probe(&pages, &marks, 1);
+    // A mark on the CPU address cannot be combined with a different GPU key.
+    marks.clear();
+    marks.insert(cpu + PAGE);
+    let crossed = probe(&pages, &marks, 2);
+    pages.insert(cpu + PAGE, page());
+    let cpu_alias = probe(&pages, &marks, 2);
+    pages.remove(&(cpu + PAGE));
+    marks.clear();
+    marks.insert(gpu + PAGE);
+    mirrors::unset_for_watch_test(gpu + PAGE);
+    assert_eq!((first_alias, smaller, crossed, cpu_alias), (true, false, false, true));
+    assert!(!probe(&pages, &marks, 2), "a released view must not keep its prior alias");
 }
 
 #[test]
