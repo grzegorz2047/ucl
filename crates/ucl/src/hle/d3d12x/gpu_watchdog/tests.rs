@@ -104,6 +104,22 @@ fn a_held_submit_goes_on_when_the_hold_ends_and_at_once_inside_a_timed_call() {
 }
 
 #[test]
+fn host_files_stop_read_restores_the_callers_vfs() {
+    use crate::vfs_hooks::{host_path_test::check, without_vfs};
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("ucl-host-stop-{}", std::process::id()));
+    assert_eq!(check(&path, read_stop_file).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    let mut out = std::fs::File::create_new(&path).unwrap();
+    out.write_all(b"end").unwrap();
+    drop(out);
+    let bytes = check(&path, read_stop_file).unwrap();
+    let nested = without_vfs(|| check(&path, read_stop_file)).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(nested, bytes);
+    assert_eq!(stop_wanted(&bytes), Some(false));
+}
+
+#[test]
 fn a_stop_file_says_whether_the_driver_reported_an_error() {
     assert_eq!(stop_wanted(b""), None, "made, not yet written");
     assert_eq!(stop_wanted(b" \r\n\t"), None);

@@ -1490,5 +1490,27 @@ pub fn install() -> Result<(), String> {
     }
 }
 
+// Exercise the real path conversion without installing process-wide hooks in a unit test.
+#[cfg(all(test, feature = "t-d3d12x-misc"))]
+pub(crate) mod host_path_test {
+    use super::{Cell, IN_HOOK};
+    use std::path::Path;
+
+    pub(crate) struct Probe<'a>(&'a Path);
+    impl AsRef<Path> for Probe<'_> {
+        fn as_ref(&self) -> &Path {
+            assert!(IN_HOOK.with(Cell::get), "host path reached the title's mounts");
+            self.0
+        }
+    }
+
+    pub(crate) fn check<'a, R>(path: &'a Path, op: impl FnOnce(Probe<'a>) -> R) -> R {
+        let before = IN_HOOK.with(Cell::get);
+        let result = op(Probe(path));
+        assert_eq!(IN_HOOK.with(Cell::get), before, "the calling thread's VFS state changed");
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests;
