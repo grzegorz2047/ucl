@@ -75,7 +75,11 @@ pub(super) fn record_own_uploads_fence(fence: &ID3D12Fence, value: u64) {
                 *existing_v = value;
             }
         }
-        _ => *g = Some((fence.clone(), value)),
+        _ => {
+            // Protected by OWN_UPLOADS. A replacement can restart at a lower value.
+            OWN_UPLOAD_EPOCH.fetch_add(1, Ordering::Relaxed);
+            *g = Some((fence.clone(), value));
+        }
     }
 }
 
@@ -538,21 +542,106 @@ pub(in crate::hle::d3d12x) unsafe fn flush_owed_inits_for_submission(
 /// The uploads on UCL's own queue (its fence, the last value): each of the title's queues waits for
 /// them before its next lists (on the GPU; that queue waits for nothing of the title's).
 pub(super) static OWN_UPLOADS: Mutex<Option<(ID3D12Fence, u64)>> = Mutex::new(None);
-/// title queue → the value it waited for last
-pub(super) static OWN_WAITED: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
+static OWN_UPLOAD_EPOCH: AtomicU64 = AtomicU64::new(0);
+/// Title queue to (upload fence generation, last completed or successfully queued value).
+pub(super) static OWN_WAITED: Mutex<BTreeMap<usize, (u64, u64)>> = Mutex::new(BTreeMap::new());
 
-pub(super) unsafe fn wait_for_own_uploads(queue: &ID3D12CommandQueue) {
-    let Some((fence, v)) = OWN_UPLOADS.lock().unwrap().clone() else { return };
+#[derive(Debug, PartialEq, Eq)]
+enum UploadWaitError {
+    InvalidCompletion,
+    Rejected(i32),
+}
+
+fn order_upload(
+    waited: &mut BTreeMap<usize, (u64, u64)>,
+    queue: usize,
+    epoch: u64,
+    value: u64,
+    completed: impl FnOnce() -> u64,
+    wait: impl FnOnce() -> Result<(), i32>,
+) -> Result<(), UploadWaitError> {
+    if waited.get(&queue).is_some_and(|&(e, v)| e == epoch && v >= value) {
+        return Ok(());
+    }
+    let done = completed();
+    if done == u64::MAX {
+        return Err(UploadWaitError::InvalidCompletion);
+    }
+    if done < value {
+        wait().map_err(UploadWaitError::Rejected)?;
+    }
+    // An older snapshot may arrive after a newer fence was recorded. Order that
+    // work too, without discarding the newer queue coverage.
+    if !waited.get(&queue).is_some_and(|&(current, _)| current > epoch) {
+        waited.insert(queue, (epoch, value));
+    }
+    Ok(())
+}
+
+/// True for a completed upload or an accepted wait (which can itself be deferred).
+pub(super) unsafe fn wait_for_own_uploads(queue: &ID3D12CommandQueue) -> bool {
+    let (fence, v, epoch) = {
+        let uploads = OWN_UPLOADS.lock().unwrap();
+        let Some((fence, v)) = uploads.as_ref() else { return true };
+        (fence.clone(), *v, OWN_UPLOAD_EPOCH.load(Ordering::Relaxed))
+    };
     let key = queue.as_raw() as usize;
-    let mut g = OWN_WAITED.lock().unwrap();
-    if g.get(&key).is_some_and(|&w| w >= v) {
-        return;
+    let result = order_upload(
+        &mut OWN_WAITED.lock().unwrap(), key, epoch, v,
+        || super::super::real::fence_completed(&fence),
+        || {
+            // A title queue can use the console layout. Wait through the native slot.
+            super::super::real::native_queue_wait(queue, &fence, v).map_err(|e| e.code().0)?;
+            super::super::list_x::note_internal_wait(key, "texture uploads", &fence, v);
+            Ok(())
+        },
+    );
+    if let Err(error) = result {
+        static FAILURES: AtomicU64 = AtomicU64::new(0);
+        let n = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 4 || n.is_power_of_two() {
+            crate::xlog_warn!("D3D12.X: upload queue ordering unconfirmed #{n} ({error:?})");
+        }
+        return false;
     }
-    // (through the PC queue slot: a title's queue may have the console's layout)
-    if super::super::real::fence_completed(&fence) < v && super::super::real::native_queue_wait(queue, &fence, v).is_ok() {
-        super::super::list_x::note_internal_wait(key, "texture uploads", &fence, v);
-    }
-    g.insert(key, v);
+    true
+}
+
+#[cfg(all(test, feature = "t-d3d12x-sparse"))]
+#[test]
+fn upload_wait_failure_leaves_the_same_value_retryable() {
+    let mut seen = BTreeMap::from([(1, (4, 6))]);
+    let bad = order_upload(&mut seen, 1, 4, 7, || u64::MAX, || unreachable!());
+    assert_eq!(bad, Err(UploadWaitError::InvalidCompletion));
+    assert_eq!(seen[&1], (4, 6));
+    let failed = order_upload(&mut seen, 1, 4, 7, || 6, || Err(-1));
+    assert_eq!(failed, Err(UploadWaitError::Rejected(-1)));
+    assert_eq!(seen[&1], (4, 6));
+    order_upload(&mut seen, 1, 4, 7, || 6, || Ok(())).unwrap();
+    assert_eq!(seen[&1], (4, 7));
+    order_upload(&mut seen, 1, 4, 7, || unreachable!(), || unreachable!()).unwrap();
+    order_upload(&mut seen, 1, 4, 8, || 8, || unreachable!()).unwrap();
+    assert_eq!(seen[&1], (4, 8));
+}
+
+#[cfg(all(test, feature = "t-d3d12x-sparse"))]
+#[test]
+fn upload_wait_coverage_is_local_to_a_queue_and_fence() {
+    let mut seen = BTreeMap::from([(1, (4, 80))]);
+    let failed = order_upload(&mut seen, 1, 5, 1, || 0, || Err(-2));
+    assert_eq!(failed, Err(UploadWaitError::Rejected(-2)));
+    assert_eq!(seen[&1], (4, 80));
+    order_upload(&mut seen, 1, 5, 1, || 0, || Ok(())).unwrap();
+    order_upload(&mut seen, 2, 5, 1, || 1, || unreachable!()).unwrap();
+    let mut ordered = false;
+    order_upload(&mut seen, 1, 4, 82, || 80, || { ordered = true; Ok(()) }).unwrap();
+    assert!(ordered);
+    assert_eq!(seen, BTreeMap::from([(1, (5, 1)), (2, (5, 1))]));
+    // Queue retirement erases the key. A reused address must order the same value again.
+    seen.remove(&1);
+    assert_eq!(order_upload(&mut seen, 1, 5, 1, || 0, || Err(-3)), Err(UploadWaitError::Rejected(-3)));
+    assert!(!seen.contains_key(&1));
+    assert_eq!(seen[&2], (5, 1));
 }
 
 /// The pages `[src, src + size)` lies on that were written since the look that took them last; they
@@ -1601,7 +1690,11 @@ pub(super) unsafe fn upload_all_with_scanned(
             Some(q) => {
                 // what went up on UCL's own queue first: these may be newer bytes of the same texture
                 let title_time = super::super::texture_cost::send_part(super::super::texture_cost::Part::SendTitle);
-                wait_for_own_uploads(q);
+                if !wait_for_own_uploads(q) {
+                    // Enter the existing failed-batch retry path. Do not mark the
+                    // texture sent on a queue which failed to wait for its producer.
+                    return Err("could not order the previous texture upload".to_string());
+                }
                 drop(title_time);
                 let r = submit_on_planned(dev, q, &mut items, &mut planned, &mut hashes_fresh, batch_rebind_gen);
                 if r.is_ok() {
