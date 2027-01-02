@@ -11,6 +11,37 @@ pub(super) fn used_indirect_split(blob: &[u8], used: &std::collections::HashSet<
     used.contains(&crate::gpu::shader::fnv64(blob))
 }
 
+/// A driver compute container has no XDAT or FSSM. Use the same validated FSPX
+/// decoder as the runtime, irrespective of how a record was named in the input.
+enum PrecompileSource {
+    Xdat(xbox::XboxShader),
+    Fspx,
+}
+
+impl PrecompileSource {
+    fn parse(blob: &[u8], allow_fspx: bool) -> Option<Self> {
+        // A mixed input keeps its XDAT stage and existing graphics receipts.
+        if let Some(sh) = xbox::parse(blob) { return Some(Self::Xdat(sh)); }
+        (allow_fspx && recomp::pso::fspx(blob).is_some()).then_some(Self::Fspx)
+    }
+
+    fn matches_stage(&self, only: Option<&str>) -> bool {
+        let stage = match self {
+            Self::Xdat(sh) => sh.stage.as_str(),
+            Self::Fspx => "CS",
+        };
+        only.is_none_or(|o| stage.eq_ignore_ascii_case(o))
+    }
+
+    /// The caller handles both compute forms in the same branch, including
+    /// coverage checks, root planning, split programs and cache accounting.
+    fn non_compute(self, blob: &[u8]) -> Option<xbox::XboxShader> {
+        let Self::Xdat(sh) = self else { return None };
+        let compute = sh.fssm.iter().any(|f| matches!(recomp::interface(blob, &sh, f), Some(recomp::Mode::Compute(_))));
+        (!compute).then_some(sh)
+    }
+}
+
 /// Standalone graphics variants whose runtime cache keys can be known without a pipeline pairing.
 /// Runtime selection also uses the first hardware stage of the first matching FSSM (4: VS, 5: PS).
 pub(super) fn standalone_graphics_variants(blob: &[u8], sh: &xbox::XboxShader, split: bool, windows: u32) -> Vec<(recomp::pso::Stage, u32, bool, u32)> {
@@ -258,6 +289,8 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
         p.waiting.store(n, Ordering::Relaxed);
     }
     let (pipeline_failed, fatal_io_errors) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let allow_fspx = std::env::var("UCL_PREPARE_FSPX").is_ok_and(|v| v.trim() == "1");
+    let (fspx_seen, fspx_selected) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let fatal_errors: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let matched: Mutex<std::collections::HashSet<u64>> = Mutex::new(Default::default());
@@ -383,7 +416,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                     }
                     matched.lock().unwrap().extend(keys);
                 }
-                let Some(sh) = xbox::parse(&blob) else {
+                let Some(source) = PrecompileSource::parse(&blob, allow_fspx) else {
                     if startup.is_some() && !matches!(shader::classify(&blob).0, shader::Kind::Dxil | shader::Kind::Dxbc) {
                         failed.fetch_add(1, Ordering::Relaxed);
                         record_error(&errors, format!("{name}: unrecognized shader container"));
@@ -391,7 +424,11 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                     record_done();
                     continue;
                 };
-                if only.is_some_and(|o| !sh.stage.eq_ignore_ascii_case(o)) {
+                let driver_compute = matches!(source, PrecompileSource::Fspx);
+                if driver_compute {
+                    fspx_seen.fetch_add(1, Ordering::Relaxed);
+                }
+                if !source.matches_stage(only) {
                     record_done();
                     continue;
                 }
@@ -401,7 +438,10 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                 }
                 // a compute program as a title's pipeline translates it (`pso::console_to_dxil_in`):
                 // into the translation cache too, so the title does not translate it again
-                if sh.fssm.iter().any(|f| matches!(recomp::interface(&blob, &sh, f), Some(recomp::Mode::Compute(_)))) {
+                if driver_compute {
+                    fspx_selected.fetch_add(1, Ordering::Relaxed);
+                }
+                let Some(sh) = source.non_compute(&blob) else {
                     if let Some(coverage) = coverage {
                         match coverage.covers(i, &blob) {
                             Ok(true) => { record_done(); continue; }
@@ -440,7 +480,7 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
                     };
                     record_done();
                     continue;
-                }
+                };
                 // A console mesh shader's compute producer pass (`console_mesh_cs_in`) is independent
                 // of the linked PS and fixed-function state: translate it directly into `translated/v2`
                 // and (with `--pipelines`) precompile its driver compute PSO offline so `finish_two_pass`
@@ -547,6 +587,9 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
             }).expect("a precompile thread");
         }
     });
+    if allow_fspx && startup.is_some() {
+        crate::xlog_info!("Shader preparation: FSPX compute records in this pass: {} validated, {} selected", fspx_seen.into_inner(), fspx_selected.into_inner());
+    }
     if !geometry_pairs.is_empty() {
         let blobs = geometry_blobs.into_inner().unwrap();
         let (mut made, mut absent) = (0, 0);
@@ -720,4 +763,132 @@ pub(super) fn precompile(input: &Input, limit: usize, windows: u32, split: Optio
         translate: translate_phase,
         compute: compute_phase,
     })
+}
+
+#[cfg(test)]
+mod fspx_precompile_tests {
+    use super::*;
+    use crate::gpu::xbox::tests::{fssm, sample, CODE};
+
+    // Synthetic DXBC with one ACCC part. Entry 0 carries the group size,
+    // entry 6 holds a 36-byte prefix and a single s_endpgm instruction.
+    fn driver_compute() -> Vec<u8> {
+        fn word(bytes: &mut [u8], at: usize, n: u32) {
+            bytes[at..at + 4].copy_from_slice(&n.to_le_bytes());
+        }
+        let mut bytes = vec![0u8; 44 + 0x74];
+        bytes[..4].copy_from_slice(b"DXBC");
+        word(&mut bytes, 20, 1);
+        word(&mut bytes, 24, 44 + 0x74);
+        word(&mut bytes, 28, 1);
+        word(&mut bytes, 32, 36);
+        bytes[36..40].copy_from_slice(b"ACCC");
+        word(&mut bytes, 40, 0x74);
+        let part = &mut bytes[44..];
+        part[..4].copy_from_slice(b"FSPX");
+        word(part, 4, 1);
+        word(part, 8, 2);
+        word(part, 12, 0x74);
+        word(part, 0x14, 0x30);
+        word(part, 0x18, 0x1c);
+        word(part, 0x20, 6);
+        word(part, 0x24, 0x4c);
+        word(part, 0x28, 0x28);
+        word(part, 0x3c, 8 | (4 << 16));
+        word(part, 0x40, 1);
+        word(part, 0x70, 0xbf81_0000);
+        bytes
+    }
+
+    #[test]
+    fn precompile_checks_staged_driver_compute_by_exact_bytes_without_a_device() {
+        // Isolate both runs from parallel tests. An exact worker match needs no D3D12 device.
+        let Ok(child) = std::env::var("UCL_TEST_PREPARE_FSPX_CHILD") else {
+            let test = concat!(module_path!(), "::precompile_checks_staged_driver_compute_by_exact_bytes_without_a_device");
+            let (_, test) = test.split_once("::").unwrap();
+            for enabled in ["0", "1"] {
+                let output = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", test, "--nocapture"])
+                    .env("UCL_TEST_PREPARE_FSPX_CHILD", enabled)
+                    .env("UCL_PREPARE_FSPX", enabled)
+                    .env_remove("UCL_PRECOMPILE_SLICE")
+                    .env_remove("UCL_PRECOMPILE_PARENT")
+                    .output().unwrap();
+                assert!(output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                    "UCL_PREPARE_FSPX={enabled}: {output:?}");
+            }
+            return;
+        };
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("ucl-fspx-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let base = root.join(".ucl/pso-corpus");
+        let dir = base.join("compute");
+        std::fs::create_dir_all(&dir).unwrap();
+        let blob = driver_compute();
+        let key = shader::fnv64(&blob);
+        let file = dir.join(format!("{key:016x}.dxbc"));
+        std::fs::write(&file, &blob).unwrap();
+        std::fs::write(base.join("windows"), "4").unwrap();
+        std::fs::write(base.join("complete"), "0 1").unwrap();
+        let corpus = pso_corpus::discover(&root).unwrap().unwrap();
+        let input = Input::Files(vec![file.clone()]);
+        let coverage = ComputeCoverage::Published(&corpus, Mutex::default(), AtomicUsize::new(0));
+        // A matching staged source stops before translation, pipeline creation or any GPU call.
+        let result = precompile(&input, 1, 4, Some(false), Some("cs"), false, None, None, None,
+            std::time::Instant::now(), None, Some(&coverage), true);
+        let ComputeCoverage::Published(_, selected, _) = coverage else { unreachable!() };
+        let observed = selected.into_inner().unwrap();
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_file(base.join("windows")).unwrap();
+        std::fs::remove_file(base.join("complete")).unwrap();
+        for dir in [dir, base, root.join(".ucl"), root] { std::fs::remove_dir(dir).unwrap(); }
+        result.unwrap();
+        assert_eq!(observed.get(&0).copied(), (child == "1").then_some(key),
+            "only opted-in FSPX records should reach compute coverage");
+    }
+
+    #[test]
+    fn driver_compute_matches_runtime_and_goes_to_compute_worker_only() {
+        let blob = driver_compute();
+        assert!(xbox::parse(&blob).is_none());
+        assert!(recomp::pso::is_console(&blob));
+        assert_eq!(recomp::pso::compute_shape(&blob).unwrap().0, [8, 4, 1]);
+        assert!(is_compute_container(&blob));
+        assert!(PrecompileSource::parse(&blob, false).is_none());
+        let source = PrecompileSource::parse(&blob, true).unwrap();
+        assert!(source.matches_stage(None));
+        assert!(source.matches_stage(Some("cs")));
+        assert!(source.matches_stage(Some("CS")));
+        assert!(!source.matches_stage(Some("ps")));
+        assert!(!source.matches_stage(Some("ms")));
+        assert!(source.non_compute(&blob).is_none());
+    }
+
+    #[test]
+    fn invalid_driver_compute_never_enters_the_compute_worker() {
+        let blob = driver_compute();
+        for end in 0..blob.len() {
+            assert!(PrecompileSource::parse(&blob[..end], true).is_none());
+        }
+        for at in [36, 44, 44 + 0x3c, 44 + 0x72] {
+            let mut bad = blob.clone();
+            bad[at] = 0;
+            assert!(!recomp::pso::is_console(&bad));
+            assert!(PrecompileSource::parse(&bad, true).is_none());
+        }
+    }
+
+    #[test]
+    fn xdat_route_is_unchanged() {
+        let cs = super::super::tests::compute_sample();
+        let source = PrecompileSource::parse(&cs, true).unwrap();
+        assert!(source.matches_stage(Some("cs")));
+        assert!(source.non_compute(&cs).is_none());
+        let vs = sample(1, &[fssm(&CODE, &[(4, 0)])]);
+        let source = PrecompileSource::parse(&vs, true).unwrap();
+        assert!(!source.matches_stage(Some("cs")));
+        assert!(source.matches_stage(Some("vs")));
+        assert!(source.non_compute(&vs).is_some());
+    }
 }
