@@ -790,15 +790,64 @@ pub(crate) fn child_skip(reason: &str) -> ! {
 /// vacuously.
 #[cfg(test)]
 pub(crate) fn run_child_test(exact_name: &str, env_key: &str, context: &str) {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", exact_name, "--nocapture"]).env(env_key, "1");
+    let (status, out, err) = child_output(&mut cmd, context);
+    if status.success() {
+        if let Some(reason) = out.lines().find_map(|l| l.strip_prefix("CHILD_SKIP: ")) {
+            skip_test(reason);
+            return;
+        }
+    }
+    assert!(
+        status.success() && out.contains("1 passed"),
+        "{context} (status={status}): {out}\n{err}",
+    );
+}
+
+/// Required GPU tests must actually run their one selected test. Exit code zero alone
+/// includes a misspelled --exact name, early process exit and explicit child skips.
+#[cfg(test)]
+pub(crate) fn run_required_child_test(cmd: &mut std::process::Command, context: &str) {
+    let (status, out, err) = child_output(cmd, context);
+    assert!(
+        status.success() && required_child_passed(&out, &err),
+        "{context} (status={status}): {out}\n{err}",
+    );
+}
+
+#[cfg(test)]
+fn required_child_passed(out: &str, err: &str) -> bool {
+    !out.contains("CHILD_SKIP:") && !err.contains("CHILD_SKIP:")
+        && !out.contains("SKIPPED ") && !err.contains("SKIPPED ")
+        && out.lines().any(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
+}
+
+#[cfg(test)]
+#[test]
+fn required_child_needs_one_real_pass_and_rejects_skips() {
+    let pass = "running 1 test\r\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 23 filtered out\r\n";
+    assert!(required_child_passed(pass, "normal diagnostics"));
+    for bad in ["", "1 passed", "test result: ok. 0 passed; 0 failed; 0 ignored;",
+                "test result: ok. 11 passed; 0 failed; 0 ignored;", "test result: FAILED. 1 passed; 1 failed; 0 ignored;"] {
+        assert!(!required_child_passed(bad, ""));
+    }
+    for marker in ["SKIPPED child: no GPU", "CHILD_SKIP: no GPU"] {
+        assert!(!required_child_passed(pass, marker));
+        assert!(!required_child_passed(&format!("{marker}\n{pass}"), ""));
+    }
+}
+
+#[cfg(test)]
+fn child_output(cmd: &mut std::process::Command, context: &str) -> (std::process::ExitStatus, String, String) {
     use std::io::Read;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     const CHILD_TIMEOUT: Duration = Duration::from_secs(60);
 
-    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", exact_name, "--nocapture"])
-        .env(env_key, "1")
+    let mut child = cmd
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -817,35 +866,32 @@ pub(crate) fn run_child_test(exact_name: &str, env_key: &str, context: &str) {
     });
 
     let deadline = Instant::now() + CHILD_TIMEOUT;
-    let status = loop {
-        if let Some(st) = child.try_wait().unwrap() {
-            break st;
-        }
+    // Include pipe readers in the deadline. A descendant can inherit the child's handles
+    // and keep both readers blocked even after the test executable exits.
+    let mut status = child.try_wait().unwrap();
+    while status.is_none() || !out_reader.is_finished() || !err_reader.is_finished() {
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            let out = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
-            let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
-            panic!("{context} timed out after {}s:\n{out}\n{err}", CHILD_TIMEOUT.as_secs());
+            let kill = if status.is_none() { child.kill().err() } else { None };
+            let grace = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < grace {
+                if status.is_none() { status = child.try_wait().unwrap(); }
+                if status.is_some() && out_reader.is_finished() && err_reader.is_finished() { break }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let partial = |reader: std::thread::JoinHandle<Vec<u8>>| {
+                if !reader.is_finished() { return "<pipe still open>".to_string() }
+                String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned()
+            };
+            panic!("{context} timed out after {}s (status={status:?}, kill={kill:?}):\n{}\n{}",
+                CHILD_TIMEOUT.as_secs(), partial(out_reader), partial(err_reader));
         }
         std::thread::sleep(Duration::from_millis(20));
-    };
-
-    let out_bytes = out_reader.join().unwrap_or_default();
-    let err_bytes = err_reader.join().unwrap_or_default();
-    let out = String::from_utf8_lossy(&out_bytes);
-    let err = String::from_utf8_lossy(&err_bytes);
-    if status.code() == Some(0) {
-        if let Some(reason) = out.lines().find_map(|l| l.strip_prefix("CHILD_SKIP: ")) {
-            skip_test(reason);
-            return;
-        }
+        if status.is_none() { status = child.try_wait().unwrap(); }
     }
-    assert!(
-        status.code() == Some(0) && out.contains("1 passed"),
-        "{context} (status={:?}): {out}\n{err}",
-        status.code()
-    );
+
+    let out = String::from_utf8_lossy(&out_reader.join().unwrap()).into_owned();
+    let err = String::from_utf8_lossy(&err_reader.join().unwrap()).into_owned();
+    (status.unwrap(), out, err)
 }
 
 /// Run a compiled kernel (DXIL) with `state` and flat memory `mem`.
