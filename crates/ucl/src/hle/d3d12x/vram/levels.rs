@@ -3666,7 +3666,7 @@ pub(super) unsafe fn level_tiling(
     let mut packed = D3D12_PACKED_MIP_INFO::default();
     let mut n = mips;
     let mut tilings = vec![D3D12_SUBRESOURCE_TILING::default(); mips as usize];
-    let _driver = part(Part::Driver);
+    let _driver = part(Part::DriverTiling);
     dev.GetResourceTiling(res, Some(&mut total), Some(&mut packed), None, Some(&mut n), 0, tilings.as_mut_ptr());
     let standard: Vec<(u32, u32)> = tilings
         .iter()

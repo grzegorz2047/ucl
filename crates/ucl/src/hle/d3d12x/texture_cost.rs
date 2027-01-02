@@ -72,6 +72,11 @@ pub(super) enum Part {
     Tiles,
     /// resources and heaps made by the driver, and its questions about sizes and tilings
     Driver,
+    // Replace an existing Driver scope with its category, without adding a timer.
+    DriverReserved,
+    DriverCommitted,
+    DriverTiling,
+    DriverAllocation,
     /// memory taken back after the driver had none
     Reclaim,
     /// the rest of a deferred texture becoming real: its views looked up and noted
@@ -104,7 +109,7 @@ pub(super) enum Part {
     SendAba,
 }
 
-const PARTS: [(Part, &str); 53] = [
+const PARTS: [(Part, &str); 57] = [
     (Part::Rest, "rest"),
     (Part::TableWait, "table wait"),
     (Part::Table, "table"),
@@ -134,6 +139,10 @@ const PARTS: [(Part, &str); 53] = [
     (Part::Homes, "page homes"),
     (Part::Tiles, "tile mappings"),
     (Part::Driver, "driver objects"),
+    (Part::DriverReserved, "reserved"),
+    (Part::DriverCommitted, "committed"),
+    (Part::DriverTiling, "tiling"),
+    (Part::DriverAllocation, "allocation"),
     (Part::Reclaim, "reclaim"),
     (Part::Deferred, "deferred made real"),
     (Part::Sparse, "sparse tiles"),
@@ -376,6 +385,29 @@ fn level_line(a: &Sums, b: &Sums) -> String {
     line
 }
 
+fn driver_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("UCL_TEXTURE_DRIVER_COST").as_deref() == Ok("1"))
+}
+
+// Keep the original aggregate and count. Each invocation belongs to exactly one category.
+fn driver_delta(now: &Sums, before: &Sums, k: usize) -> u64 {
+    (Part::Driver as usize..Part::Reclaim as usize)
+        .map(|p| now[p][k].saturating_sub(before[p][k]))
+        .sum()
+}
+
+fn driver_line(now: &Sums, before: &Sums) -> String {
+    use std::fmt::Write;
+    let mut line = format!("calls={} ns={}", driver_delta(now, before, 0), driver_delta(now, before, 1));
+    for &(p, label) in &PARTS[Part::Driver as usize..Part::Reclaim as usize] {
+        let name = if p == Part::Driver { "other" } else { label };
+        let delta = |k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
+        let _ = write!(line, " {name}={}/{}", delta(0), delta(1));
+    }
+    line
+}
+
 fn send_ns(now: &Sums, before: &Sums) -> u64 {
     (Part::Send as usize..PARTS.len())
         .map(|k| now[k][1].saturating_sub(before[k][1]))
@@ -454,8 +486,13 @@ fn sums(w: Whole) -> Sums {
 fn parts_line(now: &Sums, before: &Sums) -> Option<(u64, f64, String)> {
     let mut d: Vec<(&str, u64, f64)> = PARTS[..=Part::Send as usize]
         .iter()
-        .filter(|&&(p, _)| !level_detail(p) && !(Part::PageMirror as usize..Part::Regions as usize).contains(&(p as usize)))
+        .filter(|&&(p, _)| !level_detail(p)
+            && !(Part::DriverReserved as usize..Part::Reclaim as usize).contains(&(p as usize))
+            && !(Part::PageMirror as usize..Part::Regions as usize).contains(&(p as usize)))
         .map(|&(p, name)| {
+            if p == Part::Driver {
+                return (name, driver_delta(now, before, 0), driver_delta(now, before, 1) as f64 / 1e6);
+            }
             let x = |k: usize| now[p as usize][k].saturating_sub(before[p as usize][k]);
             let ns = match p {
                 Part::Send => send_ns(now, before),
@@ -501,6 +538,10 @@ pub(super) fn log(now: &Last, before: &Last, submits: u64) {
             if w == Whole::Submit && level_enabled() {
                 let detail = level_line(&now.0[w as usize], &before.0[w as usize]);
                 crate::xlog_info!("submit cost, texture levels v1 of these {submits}: {detail}");
+            }
+            if w == Whole::Submit && driver_enabled() {
+                let detail = driver_line(&now.0[w as usize], &before.0[w as usize]);
+                crate::xlog_info!("submit cost, texture driver v1 of these {submits}: {detail}");
             }
         }
     }
