@@ -1044,13 +1044,16 @@ fn requeue_generations_ignores_unrevived_and_tile_sharing_shadowed_entries() {
 fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
     const CHILD: &str = "UCL_TEST_DEFAULT_FENCE_DL_DEFERRED_1X1_CHILD";
     if std::env::var_os(CHILD).is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd
             .args([
                 "--exact",
                 "hle::d3d12x::title_textures::tests::deferred::gpu_default_list_fence_download_deferred_1x1_small_tex",
                 "--nocapture",
+                "--color=never",
             ])
             .env(CHILD, "1")
+            .env_remove("UCL_CONSOLE_LISTS")
             .env("UCL_DEFER_SMALL_TEX", "1")
             .env("UCL_SMALL_TEXTURES", "1")
             .env("UCL_VRAM_SAMPLED_PAGES_MIN_KB", "512")
@@ -1061,20 +1064,15 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             .env("UCL_UMA_MB", "64")
             .env("UCL_COHERENT_MB", "64")
             .env("UCL_UMA_CHECK", "0")
-            .env("UCL_D3D12_DEBUG", "1")
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+            .env("UCL_D3D12_DEBUG", "1");
+        crate::gpu::recomp::runner::run_required_child_test(&mut cmd, "default list deferred 1x1 fence download");
         return;
     }
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32_TYPELESS, DXGI_SAMPLE_DESC};
     const PAT: [u8; 8] = [0xEF, 0xBE, 0xAD, 0xDE, 0xBE, 0xBA, 0xFE, 0xCA];
 
+    // The parent prints these breadcrumbs only on failure, including process teardown stalls.
+    eprintln!("deferred 1x1: acquiring test guards and initializing the device");
     let _vram_guard = super::super::super::vram::VRAM_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -1148,6 +1146,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         assert_eq!((native_desc.Width, native_desc.Height), (4, 4), "underlying PC placeholder must remain 4x4");
 
         // --- Subcase 1: raw 4x4 placeholder directly to prepare_texture_download fails (Error #858) ---
+        eprintln!("deferred 1x1: checking placeholder and stale writer");
         let raw_err = prepare_texture_download(
             dev,
             &dst_res,
@@ -1183,6 +1182,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         TEXTURES.lock().unwrap().by_res.get_mut(&dst_key).unwrap().gpu_written = false;
 
         // --- Subcase 2: GPU write PAT via default list_x::copy_texture_region_x -> fence_downloads ---
+        eprintln!("deferred 1x1: materializing and recording copy");
         let mut up: Option<ID3D12Resource> = None;
         dev.CreateCommittedResource(
             &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() },
@@ -1246,7 +1246,9 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         let cmd: ID3D12CommandList = pc_list.cast().unwrap();
         // Submit through the real queue hook (NO own_work) so q_execute_command_lists publishes
         // the GPU write recorded by list_x::copy_texture_region_x itself.
+        eprintln!("deferred 1x1: executing copy");
         queue.ExecuteCommandLists(&[Some(cmd)]);
+        eprintln!("deferred 1x1: waiting for copy");
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
@@ -1256,6 +1258,7 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
         );
 
         // Prepare & schedule fence download BEFORE moving to shadowed (where real shadowing clears gpu_writers).
+        eprintln!("deferred 1x1: preparing and scheduling readback");
         let (res_before, _) = download_deferred_stats();
         let prepared = prepare_downloads(q_raw);
         assert_eq!(prepared.snapshot_len(), 1, "expected 1 prepared download snapshot");
@@ -1306,24 +1309,30 @@ fn gpu_default_list_fence_download_deferred_1x1_small_tex() {
             t.by_res.insert(dst_key, e);
         }
 
+        eprintln!("deferred 1x1: signaling and tying readback");
         queue.Signal(&fence, 1).unwrap();
         tie_downloads(fence.as_raw(), 1, ready);
 
         // Complete fence download and verify exact PAT bytes land in title CPU memory.
+        eprintln!("deferred 1x1: waiting for readback");
         own_work(|| {
             texture::wait(dev, &queue).unwrap();
         });
+        eprintln!("deferred 1x1: publishing readback");
         publish_through(&fence, 1);
         let mut got = [0u8; 8];
         std::ptr::copy_nonoverlapping(mem as *const u8, got.as_mut_ptr(), 8);
         assert_eq!(got, PAT, "fence_downloads must deliver exact GPU-written PAT into title memory");
 
+        eprintln!("deferred 1x1: bytes verified, dropping list and resources");
         drop(pc_list);
         drop(up);
         drop(dst_res);
+        eprintln!("deferred 1x1: releasing queue and memory");
         super::super::super::list_x::on_queue_release(q_raw as usize);
         uma.free(mem);
     }
+    eprintln!("deferred 1x1: test body complete");
 }
 
 /// Real GPU (`rev#4180` (e) / `rev#4193` 5F): a `console_list` records `CopyTextureRegion` from a
