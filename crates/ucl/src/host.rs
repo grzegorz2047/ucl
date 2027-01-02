@@ -189,6 +189,28 @@ impl PeekLog {
     }
 }
 
+/// Every `UCL_*` switch the sources of this program name, sorted (`build.rs`).
+const KNOWN_SWITCHES: &[&str] = include!(concat!(env!("OUT_DIR"), "/known_switches.rs"));
+
+/// The `UCL_*` names among `set` that nothing in this program reads.
+fn unknown_switches(set: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> =
+        set.filter(|k| k.starts_with("UCL_") && KNOWN_SWITCHES.binary_search(&k.as_str()).is_err()).collect();
+    out.sort();
+    out
+}
+
+/// One line at the start. A run's settings may name a switch the program was built without; the
+/// run scripts stop on "unknown UCL_* switches set".
+fn log_unknown_switches() {
+    let unknown = unknown_switches(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+    if unknown.is_empty() {
+        crate::xlog_info!("switches: this program knows all UCL_* switches set");
+    } else {
+        crate::xlog_warn!("switches: {} unknown UCL_* switches set: {}", unknown.len(), unknown.join(", "));
+    }
+}
+
 pub fn host_main(boot_path: &Path) -> i32 {
     if std::env::var("UCL_HEAP_SITES").is_ok_and(|v| v.trim() == "1") {
         crate::alloc_guard::sites::start();
@@ -277,6 +299,7 @@ pub fn host_main(boot_path: &Path) -> i32 {
             );
         }
     }
+    log_unknown_switches();
     if boot.config.tile_telemetry && std::env::var("UCL_TILE_TELEMETRY").map_or(true, |v| v.trim() != "0") {
         crate::hle::d3d12x::memory_report::set_tile_telemetry(true);
     }

@@ -119,4 +119,22 @@ fn main() {
         add(&mut d, &[0]);
     }
     println!("cargo:rustc-env=UCL_DIRECT_DXIL_SOURCE_ID={d:016x}");
+    write_known_switches(&root);
+}
+
+/// `OUT_DIR/known_switches.rs`: every `"UCL_*"` in the sources, sorted, for `host::unknown_switches`.
+/// Not from the test files, nor from `warm_settings.rs`, which lists names of others and reads none.
+fn write_known_switches(root: &Path) {
+    // (any source may gain a switch; what else is printed here does not change by that)
+    println!("cargo:rerun-if-changed=src");
+    println!("cargo:rerun-if-changed=build.rs");
+    let mut files = Vec::new();
+    direct_sources(&root.join("src"), &mut files);
+    let mut names = std::collections::BTreeSet::new();
+    for path in files.iter().filter(|p| !p.ends_with("warm_settings.rs")) {
+        names.extend(source_hash::quoted_switches(&std::fs::read_to_string(path).expect("read source")));
+    }
+    let out = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
+    std::fs::write(out.join("known_switches.rs"), format!("&{names:#?}\n").replace('{', "[").replace('}', "]"))
+        .expect("write known_switches.rs");
 }

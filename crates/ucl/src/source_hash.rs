@@ -82,6 +82,19 @@ pub fn direct_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// The switches a source names: `UCL_` and capitals, digits or `_`, alone between quotes.
+pub fn quoted_switches(source: &str) -> Vec<String> {
+    let mut out: Vec<String> = source
+        .split('"')
+        .filter(|s| s.len() > 4 && s.starts_with("UCL_"))
+        .filter(|s| s.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'))
+        .map(str::to_owned)
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
 /// FNV-1a 64 of `bytes`, continuing `h`.
 pub fn add(h: &mut u64, bytes: &[u8]) {
     for &byte in bytes {
