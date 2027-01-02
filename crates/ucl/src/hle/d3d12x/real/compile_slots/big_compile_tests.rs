@@ -856,3 +856,119 @@ fn adaptive_cached_blob_caps_speculative_ahead_to_one_unthrottled_and_zero_throt
     throttled_ahead.join().unwrap();
     assert_eq!(*ADAPTIVE.n.lock().unwrap(), 0);
 }
+
+#[test]
+fn pc_cold_only_handles_ungated_compute_on_a_running_pc_title() {
+    for name in ["compute", "compute retry"] {
+        assert!(pc_cold_candidate(name, true, true, false, false));
+        assert!(!pc_cold_candidate(name, false, true, false, false));
+        assert!(!pc_cold_candidate(name, true, false, false, false));
+        assert!(!pc_cold_candidate(name, true, true, true, false));
+        assert!(!pc_cold_candidate(name, true, true, false, true));
+    }
+    for name in ["direct mesh", "graphics", "compute pass", "compute pass retry"] {
+        assert!(!pc_cold_candidate(name, true, true, false, false));
+    }
+    assert!(pc_cold_runtime(true, false, true, false));
+    assert!(!pc_cold_runtime(false, false, true, false));
+    assert!(!pc_cold_runtime(true, true, true, false));
+    assert!(!pc_cold_runtime(true, false, false, false));
+    assert!(!pc_cold_runtime(true, false, true, true));
+}
+
+#[test]
+fn pc_cold_pressure_recovers_in_steps_and_missing_samples_fail_open() {
+    let mut limit = usize::MAX;
+    let trace = [900, 767, 512, 499, 332, 239, 640, 768, 854, 1023, 1049];
+    let actual = trace.map(|free| {
+        limit = pc_cold_limit(limit, Some(free << 20));
+        limit
+    });
+    assert_eq!(actual, [usize::MAX, 2, 2, 1, 1, 1, 1, 2, 2, 2, usize::MAX]);
+    assert_eq!(pc_cold_limit(1, None), usize::MAX);
+}
+
+#[test]
+fn pc_cold_rechecks_after_waking_and_does_not_stack_slots() {
+    static LANE: Slots = Slots::pc_cold();
+    static FREE: AtomicU64 = AtomicU64::new(2048);
+    fn sample() -> Option<(u64, u64, u64)> {
+        assert!(LANE.n.try_lock().is_ok(), "sample outside the admission lock");
+        Some((16 << 30, FREE.load(Ordering::Acquire) << 20, 20 << 30))
+    }
+    fn enter(blocked: bool, bail: impl Fn() -> bool) -> Option<SlotGuard> {
+        try_compile_turn_inner(&LANE, || true, || blocked, || false, || false, || false, bail, Some(sample))
+    }
+    let first = enter(false, || false).unwrap();
+    FREE.store(240, Ordering::Release);
+    let urgent = enter(true, || false).unwrap();
+    let grant = urgent.admission();
+    assert_eq!((grant.most, grant.cap, grant.occupied, grant.reason), (1, 2, 2, "cold-low"));
+    let mut_bail = std::cell::Cell::new(false);
+    assert!(enter(true, || mut_bail.replace(true)).is_none());
+    assert_eq!(LANE.blocked_waiting.load(Ordering::Relaxed), 0);
+    assert_eq!(LANE.urgent.load(Ordering::Relaxed), 0);
+    assert_eq!(LANE.wanted_waiting.load(Ordering::Relaxed), 0);
+    assert_eq!(LANE.mesh_active.load(Ordering::Relaxed), 0);
+    drop(urgent);
+    let next = enter(false, || {
+        FREE.store(1100, Ordering::Release);
+        false
+    }).unwrap();
+    assert_eq!(next.admission().occupied, 2);
+    assert_eq!(next.admission().most, usize::MAX);
+    drop((next, first));
+    assert_eq!(*LANE.n.lock().unwrap(), 0);
+}
+
+#[test]
+fn pc_cold_releases_on_unwind_and_preserves_ahead_accounting() {
+    static LANE: Slots = Slots::pc_cold();
+    let entered = AtomicBool::new(false);
+    let panic = std::panic::catch_unwind(|| {
+        let _grant = try_compile_turn_inner(
+            &LANE, || true, || false, || false, || true, || false, || false,
+            Some(|| Some((16 << 30, 480 << 20, 9 << 30))),
+        ).unwrap();
+        entered.store(LANE.ahead_active.load(Ordering::Acquire) == 1, Ordering::Release);
+        panic!("leaving the driver call");
+    });
+    assert!(panic.is_err());
+    assert!(entered.load(Ordering::Acquire));
+    assert_eq!(*LANE.n.lock().unwrap(), 0);
+    assert_eq!(LANE.ahead_active.load(Ordering::Acquire), 0);
+}
+
+#[test]
+fn pc_cold_promoted_prefetch_can_enter_while_the_first_compile_runs() {
+    static LANE: Slots = Slots::pc_cold();
+    static BLOCKED: AtomicBool = AtomicBool::new(false);
+    fn low() -> Option<(u64, u64, u64)> { Some((16 << 30, 238 << 20, 12 << 30)) }
+    let first = try_compile_turn_inner(
+        &LANE, || true, || false, || false, || false, || false, || false, Some(low),
+    ).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let sent = AtomicBool::new(false);
+        let guard = try_compile_turn_inner(
+            &LANE, || true, || BLOCKED.load(Ordering::Acquire), || false,
+            || {
+                if !sent.swap(true, Ordering::Relaxed) { tx.send(()).unwrap(); }
+                true
+            }, || false, || false, Some(low),
+        ).unwrap();
+        guard.admission()
+    });
+    rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    {
+        let n = LANE.n.lock().unwrap();
+        assert_eq!(*n, 1);
+        BLOCKED.store(true, Ordering::Release);
+        LANE.cv.notify_all();
+    }
+    let grant = worker.join().unwrap();
+    assert!(grant.blocked && !grant.ahead);
+    assert_eq!(grant.occupied, 2);
+    drop(first);
+    assert_eq!(*LANE.n.lock().unwrap(), 0);
+}

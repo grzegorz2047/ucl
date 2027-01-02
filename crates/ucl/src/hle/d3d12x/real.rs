@@ -3726,7 +3726,7 @@ pub(super) use compile_slots::{
     active_driver_compiles_summary, active_driver_cpu_progress_snapshot,
     active_fresh_driver_compile_count, big_compile_commit_free,
     cached_blob_ram_throttled, huge_pso_bytes,
-    longest_active_driver_compile_ms, notify_compile_gate_priority,
+    longest_active_driver_compile_ms, notify_compile_gate_priority, notify_pc_cold_demand,
     sample_active_driver_cpu_progress, thread_cpu_time_100ns,
 };
 #[cfg(test)]

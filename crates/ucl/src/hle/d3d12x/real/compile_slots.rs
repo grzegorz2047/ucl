@@ -200,6 +200,7 @@ pub(super) fn format_speculative_defer_event(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SlotsMode {
     Fixed,
+    PcCold,
     Big,
     CachedBlob,
     CachedBlobFixed,
@@ -218,6 +219,8 @@ pub(in crate::hle::d3d12x) struct Slots {
     most: usize,
     wanted_most: usize,
     mode: SlotsMode,
+    // Last small cold compute cap, changed under n.
+    pc_cold_cap: AtomicUsize,
     /// active speculative (`ahead`) holders currently inside this lane (mutated only under `n`)
     ahead_active: AtomicUsize,
     // Both are read and written only while holding n. Count large cached mesh loads
@@ -241,6 +244,7 @@ impl Slots {
     pub(in crate::hle::d3d12x) const fn new(most: usize, wanted_most: usize) -> Slots {
         Slots {
             n: Mutex::new(0),
+            pc_cold_cap: AtomicUsize::new(usize::MAX),
             cv: std::sync::Condvar::new(),
             most,
             wanted_most,
@@ -258,6 +262,7 @@ impl Slots {
     const fn new_cached_blob() -> Slots {
         Slots {
             n: Mutex::new(0),
+            pc_cold_cap: AtomicUsize::new(usize::MAX),
             cv: std::sync::Condvar::new(),
             most: 1,
             wanted_most: 2,
@@ -275,6 +280,7 @@ impl Slots {
     const fn new_cached_blob_fixed(most: usize, wanted_most: usize) -> Slots {
         Slots {
             n: Mutex::new(0),
+            pc_cold_cap: AtomicUsize::new(usize::MAX),
             cv: std::sync::Condvar::new(),
             most,
             wanted_most,
@@ -293,6 +299,7 @@ impl Slots {
     const fn closed_to_ahead(most: usize, wanted_most: usize) -> Slots {
         Slots {
             n: Mutex::new(0),
+            pc_cold_cap: AtomicUsize::new(usize::MAX),
             cv: std::sync::Condvar::new(),
             most,
             wanted_most,
@@ -307,10 +314,17 @@ impl Slots {
         }
     }
 
+    const fn pc_cold() -> Slots {
+        let mut lane = Slots::new(1, 1);
+        lane.mode = SlotsMode::PcCold;
+        lane
+    }
+
     const fn lane_name(&self) -> &'static str {
         match self.mode {
             SlotsMode::CachedBlob | SlotsMode::CachedBlobFixed => "cached_blob",
             SlotsMode::Big => "big",
+            SlotsMode::PcCold => "pc_cold_compute",
             SlotsMode::Fixed if !self.ahead => "giant",
             SlotsMode::Fixed => "medium",
         }
@@ -320,6 +334,10 @@ impl Slots {
     fn caps(&self) -> (usize, usize, bool, usize) {
         match self.mode {
             SlotsMode::Fixed | SlotsMode::CachedBlobFixed => (self.most, self.wanted_most, true, self.most),
+            SlotsMode::PcCold => {
+                let cap = self.pc_cold_cap.load(Ordering::Relaxed);
+                (cap, cap, false, cap)
+            }
             SlotsMode::Big => {
                 let most = big_compiles_at_once(false);
                 (most, big_compiles_at_once(true), true, most)
@@ -816,7 +834,42 @@ pub(in crate::hle::d3d12x) fn notify_compile_gate_priority() {
     CACHED_BLOB_COMPILES.cv.notify_all();
     BIG_COMPILES.cv.notify_all();
     MEDIUM_COMPILES.cv.notify_all();
+    PC_COLD_COMPUTES.cv.notify_all();
     GIANT_COMPILES.cv.notify_all();
+}
+
+// Optional PC pressure control for cold compute jobs that otherwise bypass
+// the medium and large lanes. Count holders even before memory falls so
+// hitting the floor cannot immediately admit another wave of compiles.
+static PC_COLD_COMPUTES: Slots = Slots::pc_cold();
+
+pub(in crate::hle::d3d12x) fn notify_pc_cold_demand() {
+    if pc_cold_enabled() { PC_COLD_COMPUTES.cv.notify_all(); }
+}
+
+fn pc_cold_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("UCL_PC_COLD_COMPUTE").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn pc_cold_candidate(kind: &str, gate: bool, worker: bool, cached: bool, has_lane: bool) -> bool {
+    gate && worker && !cached && !has_lane && matches!(kind, "compute" | "compute retry")
+}
+
+fn pc_cold_runtime(title: bool, wine: bool, ram_cap: bool, shared_gate: bool) -> bool {
+    title && !wine && ram_cap && !shared_gate
+}
+
+// Return to full concurrency only after recovery. Keep at least one
+// compile moving, even for an exhausted budget. Missing samples fail open.
+fn pc_cold_limit(previous: usize, available: Option<u64>) -> usize {
+    match available.map(|bytes| bytes >> 20) {
+        Some(0..=511) => 1,
+        Some(512..=767) if previous == 1 => 1,
+        Some(512..=767) => 2,
+        Some(768..=1023) if previous <= 2 => 2,
+        _ => usize::MAX,
+    }
 }
 
 static BIG_COMPILES: Slots = Slots::new(0, 0);
@@ -1358,7 +1411,11 @@ fn driver_compile_identified_inner<R>(
     let medium = gate && worker && medium_compute_compile(kind, bytes, huge_bytes, ADAPTER_VENDOR.load(Ordering::Acquire));
     let huge = gate && worker && bytes >= huge_bytes;
     let cached_gated = cached && worker && !medium && !huge && cached_pso_gate_enabled();
-    let gated = medium || huge || cached_gated;
+    let pc_cold = pc_cold_candidate(kind, gate, worker, cached, medium || huge)
+        && pc_cold_enabled()
+        && pc_cold_runtime(crate::state::boot().is_some(), crate::util::under_wine(),
+            compile_slots_ram_cap_enabled(), !critical_single_cold_timeout().is_zero());
+    let gated = medium || huge || cached_gated || pc_cold;
     let waited = std::time::Instant::now();
     let gate_stall = gated.then(|| crate::stall::span(crate::stall::StallKind::DriverCompileGate)).flatten();
     if gated {
@@ -1391,6 +1448,23 @@ fn driver_compile_identified_inner<R>(
                 )
             };
             CACHED_BLOB_THROTTLE.record_admission();
+            Some(guard)
+        } else if pc_cold {
+            let Some(guard) = try_compile_turn_inner(
+                &PC_COLD_COMPUTES,
+                || true,
+                super::super::pso_async::build_is_blocked,
+                super::super::pso_async::build_is_wanted,
+                super::super::pso_async::build_is_ahead,
+                super::super::pso_async::build_yields_to_urgent,
+                || should_bail(),
+                Some(cached_memory_status),
+            ) else {
+                super::super::pso_async::note_driver_slot_exit(0);
+                drop(gate_stall);
+                LAST_COMPILE_CUTOFF_CANCELLED.with(|c| c.set(true));
+                return (on_bail(), std::time::Duration::ZERO);
+            };
             Some(guard)
         } else if medium {
             let Some(guard) = try_big_compile_turn_with_priority(
@@ -1627,7 +1701,7 @@ fn try_compile_turn_inner(
     ahead: impl Fn() -> bool,
     late: impl Fn() -> bool,
     bail: impl Fn() -> bool,
-    mesh_sample: Option<fn() -> Option<(u64, u64, u64)>>,
+    memory_sample: Option<fn() -> Option<(u64, u64, u64)>>,
 ) -> Option<SlotGuard> {
     struct WaitCounts<'a> {
         slots: &'a Slots,
@@ -1670,6 +1744,10 @@ fn try_compile_turn_inner(
     }
 
     const LOOK: std::time::Duration = std::time::Duration::from_millis(50);
+    let pc_cold = slots.mode == SlotsMode::PcCold;
+    let mesh_sample = if pc_cold { None } else { memory_sample };
+    let physical = || memory_sample.and_then(|sample| sample()).map(|(_, avail, _)| avail);
+    let mut cold_free = if pc_cold { physical() } else { None };
     let mut n = slots.n.lock().unwrap();
     let mut counts = WaitCounts { slots, urgent: false, wanted: false, blocked: false };
     let mut parked = None;
@@ -1686,8 +1764,18 @@ fn try_compile_turn_inner(
         }
         let is_blocked = blocked();
         let is_wanted = is_blocked || wanted();
+        if pc_cold {
+            let previous = slots.pc_cold_cap.load(Ordering::Relaxed);
+            slots.pc_cold_cap.store(pc_cold_limit(previous, cold_free), Ordering::Relaxed);
+        }
         let (most, wanted_cap, allow_blocked_overflow, ahead_cap) = slots.caps();
-        let cap = effective_slot_cap(most, wanted_cap, allow_blocked_overflow, is_blocked, is_wanted);
+        // Preserve one emergency slot for the build blocking a title
+        // thread even if a background job already holds the last slot.
+        let cap = if pc_cold && most == 1 && is_blocked {
+            2
+        } else {
+            effective_slot_cap(most, wanted_cap, allow_blocked_overflow, is_blocked, is_wanted)
+        };
         let is_ahead = !is_wanted && ahead();
         let is_late = !is_wanted && !is_ahead && late();
         let yields_to_urgent = is_ahead || is_late;
@@ -1742,7 +1830,13 @@ fn try_compile_turn_inner(
             } else {
                 GateClass::Normal
             };
-            let (avail_bytes, floor_bytes, reason) = if slots.mode == SlotsMode::CachedBlob {
+            let (avail_bytes, floor_bytes, reason) = if pc_cold {
+                match most {
+                    1 => (cold_free, 768u64 << 20, "cold-low"),
+                    2 => (cold_free, 1024u64 << 20, "cold-limited"),
+                    _ => (cold_free, 0, "ok"),
+                }
+            } else if slots.mode == SlotsMode::CachedBlob {
                 let (cause, _, _, avail_phys, _) = refresh_cached_blob_throttle_state();
                 let reason = if cause.is_throttled() { cause.as_str() } else { "ok" };
                 if let Some(floor) = mesh_limit {
@@ -1787,10 +1881,15 @@ fn try_compile_turn_inner(
         {
             slots.cv.notify_all();
         }
-        if parked.is_none() && !slots.mode.is_cached_blob() {
+        if !pc_cold && parked.is_none() && !slots.mode.is_cached_blob() {
             parked = Some(super::super::pso_async::parked_for_big_compile());
         }
         n = slots.cv.wait_timeout(n, LOOK).unwrap().0;
+        if pc_cold {
+            drop(n);
+            cold_free = physical();
+            n = slots.n.lock().unwrap();
+        }
     };
     drop(driver_wait);
     drop(counts);
