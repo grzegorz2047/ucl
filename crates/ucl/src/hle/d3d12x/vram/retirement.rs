@@ -1923,7 +1923,8 @@ pub(super) unsafe fn reclaim_for_soft_budget_refusal(
         need_bytes,
         ReclaimCause::SoftBudget,
         now,
-    );
+    )
+    .reported;
     let finished_at = std::time::Instant::now();
     let epochs_after = SoftReclaimEpochs::current();
     {
@@ -2041,6 +2042,59 @@ pub(super) unsafe fn reclaim_under_pressure(dev: &ID3D12Device, dev_key: usize) 
     );
 }
 
+// An expired pass skips the flush completely. A zero-duration poll with
+// time still left may instead release already-completed batches.
+fn late_release_timeout(
+    step: std::time::Duration,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> Option<std::time::Duration> {
+    if deadline.is_some_and(|end| now >= end) {
+        return None;
+    }
+    Some(bounded_step_wait(step, deadline, now))
+}
+
+/// Both transient pools spend the remainder of the same reclaim pass.
+/// Only actual OOM recovery has no pass deadline.
+pub(in crate::hle::d3d12x) unsafe fn flush_scratch_releases(deadline: Option<std::time::Instant>) {
+    flush_late_release_with_cap(std::time::Duration::from_millis(100), deadline);
+}
+
+#[cfg(test)]
+mod scratch_deadline_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn scratch65_both_pools_share_the_original_deadline() {
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        for (cause, cap) in [(ReclaimCause::SoftBudget, 16), (ReclaimCause::Worker, 80), (ReclaimCause::OsTrim, 80)] {
+            let budget = reclaim_wait_budgets_for_cause(ReclaimScope::ALL, cause);
+            let deadline = budget.total_cap.map(|d| start + d);
+            assert_eq!(deadline, Some(start + ms(cap)));
+            let first = start + ms(cap - 3);
+            assert_eq!(late_release_timeout(ms(100), deadline, first), Some(ms(3)));
+            assert_eq!(late_release_timeout(ms(100), deadline, first + ms(2)), Some(ms(1)));
+            assert_eq!(late_release_timeout(ms(100), deadline, first + ms(3)), None);
+            assert_eq!(late_release_timeout(ms(100), deadline, first + ms(4)), None);
+        }
+    }
+
+    #[test]
+    fn scratch65_oom_keeps_its_wait_and_zero_poll_is_not_expiry() {
+        let now = Instant::now();
+        let step = Duration::from_millis(100);
+        let budget = reclaim_wait_budgets_for_cause(ReclaimScope::ALL, ReclaimCause::Oom);
+        assert_eq!(budget.total_cap, None);
+        assert_eq!(late_release_timeout(step, budget.total_cap.map(|d| now + d), now), Some(step));
+        assert_eq!(late_release_timeout(Duration::ZERO, Some(now + step), now), Some(Duration::ZERO));
+        assert_eq!(late_release_timeout(Duration::ZERO, Some(now), now), None);
+        assert_eq!(late_release_timeout(step, Some(now + step + step), now), Some(step));
+    }
+}
+
 /// Drain late releases while strictly honoring `total_deadline` when present (avoiding
 /// `late_release::STANDS` 100 ms waits on latency-capped `local-only` reclaim paths).
 #[inline]
@@ -2048,15 +2102,37 @@ unsafe fn flush_late_release_with_cap(
     step_budget: std::time::Duration,
     total_deadline: Option<std::time::Instant>,
 ) {
+    let Some(wait) = late_release_timeout(step_budget, total_deadline, std::time::Instant::now()) else {
+        return;
+    };
     match total_deadline {
-        Some(dl) => {
-            let now = std::time::Instant::now();
-            if now < dl {
-                let wait = bounded_step_wait(step_budget, Some(dl), now);
-                super::super::late_release::flush_wait_bounded(wait, dl);
-            }
+        Some(dl) => super::super::late_release::flush_wait_bounded(wait, dl),
+        None => super::super::late_release::flush_wait(wait),
+    }
+}
+
+/// Scratch can leave its pool before late release returns memory to the driver.
+/// Keep all evictions in telemetry and the synchronous result. Worker and
+/// OsTrim only credit scratch through the post-reclaim memory sample.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct LocalReclaimBytes {
+    pub(super) reported: u64,
+    pub(super) background_hint: u64,
+}
+
+impl LocalReclaimBytes {
+    pub(super) fn from_pools(other: u64, two_pass: u64, split: u64) -> Self {
+        Self {
+            reported: other.saturating_add(two_pass).saturating_add(split),
+            background_hint: other,
         }
-        None => super::super::late_release::flush_wait(step_budget),
+    }
+
+    pub(super) fn with_pre_sweep(self, views: u64) -> Self {
+        Self {
+            reported: self.reported.saturating_add(views),
+            background_hint: self.background_hint.saturating_add(views),
+        }
     }
 }
 
@@ -2071,8 +2147,8 @@ unsafe fn flush_late_release_with_cap(
 /// at `freed 0 MB`. On non-local/host-RAM pressure or OOM (`ReclaimScope::ALL`), sweeps `view_at`
 /// upfront, drains `reserved_pool` completely, and drops idle/completed non-local upload staging.
 ///
-/// Returns local-VRAM bytes reclaimed directly by this pass (sealed pool/arena heaps, swept
-/// `view_at` textures, trimmed mips, sparse default pools, and default transient scratch).
+/// Returns the local bytes reported by the pools and a separate background
+/// backoff hint that excludes scratch still eligible for deferred release.
 /// Never holds any lock across COM calls or waits.
 pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     dev: &ID3D12Device,
@@ -2080,7 +2156,7 @@ pub(super) unsafe fn reclaim_under_pressure_scoped_with_cause(
     scope: ReclaimScope,
     local_need: u64,
     cause: ReclaimCause,
-) -> u64 {
+) -> LocalReclaimBytes {
     reclaim_under_pressure_scoped_with_cause_from(
         dev,
         dev_key,
@@ -2110,7 +2186,7 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     local_need: u64,
     cause: ReclaimCause,
     started_at: std::time::Instant,
-) -> u64 {
+) -> LocalReclaimBytes {
     let _reclaim = part(Part::Reclaim);
     if cause == ReclaimCause::Oom {
         OOM_RECLAIMS_RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2466,13 +2542,13 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
                     crate::util::under_wine(),
                     cause == ReclaimCause::SoftBudget,
                 ) {
-                    super::super::bind::drain_free_res()
+                    super::super::bind::drain_free_res(total_deadline)
                 } else {
                     0
                 };
                 (
                     two_pass,
-                    super::super::real::dispatch_chain::drain_free_scratch(),
+                    super::super::real::dispatch_chain::drain_free_scratch(total_deadline),
                 )
             } else {
                 (0, 0)
@@ -2568,19 +2644,18 @@ unsafe fn reclaim_under_pressure_scoped_with_cause_from(
     // Invalidate `local_budget`'s 100 ms DXGI cache so immediate post-reclaim retries observe the
     // freed video-memory headroom rather than the stale pre-reclaim reading.
     local_budget::invalidate_cache();
-    let local_freed_bytes = sealed_bytes
+    let other_local = sealed_bytes
         .saturating_add(view_at_bytes)
         .saturating_add(mip_trim_bytes)
-        .saturating_add(sparse_freed as u64)
-        .saturating_add(two_pass_freed)
-        .saturating_add(split_scratch_freed);
+        .saturating_add(sparse_freed as u64);
+    let local = LocalReclaimBytes::from_pools(other_local, two_pass_freed, split_scratch_freed);
     let staging_trimmed_bytes = upload_in_flight_freed
         .saturating_add(upload_free_freed)
         .saturating_add(staging_freed)
         .saturating_add(sparse_rb_freed);
     let elapsed_ns = started_at.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-    record_reclaim_cause_stats(cause, elapsed_ns, local_freed_bytes, staging_trimmed_bytes);
-    local_freed_bytes
+    record_reclaim_cause_stats(cause, elapsed_ns, local.reported, staging_trimmed_bytes);
+    local
 }
 
 /// Pure predicate deciding whether `before_execute` may record `synced_work_gen = gen_snap`
@@ -3469,7 +3544,7 @@ mod reclaim_policy_tests {
         };
         let call_took = t_call.elapsed();
         let (_, handovers_after) = reclaim_soft_steps_snapshot();
-        assert_eq!(freed, 0, "already-expired SoftBudget must skip inline optional reclaim steps");
+        assert_eq!(freed.reported, 0, "already-expired SoftBudget must skip inline optional reclaim steps");
         assert!(!step3_ran.load(std::sync::atomic::Ordering::Acquire), "expired SoftBudget must skip Step 3 queue barrier");
         assert!(call_took < std::time::Duration::from_millis(16), "expired SoftBudget must return immediately (took {call_took:?})");
         assert_eq!(handovers_after, handovers_before + 1, "expired SoftBudget must record async worker handover");

@@ -289,12 +289,10 @@ pub(in crate::hle::d3d12x) fn release_allocator_res(allocator: usize) {
     }
 }
 
-/// Immediately release GPU-completed fenced and idle two-pass scratch/record buffers under VRAM
-/// pressure, dropping COM objects outside the pool mutex: they are gone when this returns, if the
-/// queues are past a fence value signalled now within `DRAIN_WAIT`. (An adopted buffer waits for
-/// that as well: some in the pool are only taken to be done, after `UNKNOWN_RES_AGE`.)
-pub(in crate::hle::d3d12x) fn drain_free_res() -> u64 {
-    const DRAIN_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+/// Evict two-pass buffers off-lock. Return bytes taken from the pool. Actual
+/// destruction still requires the late-release fences, including for adopted
+/// buffers that became eligible through UNKNOWN_RES_AGE.
+pub(in crate::hle::d3d12x) fn drain_free_res(deadline: Option<std::time::Instant>) -> u64 {
     reclaim_fenced();
     let (gone, bytes) = match FREE_RES.try_lock() {
         Ok(mut free) => free.drain_all(),
@@ -309,7 +307,7 @@ pub(in crate::hle::d3d12x) fn drain_free_res() -> u64 {
         );
     }
     let_go_tagged(gone, "VRAM drain");
-    unsafe { super::super::late_release::flush_wait(DRAIN_WAIT) };
+    unsafe { super::super::vram::flush_scratch_releases(deadline) };
     bytes
 }
 

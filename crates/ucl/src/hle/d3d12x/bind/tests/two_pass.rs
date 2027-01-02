@@ -958,7 +958,7 @@ fn two_pass_buffers_let_go_are_released_by_the_late_release_thread() {
     put_idle(&idle);
     FENCED_RES.lock().unwrap().push_back(FencedBatch { marks: vec![(make_test_fence(1).0, 1)], bytes: 4096, bufs: vec![buf(&finished)] });
     FENCED_BYTES.fetch_add(4096, Ordering::Release);
-    assert!(drain_free_res() >= 4096);
+    assert!(drain_free_res(None) >= 4096);
     for f in [&kept, &idle, &finished] {
         assert!(f.by.lock().unwrap().is_some(), "gone on return");
     }

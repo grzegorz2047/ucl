@@ -5160,16 +5160,17 @@ fn reclaim_worker_loop() {
                                 } else {
                                     num_bytes_to_trim
                                 };
-                                let local_freed = {
+                                let local = {
                                     let _stall_hold = super::super::present::stall_hold();
                                     let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
-                                    pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_cause(
+                                    super::reclaim_under_pressure_scoped_with_cause(
                                         &dev,
                                         dev.as_raw() as usize,
                                         scope,
                                         local_need,
                                         super::ReclaimCause::OsTrim,
-                                    ))
+                                    )
+                                    .with_pre_sweep(pre_va)
                                 };
                                 let after = query_memory_sample(&dev);
                                 if let Some(s) = after {
@@ -5197,7 +5198,7 @@ fn reclaim_worker_loop() {
                                 let measured_drop = before
                                     .zip(after)
                                     .map_or(0, |(b, a)| b.local_usage.saturating_sub(a.local_usage));
-                                let effective_freed = local_freed.max(measured_drop);
+                                let effective_freed = local.background_hint.max(measured_drop);
                                 let still_over = after.is_none_or(|s| {
                                     (s.local_os_budget > 0 && s.local_usage > s.local_os_budget)
                                         || evaluate_local_over_budget(s, config)
@@ -5214,7 +5215,7 @@ fn reclaim_worker_loop() {
                                     "D3D12.X: OS trim reclaim (flags={flags:#x}, requested={} MB, scope={}) freed {} MB local",
                                     num_bytes_to_trim >> 20,
                                     scope.label(),
-                                    local_freed >> 20,
+                                    local.reported >> 20,
                                 );
                             },
                         }
@@ -5281,13 +5282,15 @@ fn reclaim_worker_loop() {
                             let local_freed = {
                                 let _stall_hold = super::super::present::stall_hold();
                                 let pre_va = pre_sweep_view_at_for_local_reclaim(scope);
-                                pre_va.saturating_add(super::reclaim_under_pressure_scoped_with_cause(
+                                super::reclaim_under_pressure_scoped_with_cause(
                                     &req.dev.0,
                                     req.dev.0.as_raw() as usize,
                                     scope,
                                     local_need,
                                     super::ReclaimCause::Worker,
-                                ))
+                                )
+                                .with_pre_sweep(pre_va)
+                                .background_hint
                             };
                             let seq = TRACKER.lock().unwrap_or_else(|e| e.into_inner()).committed_bytes_seq;
                             (query_memory_sample(&req.dev.0), seq, local_freed)
@@ -6060,6 +6063,58 @@ pub fn status_line(live_local: Option<Segment>, live_non_local: Option<Segment>)
         l0_moved_delta >> 20,
     ));
     Some(line)
+}
+
+#[cfg(test)]
+mod scratch_backoff_tests {
+    use super::*;
+
+    #[test]
+    fn backoff65_worker_waits_for_measured_scratch_progress() {
+        use super::super::retirement::LocalReclaimBytes;
+        const MIB: u64 = 1 << 20;
+        let before = MemorySample::local_only(7450 * MIB);
+        let budget = 7400 * MIB;
+        let cfg = BudgetConfig::local_only(budget);
+        let reason = RefusalReason::Local { local_usage: before.local_usage, local_budget: budget };
+        let mut tracker = LocalBudgetTracker::new();
+        let mut now = Instant::now();
+        let scratch = LocalReclaimBytes::from_pools(0, 8 * MIB, 8 * MIB);
+        assert_eq!(scratch.reported, RECLAIM_GOOD_YIELD_BYTES);
+        let views = LocalReclaimBytes::from_pools(6 * MIB, 0, 0).with_pre_sweep(10 * MIB);
+        for (sample, bytes, streak) in [
+            (Some(before), scratch, 1),
+            (None, scratch, 2),
+            (Some(MemorySample::local_only(before.local_usage - 16 * MIB)), scratch, 0),
+            (Some(before), scratch, 1),
+            (Some(before), views, 0),
+        ] {
+            let _ = tracker.finish_reclaim_sample_since_with_reported(
+                now, before, 16 * MIB, cfg, reason, sample, 0, bytes.background_hint,
+            );
+            assert_eq!(tracker.zero_yield_streak(), streak);
+            now += RECLAIM_COOLDOWN_MAX;
+        }
+    }
+
+    #[test]
+    fn backoff65_os_trim_retains_telemetry_and_measured_progress() {
+        use super::super::retirement::LocalReclaimBytes;
+        let good = RECLAIM_GOOD_YIELD_BYTES;
+        let mut state = OsTrimBackoffState::default();
+        let now = Instant::now();
+        for (two_pass, split) in [(good, 0), (0, good)] {
+            let bytes = LocalReclaimBytes::from_pools(0, two_pass, split);
+            assert_eq!(bytes.reported, good);
+            for (measured_drop, streak) in [(0, 1), (good, 0)] {
+                state.record_outcome(now, true, bytes.background_hint.max(measured_drop), None, 0, 0);
+                assert_eq!(state.zero_yield_streak(), streak);
+            }
+        }
+        let mixed = LocalReclaimBytes::from_pools(5, u64::MAX, 1).with_pre_sweep(11);
+        assert_eq!(mixed.reported, u64::MAX);
+        assert_eq!(mixed.background_hint, 16);
+    }
 }
 
 #[cfg(test)]

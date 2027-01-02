@@ -2437,9 +2437,8 @@ fn drain_idle_shared_scratch() -> (Vec<Arc<SharedScratch>>, u64) {
 /// Immediately release GPU-completed fenced and idle split scratch / command buffers under VRAM
 /// pressure, dropping COM objects strictly off-lock via `late_release::let_go`.
 /// Also evicts idle Tier 1 shared scratch only when zero lists reference it and all queue marks
-/// have completed.
-pub(in crate::hle::d3d12x) fn drain_free_scratch() -> u64 {
-    const DRAIN_WAIT: Duration = Duration::from_millis(100);
+/// have completed. A bounded pass may leave evicted bytes in late release.
+pub(in crate::hle::d3d12x) fn drain_free_scratch(deadline: Option<Instant>) -> u64 {
     reclaim_fenced();
     let (gone_scratch, scratch_bytes) = match FREE_SCRATCH.try_lock() {
         Ok(mut free) => free.drain_all(),
@@ -2457,7 +2456,7 @@ pub(in crate::hle::d3d12x) fn drain_free_scratch() -> u64 {
         .saturating_add(cmd_bytes)
         .saturating_add(shared_bytes);
     if total > 0 {
-        unsafe { late_release::flush_wait(DRAIN_WAIT) };
+        unsafe { vram::flush_scratch_releases(deadline) };
     }
     total
 }
