@@ -97,6 +97,7 @@ mod recomp_stats;
 use recomp_stats::*;
 
 mod corpus_survey;
+pub(crate) mod embedded_compute;
 use corpus_survey::*;
 
 mod options;
@@ -219,7 +220,13 @@ pub fn run(path: &Path, args: &[String]) -> i32 {
     }
     let t0 = std::time::Instant::now();
 
-    let (input, what) = if path.is_dir() {
+    let (input, what) = if let Some(stamp) = embedded_compute::worker_stamp() {
+        let Some(input) = embedded_compute::reopen(path, &stamp).filter(|_| opts.precompile && opts.pipelines && embedded_compute::enabled()) else {
+            eprintln!("ucl shaders: missing or changed embedded compute source");
+            return 2;
+        };
+        (input, "embedded compute".to_string())
+    } else if path.is_dir() {
         let mut files = Vec::new();
         collect_files(path, &mut files);
         let n = files.len();

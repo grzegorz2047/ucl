@@ -104,20 +104,29 @@ pub(super) fn compute_slice_counts(records: usize, total_chunks: usize) -> Vec<u
 /// The compute pipelines of `pack` built by `workers` processes of this program, dynamically
 /// stealing smaller slices (`UCL_PRECOMPILE_SLICE`) so driver compiler memory is recycled between
 /// chunks. A failed chunk prevents guest entry.
-pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, records: usize, progress: &LaunchPreparation,
+pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, input: &Input, progress: &LaunchPreparation,
                         coverage: Option<&ComputeCoverage>, strict: bool) -> Result<PhaseSummary, WorkerError> {
+    let records = input.len();
+    let pack = match input {
+        Input::Pack { .. } => pack,
+        Input::Module { path, .. } => path.as_path(),
+        Input::Files(_) => return Err(WorkerError::Unsupported),
+    };
     let me = std::env::current_exe().map_err(|e| WorkerError::Failed(e.to_string()))?;
     let series_s = crate::hle::d3d12x::pso_async::profile_is_series_s();
     let map = coverage.map(|c| c.slice_file()).transpose().map_err(WorkerError::Failed)?.flatten();
     // only the pipelines an earlier run of the title used, when that list exists and the title's
     // shaders are limited to those an earlier run used (`LaunchPreparation::only`; the title
     // builds another when it first uses it)
-    let used_only = progress.only.is_some() && !crate::hle::d3d12x::pso_async::earlier_used_keys().is_empty();
-    let total_chunks = compute_chunk_count(
+    // Module records were filtered once by the parent. Do not select again
+    // from a different history or recycle a process for each small slice.
+    let module = matches!(input, Input::Module { .. });
+    let used_only = !module && progress.only.is_some() && !crate::hle::d3d12x::pso_async::earlier_used_keys().is_empty();
+    let total_chunks = if module { workers.min(records).max(1) } else { compute_chunk_count(
         std::env::var("UCL_PREPARE_COMPUTE_CHUNKS").ok().as_deref(),
         records,
         workers,
-    );
+    ) };
     let chunk_counts = compute_slice_counts(records, total_chunks);
     let child_pipeline_threads = effective_worker_pipeline_threads(
         std::env::var("UCL_PIPELINE_THREADS").ok().as_deref(),
@@ -129,6 +138,7 @@ pub(super) fn pipelines_in_workers(pack: &Path, windows: u32, workers: usize, re
     );
     let (cancelled, failed, all_unsupported, outputs) = in_worker_pool(workers, &chunk_counts, progress, |chunk_idx| {
         let mut c = pipeline_worker_command(&me, pack, windows, used_only, &format!("{chunk_idx}/{total_chunks}"), series_s, strict);
+        embedded_compute::mark(&mut c, input);
         c.env("UCL_PREPARE_OUTER_WORKERS", workers.max(1).to_string());
         if let Some((file, dir)) = &map { c.env(COVERAGE_MAP, &file.0).env(COVERAGE_DIR, dir); }
         if std::env::var_os("UCL_ADAPTER").is_none() && !progress.adapter.is_empty() { c.env("UCL_ADAPTER", &progress.adapter); }
